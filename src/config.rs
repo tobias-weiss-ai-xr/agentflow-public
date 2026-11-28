@@ -305,6 +305,19 @@ pub struct Worker {
     /// default.
     #[serde(default)]
     pub max_in_flight: u32,
+    /// spec: worker-context-memory-mcp — tri-state memory/MCP capability
+    /// switch. Absent (`None`, the default) = legacy behaviour exactly: no
+    /// argv change, no prompt capability section, no memory/MCP tools for
+    /// builtin workers — an existing workers.json loads unchanged. `false`
+    /// = capabilities explicitly off: `cli: "pi"` workers get `--no-mcp`
+    /// appended (pi's documented kill switch); other CLIs are untouched
+    /// (ADR-1: af never invents flags for unmodeled CLIs). `true` = the
+    /// `{{#MEMORY}}` prompt section renders for this worker and builtin
+    /// workers gain the native memory tools (`memory_search`/`memory_store`/
+    /// `memory_stats` on the pi-memory JSON store) and the MCP stdio client
+    /// (pi-compatible `mcp.json`, tools as `mcp__<server>__<tool>`).
+    #[serde(default)]
+    pub mcp: Option<bool>,
 }
 
 impl Default for Worker {
@@ -325,6 +338,7 @@ impl Default for Worker {
             max_turns: None,
             max_attempts: None,
             max_in_flight: 0,
+            mcp: None,
         }
     }
 }

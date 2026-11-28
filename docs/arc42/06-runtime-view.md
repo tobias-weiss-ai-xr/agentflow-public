@@ -109,6 +109,25 @@ ever save money.
   when the task declares none. Gate-failure receipts carry the failing TAIL
   of the gate output (not the first banner line), so the retry prompt tells
   the next agent why the gate rejected the work.
+- **Attempt facts + capability sections** (worker-context-memory-mcp): every
+  prompt renders `{{ATTEMPT}}` / `{{MAX_ATTEMPTS}}` so a retry knows its
+  budget position. `{{#CONFLICT}}…{{/CONFLICT}}` (rebase guidance) renders
+  ONLY when the previous error text carries git's `CONFLICT` marker — a
+  gate-failure retry or a first attempt never sees it.
+  `{{#MEMORY}}…{{/MEMORY}}` (memory-tool guidance) renders ONLY for workers
+  with `"mcp": true`.
+- **Worker memory/MCP capability surface** (`"mcp": true`): a builtin worker
+  then gets the native pi-memory tools (`memory_search`/`memory_store`/
+  `memory_stats` — append-only writes into the shared
+  `~/.pi/agent/memory/experiences.json` store, corrupt store ⇒ empty
+  results, exempt from worktree scope guards) plus the MCP stdio clients
+  from `AF_MCP_JSON` → `~/.pi/agent/mcp.json` → `<repo>/.pi/mcp.json`:
+  each server is spawned at attempt start, handshaked, its tools exposed as
+  `mcp__<server>__<tool>`, and the child killed when the attempt ends
+  (dead server ⇒ error result, attempt continues; remote `url` entries are
+  skipped). Absent/false `mcp` keeps the legacy surface byte-for-byte; for
+  `cli: "pi"` with `"mcp": false`, af appends pi's documented `--no-mcp`
+  kill switch (other CLIs untouched).
 
 ## 6.5 Recovery scenario (`af recover`)
 

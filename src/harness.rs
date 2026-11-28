@@ -28,6 +28,17 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Memory/MCP capability surface for one attempt (spec:
+/// worker-context-memory-mcp). `Some` when the worker has `mcp: true` —
+/// otherwise the worker sees neither the memory tools nor MCP servers and
+/// the harness behaves exactly as before.
+struct MemoryAccess {
+    /// pi-memory store directory (`experiences.json` lives here).
+    dir: PathBuf,
+    /// Default `project` for stored entries: the campaign repo's basename.
+    project: String,
+}
+
 /// Worker `cli` value that selects this harness.
 pub const BUILTIN: &str = "builtin";
 
@@ -273,6 +284,8 @@ fn guard_path(wt: &Path, path: &str, scope: &[String], readonly: bool) -> Result
 }
 
 /// Dispatch one tool call to a fully resolved, scope-guarded path.
+/// Memory tools (when `mem` is `Some`) are exempt from scope guards —
+/// they never touch worktree files.
 #[allow(clippy::too_many_arguments)]
 fn run_tool(
     name: &str,
@@ -282,6 +295,7 @@ fn run_tool(
     env_allow: &[String],
     scope: &[String],
     readonly: bool,
+    mem: Option<&MemoryAccess>,
     log: &dyn Fn(&str),
 ) -> Result<String, String> {
     let parsed: Value = serde_json::from_str(args).unwrap_or_else(|_| json!({}));
@@ -319,6 +333,27 @@ fn run_tool(
             },
             (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => Err(e),
         },
+        "memory_search" if mem.is_some() => memory_tool(
+            &mem.expect("guard").dir,
+            &mem.expect("guard").project,
+            "search",
+            &parsed,
+            log,
+        ),
+        "memory_store" if mem.is_some() => memory_tool(
+            &mem.expect("guard").dir,
+            &mem.expect("guard").project,
+            "store",
+            &parsed,
+            log,
+        ),
+        "memory_stats" if mem.is_some() => memory_tool(
+            &mem.expect("guard").dir,
+            &mem.expect("guard").project,
+            "stats",
+            &parsed,
+            log,
+        ),
         other => Err(format!("unknown tool: {other}")),
     };
     result
@@ -332,13 +367,115 @@ fn run_tool(
         })
 }
 
-/// Tool schemas sent as `tools` on every request (static — build once).
-fn tool_schemas() -> Value {
-    json!([
-        {"type":"function","function":{"name":"bash","description":"Run a shell command with the worktree as cwd. Use it for git, builds, tests, and reading files.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}},
-        {"type":"function","function":{"name":"write","description":"Create or overwrite a file inside the worktree.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}},
-        {"type":"function","function":{"name":"edit","description":"Replace the FIRST UNIQUE occurrence of a string in a worktree file. Errors when the string is missing or appears more than once.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}}
-    ])
+/// Execute a memory tool against the pi-memory store (spec:
+/// worker-context-memory-mcp, lifecycle/worker-memory-access). A corrupt
+/// or missing store degrades to empty results; a bad invocation is an
+/// error result for the model, never a panic.
+fn memory_tool(
+    dir: &Path,
+    default_project: &str,
+    op: &str,
+    args: &Value,
+    log: &dyn Fn(&str),
+) -> Result<String, String> {
+    let _ = log;
+    let field = |k: &str| args.get(k).and_then(|v| v.as_str()).map(str::to_string);
+    let num = |k: &str| args.get(k).and_then(|v| v.as_f64());
+    match op {
+        "search" => {
+            let query = field("query")
+                .filter(|q| !q.is_empty())
+                .ok_or("memory_search: missing 'query'")?;
+            let limit = num("limit")
+                .map(|l| l as usize)
+                .filter(|l| *l > 0)
+                .unwrap_or(5);
+            let category = field("category").filter(|c| !c.is_empty());
+            let entries = crate::memory::load(&crate::memory::store_file(dir));
+            let hits = crate::memory::search(&entries, &query, category.as_deref(), limit);
+            Ok(serde_json::to_string(&hits).unwrap_or_else(|_| "[]".to_string()))
+        }
+        "store" => {
+            let entry = crate::memory::Entry {
+                category: field("category").unwrap_or_default(),
+                project: field("project")
+                    .filter(|p| !p.is_empty())
+                    .unwrap_or_else(|| default_project.to_string()),
+                topic: field("topic").unwrap_or_default(),
+                content: field("content").unwrap_or_default(),
+                tags: args
+                    .get("tags")
+                    .and_then(|t| {
+                        if let Some(arr) = t.as_array() {
+                            Some(
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect(),
+                            )
+                        } else {
+                            t.as_str().map(|s| {
+                                s.split(',')
+                                    .map(str::trim)
+                                    .filter(|t| !t.is_empty())
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                        }
+                    })
+                    .unwrap_or_default(),
+                importance: num("importance")
+                    .filter(|i| *i >= 1.0 && *i <= 5.0)
+                    .unwrap_or(3.0),
+                ..Default::default()
+            };
+            let stored = crate::memory::append(dir, entry)?;
+            Ok(serde_json::json!({
+                "stored": true,
+                "id": stored.id,
+                "project": stored.project,
+            })
+            .to_string())
+        }
+        "stats" => {
+            let entries = crate::memory::load(&crate::memory::store_file(dir));
+            Ok(crate::memory::stats(&entries))
+        }
+        other => Err(format!("memory_tool: unknown op {other}")),
+    }
+}
+
+/// Tool schemas sent as `tools` on the request (static per attempt). The
+/// three filesystem tools are always present; memory tools ride along only
+/// for `mcp: true` workers (spec: worker-context-memory-mcp), followed by
+/// the connected MCP servers' tools.
+fn tool_schemas(memory: bool, mcp: &crate::mcp::Registry) -> Value {
+    let mut tools = vec![
+        json!({"type":"function","function":{"name":"bash","description":"Run a shell command with the worktree as cwd. Use it for git, builds, tests, and reading files.","parameters":{"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}}}),
+        json!({"type":"function","function":{"name":"write","description":"Create or overwrite a file inside the worktree.","parameters":{"type":"object","properties":{"path":{"type":"string"},"content":{"type":"string"}},"required":["path","content"]}}}),
+        json!({"type":"function","function":{"name":"edit","description":"Replace the FIRST UNIQUE occurrence of a string in a worktree file. Errors when the string is missing or appears more than once.","parameters":{"type":"object","properties":{"path":{"type":"string"},"old":{"type":"string"},"new":{"type":"string"}},"required":["path","old","new"]}}}),
+    ];
+    if memory {
+        tools.push(json!({"type":"function","function":{"name":"memory_search","description":"Search the persistent experiential memory store for prior learnings (insights, patterns, decisions, warnings) about a topic. Call before starting unfamiliar work.","parameters":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"number"},"category":{"type":"string","enum":["insight","pattern","decision","warning","todo","session"]}},"required":["query"]}}}));
+        tools.push(json!({"type":"function","function":{"name":"memory_store","description":"Store a durable learning in the persistent memory store for future campaigns/tasks. topic + content + category are required; tags help retrieval; importance 1-5.","parameters":{"type":"object","properties":{"topic":{"type":"string"},"content":{"type":"string"},"category":{"type":"string","enum":["insight","pattern","decision","warning","todo","session"]},"tags":{"type":"string"},"importance":{"type":"number"},"project":{"type":"string"}},"required":["topic","content","category"]}}}));
+        tools.push(json!({"type":"function","function":{"name":"memory_stats","description":"Entry counts of the persistent memory store (total, live, by category).","parameters":{"type":"object","properties":{}}}}));
+    }
+    tools.extend(mcp.schemas().iter().cloned());
+    Value::Array(tools)
+}
+
+/// The worker-visible pi-memory store directory (env-driven, same override
+/// as pi-memory itself).
+fn project_store_dir() -> PathBuf {
+    crate::memory::store_dir(&|k| std::env::var(k).ok())
+}
+
+/// Campaign project name for memory entries: the repo dir's basename
+/// (what a future search will most plausibly filter on).
+fn project_name(st: &Settings) -> String {
+    st.repo_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| st.repo_dir.to_string_lossy().to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -497,6 +634,25 @@ pub fn run(
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
 
+    // spec: worker-context-memory-mcp — mcp:true unlocks the memory tools
+    // (native pi-memory access) and the MCP stdio clients for THIS attempt.
+    // Everything else keeps the legacy surface byte-for-byte.
+    let memory_enabled = worker.mcp == Some(true);
+    let mem = memory_enabled.then(|| MemoryAccess {
+        dir: project_store_dir(),
+        project: project_name(st),
+    });
+    let mut mcp_registry = if memory_enabled {
+        let warn = |w: &str| log(w);
+        let cfg = crate::mcp::discover(&st.repo_dir, &|k| std::env::var(k).ok(), &warn);
+        crate::mcp::Registry::start(&cfg, &log)
+    } else {
+        crate::mcp::Registry::empty()
+    };
+    if !mcp_registry.is_empty() {
+        log("mcp: registry active for this attempt");
+    }
+
     // Loop yields (stop, error) on every exit; no dead sentinel init needed.
     let (stop, error) = loop {
         if turns >= max_turns {
@@ -527,7 +683,7 @@ pub fn run(
         let body = json!({
             "model": worker.model,
             "messages": messages,
-            "tools": tool_schemas(),
+            "tools": tool_schemas(memory_enabled, &mcp_registry),
             "tool_choice": "auto",
             // Strict gateways reject a request without max_tokens (litellm
             // assumes the full context window as output and errors with
@@ -587,9 +743,24 @@ pub fn run(
         for call in &calls {
             let (id, name, args) = tool_call_fields(call);
             log(&format!("tool {name} {}", truncate_chars(&args, 512)));
-            let tool_result = run_tool(
-                &name, &args, wt, &env_pairs, &env_allow, task_scope, readonly, log,
-            );
+            // MCP-routed names bypass run_tool entirely — they talk to the
+            // per-attempt server registry, never the worktree.
+            let tool_result = if name.starts_with("mcp__") {
+                let parsed: Value = serde_json::from_str(&args).unwrap_or(json!({}));
+                mcp_registry.call(&name, &parsed, &log)
+            } else {
+                run_tool(
+                    &name,
+                    &args,
+                    wt,
+                    &env_pairs,
+                    &env_allow,
+                    task_scope,
+                    readonly,
+                    mem.as_ref(),
+                    log,
+                )
+            };
             let content = match tool_result {
                 Ok(s) => s,
                 Err(e) => format!("ERROR: {e}"),
@@ -684,14 +855,122 @@ mod tests {
     }
 
     #[test]
+    // spec: lifecycle/worker-memory-access-pi-memory#memory-tools-work-through-run-tool
+    fn memory_tools_dispatch_when_enabled() {
+        let d = wt();
+        let store = d.parent().unwrap().join("mem-store");
+        let _ = std::fs::remove_dir_all(&store);
+        let log = |_: &str| {};
+        let mem = MemoryAccess {
+            dir: store.clone(),
+            project: "agentflow".into(),
+        };
+        // Store (project defaults to the campaign repo basename).
+        let out = run_tool(
+            "memory_store",
+            r#"{"topic":"coverage gate","content":"never lower the floor","category":"decision","tags":"agentflow,ci"}"#,
+            &d, &[], &[], &[], false, Some(&mem), &log,
+        )
+        .expect("store works");
+        assert!(out.contains("\"stored\":true"), "{out}");
+        assert!(out.contains("\"project\":\"agentflow\""), "{out}");
+        // Search finds it.
+        let out = run_tool(
+            "memory_search",
+            r#"{"query":"coverage gate"}"#,
+            &d,
+            &[],
+            &[],
+            &[],
+            false,
+            Some(&mem),
+            &log,
+        )
+        .expect("search works");
+        assert!(out.contains("never lower the floor"), "{out}");
+        // Stats counts it.
+        let out = run_tool(
+            "memory_stats",
+            "{}",
+            &d,
+            &[],
+            &[],
+            &[],
+            false,
+            Some(&mem),
+            &log,
+        )
+        .expect("stats works");
+        assert!(out.contains("\"total\":1"), "{out}");
+        // Bad category is an error result, not a panic.
+        let err = run_tool(
+            "memory_store",
+            r#"{"topic":"t","content":"c","category":"drama"}"#,
+            &d,
+            &[],
+            &[],
+            &[],
+            false,
+            Some(&mem),
+            &log,
+        )
+        .unwrap_err();
+        assert!(err.contains("category"), "{err}");
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    // spec: lifecycle/worker-memory-access-pi-memory#memory-tools-are-gated-on-worker-mcp
+    fn memory_tools_unknown_when_disabled_and_exempt_from_guards() {
+        let d = wt();
+        let log = |_: &str| {};
+        // Disabled worker: the tool names simply don't exist.
+        let err = run_tool(
+            "memory_search",
+            r#"{"query":"x"}"#,
+            &d,
+            &[],
+            &[],
+            &[],
+            false,
+            None,
+            &log,
+        )
+        .unwrap_err();
+        assert!(err.contains("unknown tool"), "{err}");
+        // Enabled + readonly + out-of-scope worktree: memory still works —
+        // it never touches worktree files, so scope guards don't apply.
+        let store = d.parent().unwrap().join("mem-store-ro");
+        let _ = std::fs::remove_dir_all(&store);
+        let mem = MemoryAccess {
+            dir: store.clone(),
+            project: "p".into(),
+        };
+        run_tool(
+            "memory_store",
+            r#"{"topic":"t","content":"c","category":"insight"}"#,
+            &d,
+            &[],
+            &[],
+            &["src/".to_string()],
+            true,
+            Some(&mem),
+            &log,
+        )
+        .expect("memory ignores readonly + scope guards");
+        assert!(!d.join(".pi").exists(), "store lives outside the worktree");
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
     fn run_tool_reports_errors_as_content_not_panic() {
         let d = wt();
         let logged = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let lg = logged.clone();
         let log = move |s: &str| lg.lock().unwrap().push(s.to_string());
-        let err = run_tool("nope", "{}", &d, &[], &[], &[], false, &log).unwrap_err();
+        let err = run_tool("nope", "{}", &d, &[], &[], &[], false, None, &log).unwrap_err();
         assert!(err.contains("unknown tool"), "{err}");
-        let err = run_tool("edit", "not json", &d, &[], &[], &[], false, &log).unwrap_err();
+        let err = run_tool("edit", "not json", &d, &[], &[], &[], false, None, &log).unwrap_err();
         assert!(!err.is_empty(), "{err}");
         let err = run_tool(
             "write",
@@ -701,6 +980,7 @@ mod tests {
             &[],
             &[],
             false,
+            None,
             &log,
         )
         .unwrap_err();
@@ -729,6 +1009,7 @@ mod tests {
             &[],
             &scope,
             false,
+            None,
             &log,
         )
         .unwrap_err();
@@ -744,6 +1025,7 @@ mod tests {
             &[],
             &scope,
             false,
+            None,
             &log,
         )
         .unwrap();
@@ -757,6 +1039,7 @@ mod tests {
             &[],
             &scope,
             false,
+            None,
             &log,
         )
         .unwrap_err();
@@ -771,6 +1054,7 @@ mod tests {
             &[],
             &scope_empty,
             true,
+            None,
             &log,
         )
         .unwrap_err();
@@ -784,6 +1068,7 @@ mod tests {
             &[],
             &scope,
             true,
+            None,
             &log,
         )
         .unwrap_err();
@@ -797,6 +1082,7 @@ mod tests {
             &[],
             &scope_empty,
             false,
+            None,
             &log,
         )
         .unwrap();

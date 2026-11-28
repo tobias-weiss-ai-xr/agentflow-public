@@ -189,7 +189,8 @@ the config files and state dir live under the current directory.
 | `AF_WORKTREE_ROOT` | Where task worktrees are created (`<state>/worktrees`) |
 | `AF_TASKS_JSON` | Tasks file (`config/tasks.json`) |
 | `AF_WORKERS_JSON` | Workers file (`config/workers.json`) |
-| `AF_PROMPT_FILE` | Prompt template file (default `prompts/worker.md`); re-read for every rendered prompt, so an edit takes effect on the next attempt. `{{TASK_ID}} {{TASK_TITLE}} {{SCOPE}} {{ACCEPTANCE}} {{ACCEPT_CMD}} {{MODEL}} {{PROVIDER}} {{CONTEXT}} {{PREVIOUS_ERROR}}` are substituted; `{{#CONTEXT}}…{{/CONTEXT}}` drops when the task declares no context. |
+| `AF_PROMPT_FILE` | Prompt template file (default `prompts/worker.md`); re-read for every rendered prompt, so an edit takes effect on the next attempt. `{{TASK_ID}} {{TASK_TITLE}} {{ATTEMPT}} {{MAX_ATTEMPTS}} {{SCOPE}} {{ACCEPTANCE}} {{ACCEPT_CMD}} {{MODEL}} {{PROVIDER}} {{CONTEXT}} {{PREVIOUS_ERROR}}` are substituted; `{{#CONTEXT}}…{{/CONTEXT}}` drops when the task declares no context, `{{#CONFLICT}}…{{/CONFLICT}}` renders only on a merge-conflict retry, and `{{#MEMORY}}…{{/MEMORY}}` renders only for workers with `"mcp": true`. |
+| `AF_MCP_JSON` | Override path for the MCP config (default discovery: `~/.pi/agent/mcp.json`, then `<repo>/.pi/mcp.json`); only consulted for workers with `"mcp": true`. |
 | `AF_REPOS_JSON` | Multi-repo map for campaigns spanning several repos (falls back to `<tasks dir>/repos.json`) |
 | `AF_MAX_PARALLEL` | Cap on concurrently running tasks. `0` (default) = one slot per currently-**enabled** worker, recomputed on every hot reload — append a worker to `workers.json` mid-run and the pool grows, set one `enabled: false` and it shrinks. A non-zero value is a fixed ceiling never recomputed. |
 | `AF_BRANCH_PREFIX` | Prefix for worktree branches (`tf`) |
@@ -538,8 +539,9 @@ on Windows `af` prefers a POSIX `sh` on PATH (git-bash) and falls back to
 
 `defaults` (`accept_timeout_s`, `max_attempts`, `retry_delay_s`, `agent_timeout_s`)
 plus a `workers` list: `name`, `provider`, `model`, `api_base`, `api_key_env`,
-`enabled`, `cli` (agent CLI binary; default `pi`), and the optional
-cost-basis declarations `params_b` / `price_per_mtok_usd` (below). Each
+`enabled`, `cli` (agent CLI binary; default `pi`), the optional
+cost-basis declarations `params_b` / `price_per_mtok_usd` (below), and the
+optional `mcp` tri-state (below). Each
 worker runs at most one task at a time.
 
 The special `cli` value `"builtin"` needs no external agent binary:
@@ -620,6 +622,48 @@ config load) prints `worker <name> has no cost basis (params_b or
 price_per_mtok_usd): cost estimates will be neutral for it` (disabled
 workers never warn), and `af cost` then shows `-` in that worker's COST
 column because there is no basis to price its tokens with.
+
+## Worker memory & MCP tools (`"mcp": true`)
+
+By default a worker sees the task prompt only. The optional tri-state
+worker field `mcp` opts a worker into a richer capability surface:
+
+- **absent (default)** — legacy behaviour, byte-for-byte: no argv change,
+  no memory/MCP tools. An existing workers.json loads and dispatches
+  unchanged.
+- **`false`** — capabilities explicitly OFF: a `cli: "pi"` worker gets
+  pi's documented `--no-mcp` kill switch appended to its argv; other CLIs
+  are left untouched (af never invents flags for unmodeled CLIs).
+- **`true`** — capabilities ON:
+  - **Persistent memory** — builtin workers gain `memory_search`,
+    `memory_store`, and `memory_stats` tools backed by the same JSON store
+    the interactive pi sessions use (`~/.pi/agent/memory/experiences.json`,
+    override with `PI_MEMORY_STORE_DIR`). Entries are appended in
+    pi-memory's schema (`mem_<counter>_<ms>` ids, ISO timestamps,
+    importance 1–5) — af never rewrites or deletes existing records;
+    pi-memory's own maintenance keeps ownership of the lifecycle. A corrupt
+    store degrades to empty results, never a failed attempt.
+  - **MCP servers (stdio)** — builtin workers can call tools of the
+    servers configured in the first existing file of `AF_MCP_JSON` →
+    `~/.pi/agent/mcp.json` → `<repo>/.pi/mcp.json`
+    (`{"mcpServers": {name: {command, args, env, cwd, timeout, enabled}}}`).
+    Each server is spawned per attempt, handshaked (initialize →
+    tools/list), and killed when the attempt ends; tools surface as
+    `mcp__<server>__<tool>`. `url` (remote) entries are skipped with a
+    warning — stdio only, no network trust surface. A dead server yields
+    error results, never a failed attempt.
+
+All worker prompts also gain richer context rendering: `{{ATTEMPT}}` /
+`{{MAX_ATTEMPTS}}` orient a retry, `{{#CONFLICT}}…{{/CONFLICT}}` carries
+rebase guidance ONLY when the previous attempt died on a git merge conflict,
+and `{{#MEMORY}}…{{/MEMORY}}` carries the memory-tool guidance ONLY for
+`mcp: true` workers. The shipped `prompts/worker.md` uses all of them.
+
+`mcp.json` env values support `${VAR}` expansion from the orchestrator
+environment (unset ⇒ empty string); MCP children get the system basics plus
+their declared env — never your full shell environment (same minimal-env
+rule as agent sandboxes, ADR-10). A deterministic offline MCP server for
+smoke tests ships as `mcp_stub` (same build: `af`'s target dir).
 
 ## Sandboxing
 

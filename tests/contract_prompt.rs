@@ -106,7 +106,7 @@ fn every_render_path_contains_scope_and_accept_cmd() {
     let missing = settings_with_prompt_file(PathBuf::from("no-such-contract-template.md"));
     assert_prompt_contract(
         "missing template (built-in DEFAULT_PROMPT)",
-        &render_prompt(&missing, &task, &worker, None),
+        &render_prompt(&missing, &task, &worker, None, 1, 3),
         &SCOPE_PATHS,
     );
 
@@ -133,6 +133,8 @@ You run as {{MODEL}} on {{PROVIDER}}.
             &task,
             &worker,
             None,
+            1,
+            3,
         ),
         &SCOPE_PATHS,
     );
@@ -151,6 +153,8 @@ You run as {{MODEL}} on {{PROVIDER}}.
             &task,
             &worker,
             None,
+            1,
+            3,
         ),
         &SCOPE_PATHS,
     );
@@ -166,7 +170,7 @@ You run as {{MODEL}} on {{PROVIDER}}.
             Some(f) => f.clone(),
             None => PathBuf::from("no-such-contract-template.md"),
         });
-        let out = render_prompt(&st, &empty_scope_task, &worker, None);
+        let out = render_prompt(&st, &empty_scope_task, &worker, None, 1, 3);
         assert_prompt_contract(path, &out, &[]);
         assert!(
             out.contains('*'),
@@ -192,7 +196,7 @@ fn rendered_prompt_carries_title_and_acceptance_prose() {
 
     // (a) Missing template file ⇒ built-in DEFAULT_PROMPT.
     let missing = settings_with_prompt_file(PathBuf::from("no-such-contract-template.md"));
-    let out = render_prompt(&missing, &task, &worker, None);
+    let out = render_prompt(&missing, &task, &worker, None, 1, 3);
     assert!(out.contains(TASK_TITLE), "title substituted: {out}");
     assert!(out.contains(PROSE), "acceptance prose substituted: {out}");
 
@@ -208,6 +212,8 @@ fn rendered_prompt_carries_title_and_acceptance_prose() {
         &task,
         &worker,
         None,
+        1,
+        3,
     );
     assert!(out.contains(TASK_TITLE), "title substituted: {out}");
     assert!(out.contains(PROSE), "acceptance prose substituted: {out}");
@@ -230,7 +236,14 @@ fn hostile_template_is_reported_and_repaired() {
         "hostile.md",
         "Task {{TASK_ID}}: {{TASK_TITLE}} — go do the thing.\n",
     );
-    let out = render_prompt(&settings_with_prompt_file(hostile), &task, &worker, None);
+    let out = render_prompt(
+        &settings_with_prompt_file(hostile),
+        &task,
+        &worker,
+        None,
+        1,
+        3,
+    );
 
     // Reported + repaired: the omission is flagged by render_prompt on
     // stderr and repaired by appending explicit "(auto-appended)" sections.
@@ -264,7 +277,7 @@ fn hostile_template_is_reported_and_repaired() {
         "full.md",
         "{{TASK_ID}} {{TASK_TITLE}} {{SCOPE}} {{ACCEPTANCE}} {{ACCEPT_CMD}} {{MODEL}} {{PROVIDER}}\n",
     );
-    let out = render_prompt(&settings_with_prompt_file(full), &task, &worker, None);
+    let out = render_prompt(&settings_with_prompt_file(full), &task, &worker, None, 1, 3);
     assert!(
         !out.contains("(auto-appended)"),
         "well-formed template must not be repaired:\n{out}"
@@ -302,6 +315,8 @@ fn shipped_worker_md_renders_clean_with_context_and_retry_block() {
         &contract_task(),
         &worker,
         None,
+        1,
+        3,
     );
     assert_prompt_contract("shipped worker.md (first attempt)", &out, &SCOPE_PATHS);
     assert!(
@@ -326,6 +341,8 @@ fn shipped_worker_md_renders_clean_with_context_and_retry_block() {
         &ctx_task,
         &worker,
         None,
+        1,
+        3,
     );
     assert!(
         out.contains("## Task context") && out.contains("read docs/CONVENTIONS.md first"),
@@ -339,19 +356,38 @@ fn shipped_worker_md_renders_clean_with_context_and_retry_block() {
     // (c) Retry: the block substitutes INTO the {{PREVIOUS_ERROR}} token.
     let block = "\n## Previous attempts\n- attempt 1: gate boom\n";
     let out = render_prompt(
-        &settings_with_prompt_file(template),
+        &settings_with_prompt_file(template.clone()),
         &contract_task(),
         &worker,
         Some(block),
+        1,
+        3,
     );
     assert!(out.contains("attempt 1: gate boom"), "retry block present");
     assert!(
         !out.contains("{{PREVIOUS_ERROR}}"),
         "token must not leak after substitution"
     );
+    // spec: worker-context-memory-mcp — the conflict-retry guidance is now
+    // a {{#CONFLICT}} conditional: a GATE-failure retry (this case) must
+    // NOT see it; only a retry whose previous error carries git's CONFLICT
+    // marker does.
     assert!(
-        out.contains("## If you are a merge-conflict retry"),
-        "template body intact"
+        !out.contains("## If you are a merge-conflict retry"),
+        "gate-failure retry must not see conflict guidance"
+    );
+    let conflict_block = "\n## Previous attempts\n- attempt 1: merge of tf/r4-contract failed: CONFLICT (content): src/one.rs\n";
+    let out = render_prompt(
+        &settings_with_prompt_file(template),
+        &contract_task(),
+        &worker,
+        Some(conflict_block),
+        1,
+        3,
+    );
+    assert!(
+        out.contains("## If you are a merge-conflict retry") && out.contains("git rebase main"),
+        "merge-conflict retry must see the rebase guidance"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

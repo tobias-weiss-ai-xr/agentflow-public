@@ -507,7 +507,14 @@ fn execute_attempt(
         // 1) Render + write prompt.
         let prompt = {
             let context = failure_context(&ctx.store.load_receipts(), id, attempt);
-            render_prompt(&ctx.st, task, worker, context.as_deref())
+            render_prompt(
+                &ctx.st,
+                task,
+                worker,
+                context.as_deref(),
+                attempt,
+                ctx.cfg.defaults.max_attempts,
+            )
         };
         // Absolute: the prompt path crosses the process boundary into the
         // agent's cwd (a worktree) — a relative state_dir would point at a
@@ -1160,6 +1167,15 @@ fn spawn_argv(st: &Settings, worker: &Worker, prompt_path: &Path) -> Vec<String>
         argv.push("--mode".to_string());
         argv.push("json".to_string());
     }
+    // spec: worker-context-memory-mcp — mcp:false is an explicit opt-OUT:
+    // pi (af's first-class CLI) documents `--no-mcp`, so it rides with the
+    // built-in flags — after `--model`/`--mode`, BEFORE the worker's own
+    // `args` (same last-wins rule) and never after the `-p @file` handoff.
+    // Other CLIs are untouched (ADR-1: af never invents flags for unmodeled
+    // CLIs); absent/true add nothing, so legacy argv stays byte-identical.
+    if worker.mcp == Some(false) && worker.cli == "pi" {
+        argv.push("--no-mcp".to_string());
+    }
     // STABLE POSITION (do not move silently): the worker's extra `args` go
     // AFTER `--model M` and BEFORE `-p @file`. After the built-in flags so a
     // caller can override anything the earlier argv set (most CLIs take the
@@ -1196,6 +1212,7 @@ const DEFAULT_PROMPT: &str = r#"You are an autonomous coding agent working in a 
 
 TASK ID: {{TASK_ID}}
 TITLE: {{TASK_TITLE}}
+ATTEMPT: {{ATTEMPT}} of {{MAX_ATTEMPTS}}
 {{#SCOPE}}
 Files you are allowed to modify:
 {{SCOPE}}
@@ -1209,7 +1226,15 @@ Acceptance gate command (run verbatim to verify this task):
 Work on TASK_ID only. Do not touch files outside the allowed scope.
 {{#CONTEXT}}Task context:
 {{CONTEXT}}
-{{/CONTEXT}}{{PREVIOUS_ERROR}}
+{{/CONTEXT}}
+{{#MEMORY}}Persistent memory: use the memory_search/memory_store/memory_stats
+tools to consult prior learnings before starting and to record durable
+insights before finishing.
+{{/MEMORY}}
+{{#CONFLICT}}This is a merge-conflict retry: your earlier work is preserved on this
+branch. Run `git rebase main`, resolve the conflicts named in the error
+below (keep both sides), re-run the acceptance gate, and commit.
+{{/CONFLICT}}{{PREVIOUS_ERROR}}
 When done, make sure the acceptance criteria hold and your changes are
 committed on the current branch."#;
 
@@ -1222,6 +1247,8 @@ pub fn render_prompt(
     task: &crate::config::Task,
     worker: &Worker,
     context: Option<&str>,
+    attempt: u32,
+    max_attempts: u32,
 ) -> String {
     // A configured template wins; if it is unreadable/missing we fall back
     // to the built-in DEFAULT_PROMPT (which carries every placeholder).
@@ -1256,6 +1283,16 @@ pub fn render_prompt(
     // otherwise the block is appended at the end (legacy placement).
     // Attempt 1 has no block, so the token renders empty.
     let previous_error = context.unwrap_or("");
+    // spec: worker-context-memory-mcp — attempt facts and capability
+    // conditionals. `{{ATTEMPT}}`/`{{MAX_ATTEMPTS}}` orient a retry; the
+    // `{{#CONFLICT}}` rebase section renders ONLY for a merge-conflict
+    // retry (git's CONFLICT marker in the previous error — gate failures
+    // and first attempts never see it); the `{{#MEMORY}}` capability
+    // section renders ONLY for workers with `mcp: true`.
+    let attempt_facts = attempt.to_string();
+    let max_attempts_facts = max_attempts.to_string();
+    let has_conflict = previous_error.contains("CONFLICT");
+    let has_memory = worker.mcp == Some(true);
     let map = [
         ("{{TASK_ID}}", task.id.as_str()),
         ("{{TASK_TITLE}}", task.title.as_str()),
@@ -1266,12 +1303,16 @@ pub fn render_prompt(
         ("{{PROVIDER}}", worker.provider.as_str()),
         ("{{CONTEXT}}", task_context.as_deref().unwrap_or("")),
         ("{{PREVIOUS_ERROR}}", previous_error),
+        ("{{ATTEMPT}}", attempt_facts.as_str()),
+        ("{{MAX_ATTEMPTS}}", max_attempts_facts.as_str()),
     ];
     let mut out = template.to_string();
     for (k, v) in map {
         out = out.replace(k, v);
     }
     out = render_conditional_section(&out, "CONTEXT", has_context);
+    out = render_conditional_section(&out, "CONFLICT", has_conflict);
+    out = render_conditional_section(&out, "MEMORY", has_memory);
     out = strip_scope_markers(&out);
 
     // Hardening: a configured template that omits a placeholder would
@@ -1522,6 +1563,47 @@ mod tests {
         st.sandbox_cmd.clear();
         let argv = spawn_argv(&st, &worker(None), &PathBuf::from("p.md"));
         assert_eq!(argv[0], "pi", "unset wrapper is a no-op");
+    }
+
+    #[test]
+    fn spawn_argv_no_mcp_only_for_pi_worker_with_mcp_false() {
+        let mut st = Settings::from_env();
+        st.sandbox_cmd = vec![];
+        // spec: worker-context-memory-mcp — mcp:false + cli:"pi" appends
+        // --no-mcp with the built-in flags, before args and always before
+        // the -p @file handoff.
+        let mut pi_off = worker(None);
+        pi_off.cli = "pi".into();
+        pi_off.mcp = Some(false);
+        pi_off.args = vec!["--flag".into()];
+        let argv = spawn_argv(&st, &pi_off, &PathBuf::from("p.md"));
+        let nomcp = argv
+            .iter()
+            .position(|a| a == "--no-mcp")
+            .expect("--no-mcp present");
+        let model = argv.iter().position(|a| a == "--model").unwrap();
+        let flag = argv.iter().position(|a| a == "--flag").unwrap();
+        let p = argv.iter().position(|a| a == "-p").unwrap();
+        assert!(nomcp > model, "--no-mcp follows --model: {argv:?}");
+        assert!(flag > nomcp, "worker args follow --no-mcp: {argv:?}");
+        assert_eq!(p, argv.len() - 2, "-p @file stays LAST: {argv:?}");
+
+        // mcp:false on a non-pi CLI: no invented flags (ADR-1).
+        let mut oc_off = worker(None);
+        oc_off.cli = "opencode".into();
+        oc_off.mcp = Some(false);
+        let argv = spawn_argv(&st, &oc_off, &PathBuf::from("p.md"));
+        assert!(!argv.contains(&"--no-mcp".to_string()), "{argv:?}");
+
+        // mcp absent (legacy) and mcp true: byte-identical legacy argv.
+        for mut w in [worker(None), worker(None)] {
+            w.cli = "pi".into();
+            let argv = spawn_argv(&st, &w, &PathBuf::from("p.md"));
+            assert!(!argv.contains(&"--no-mcp".to_string()), "{argv:?}");
+            w.mcp = Some(true);
+            let argv = spawn_argv(&st, &w, &PathBuf::from("p.md"));
+            assert!(!argv.contains(&"--no-mcp".to_string()), "{argv:?}");
+        }
     }
 
     #[test]
@@ -1979,6 +2061,8 @@ model {{MODEL}}/{{PROVIDER}}
 - attempt 1: boom
 ",
             ),
+            1,
+            3,
         );
         assert!(out.contains("# X1: do things"));
         assert!(
@@ -2074,7 +2158,7 @@ b.md"
         };
         // Default template (configured prompt file does not exist).
         let st = settings_with_prompt_file(PathBuf::from("no-such-default-template.md"));
-        let out = render_prompt(&st, &task, &worker(None), None);
+        let out = render_prompt(&st, &task, &worker(None), None, 1, 3);
         assert!(
             out.contains("cargo test --all-features --locked"),
             "default prompt must embed the task's exact accept gate command"
@@ -2089,6 +2173,8 @@ b.md"
             &task,
             &worker(None),
             None,
+            1,
+            3,
         );
         assert!(
             out.contains("cargo test --all-features --locked"),
@@ -2109,7 +2195,7 @@ b.md"
         // DEFAULT_PROMPT itself contains the markers — they must not survive.
         assert!(DEFAULT_PROMPT.contains("{{#SCOPE}}"));
         let st = settings_with_prompt_file(PathBuf::from("no-such-default-template.md"));
-        let out = render_prompt(&st, &task, &worker(None), None);
+        let out = render_prompt(&st, &task, &worker(None), None, 1, 3);
         assert!(!out.contains("{{#SCOPE}}"), "opening marker stripped");
         assert!(!out.contains("{{/SCOPE}}"), "closing marker stripped");
         assert!(out.contains("Files you are allowed to modify:"));
@@ -2137,6 +2223,8 @@ b.md"
             &task,
             &worker(None),
             None,
+            1,
+            3,
         );
         assert!(
             out.contains("src/one.rs\nsrc/two.rs"),
@@ -2169,7 +2257,14 @@ b.md"
         let _ = std::fs::create_dir_all(&dir);
         let tpl = dir.join("tpl.md");
         std::fs::write(&tpl, "## Context\n{{CONTEXT}}\n").unwrap();
-        let out = render_prompt(&settings_with_prompt_file(tpl), &task, &worker(None), None);
+        let out = render_prompt(
+            &settings_with_prompt_file(tpl),
+            &task,
+            &worker(None),
+            None,
+            1,
+            3,
+        );
         assert!(
             out.contains("read docs/CONVENTIONS.md first"),
             "{{CONTEXT}} must be replaced by the task's context"
@@ -2197,7 +2292,14 @@ b.md"
             "Task header\n{{#CONTEXT}}Remember:{{CONTEXT}}{{/CONTEXT}}\ntail\n",
         )
         .unwrap();
-        let out = render_prompt(&settings_with_prompt_file(tpl), &task, &worker(None), None);
+        let out = render_prompt(
+            &settings_with_prompt_file(tpl),
+            &task,
+            &worker(None),
+            None,
+            1,
+            3,
+        );
         assert!(
             !out.contains("{{#CONTEXT}}"),
             "opening conditional marker must not leak"
@@ -2233,7 +2335,14 @@ b.md"
         let _ = std::fs::create_dir_all(&dir);
         let tpl = dir.join("tpl.md");
         std::fs::write(&tpl, "{{#CONTEXT}}Remember:{{CONTEXT}}{{/CONTEXT}}\n").unwrap();
-        let out = render_prompt(&settings_with_prompt_file(tpl), &task, &worker(None), None);
+        let out = render_prompt(
+            &settings_with_prompt_file(tpl),
+            &task,
+            &worker(None),
+            None,
+            1,
+            3,
+        );
         assert!(
             out.contains("Remember:read CONVENTIONS"),
             "active section keeps its content with the context substituted"
@@ -2267,6 +2376,8 @@ b.md"
             &task,
             &worker(None),
             None,
+            1,
+            3,
         );
         assert!(
             out.contains("## Task context") && out.contains("no placeholder here"),
@@ -2297,6 +2408,8 @@ b.md"
             &task,
             &worker(None),
             Some(block),
+            1,
+            3,
         );
         assert!(out.contains("Head\n"), "head preserved");
         assert!(out.contains("attempt 1: gate boom"), "block substituted");
@@ -2320,7 +2433,14 @@ b.md"
         let tpl = dir.join("tpl.md");
         std::fs::write(&tpl, "Head\n{{PREVIOUS_ERROR}}\nFoot\n").unwrap();
         // Attempt 1: no failure block at all (None).
-        let out = render_prompt(&settings_with_prompt_file(tpl), &task, &worker(None), None);
+        let out = render_prompt(
+            &settings_with_prompt_file(tpl),
+            &task,
+            &worker(None),
+            None,
+            1,
+            3,
+        );
         assert!(
             !out.contains("{{PREVIOUS_ERROR}}"),
             "token renders empty on attempt 1"
@@ -2418,5 +2538,129 @@ b.md"
             tail.starts_with("acceptance gate failed (exit -):"),
             "dash exit code preserved: {tail}"
         );
+    }
+
+    // ── spec: worker-context-memory-mcp — attempt facts / CONFLICT / MEMORY ──
+
+    fn render_tpl(tpl: &str, context: Option<&str>, mcp: Option<bool>) -> String {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "af-ctxm-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let path = dir.join("tpl.md");
+        std::fs::write(&path, tpl).unwrap();
+        let task = crate::config::Task {
+            id: "CM1".into(),
+            title: "context task".into(),
+            scope: vec!["src/lib.rs".into()],
+            accept: Some("true".into()),
+            ..Default::default()
+        };
+        let mut w = worker(None);
+        w.mcp = mcp;
+        let out = render_prompt(&settings_with_prompt_file(path), &task, &w, context, 2, 4);
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    }
+
+    #[test]
+    // spec: lifecycle/prompt-rendering#attempt-facts-render-on-every-attempt
+    fn render_prompt_attempt_facts_substitute() {
+        let out = render_tpl("A={{ATTEMPT}} M={{MAX_ATTEMPTS}}\n", None, None);
+        assert!(
+            out.contains("A=2 M=4"),
+            "attempt facts substituted: {out:?}"
+        );
+        assert!(!out.contains("{{"), "no token leaks: {out:?}");
+    }
+
+    #[test]
+    // spec: lifecycle/prompt-rendering#conflict-guidance-only-for-merge-conflict-retries
+    fn render_prompt_conflict_section_only_for_conflict_retries() {
+        let tpl = "{{#CONFLICT}}REBASE-NOW{{/CONFLICT}}\n";
+        let first = render_tpl(tpl, None, None);
+        assert!(!first.contains("REBASE-NOW"), "first attempt drops section");
+        let gate_fail = render_tpl(
+            tpl,
+            Some("- attempt 1: acceptance gate failed (exit 1): boom\n"),
+            None,
+        );
+        assert!(
+            !gate_fail.contains("REBASE-NOW"),
+            "gate-failure retry drops section"
+        );
+        let conflict = render_tpl(
+            tpl,
+            Some("- attempt 1: merge of tf/CM1 failed: CONFLICT (content): src/lib.rs\n"),
+            None,
+        );
+        assert!(
+            conflict.contains("REBASE-NOW"),
+            "conflict retry keeps section"
+        );
+    }
+
+    #[test]
+    // spec: lifecycle/prompt-rendering#memory-guidance-only-for-memory-enabled-workers
+    fn render_prompt_memory_section_gated_on_worker_mcp() {
+        let tpl = "{{#MEMORY}}MEM-GUIDE{{/MEMORY}}\n";
+        assert!(
+            render_tpl(tpl, None, Some(true)).contains("MEM-GUIDE"),
+            "mcp:true renders"
+        );
+        assert!(
+            !render_tpl(tpl, None, None).contains("MEM-GUIDE"),
+            "absent drops"
+        );
+        assert!(
+            !render_tpl(tpl, None, Some(false)).contains("MEM-GUIDE"),
+            "false drops"
+        );
+    }
+
+    #[test]
+    // spec: lifecycle/prompt-rendering#memory-guidance-only-for-memory-enabled-workers
+    fn shipped_worker_md_renders_all_conditionals_both_states() {
+        // The shipped template must render clean in every state: no
+        // conditional markers leak, and the MEMORY section appears only
+        // for mcp-enabled workers.
+        let task = crate::config::Task {
+            id: "CM2".into(),
+            title: "shipped template".into(),
+            scope: vec!["src/lib.rs".into()],
+            accept: Some("true".into()),
+            ..Default::default()
+        };
+        let dir = std::env::temp_dir().join(format!("af-shipped-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let conflict_ctx = "\n## Previous attempts\n- attempt 1: merge of tf/CM2 failed: CONFLICT (content): src/lib.rs\n";
+        for (mcp, ctx) in [
+            (None, None),
+            (None, Some(conflict_ctx)),
+            (Some(true), None),
+            (Some(false), Some(conflict_ctx)),
+        ] {
+            let mut w = worker(None);
+            w.mcp = mcp;
+            let out = render_prompt(
+                &settings_with_prompt_file(PathBuf::from("prompts/worker.md")),
+                &task,
+                &w,
+                ctx,
+                1,
+                3,
+            );
+            assert!(!out.contains("{{"), "no marker leak (mcp={mcp:?}): {out:?}");
+            assert_eq!(
+                out.contains("memory_search"),
+                mcp == Some(true),
+                "memory guidance gating"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

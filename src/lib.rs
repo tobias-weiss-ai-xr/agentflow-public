@@ -11,6 +11,8 @@ pub mod cost;
 pub mod execute;
 pub mod gate;
 pub mod harness;
+pub mod mcp;
+pub mod memory;
 pub mod router;
 pub mod run;
 pub mod scheduler;

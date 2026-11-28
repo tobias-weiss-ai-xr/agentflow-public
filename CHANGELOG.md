@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Worker memory & MCP tools** (`"mcp"` worker field, tri-state): absent =
+  legacy byte-for-byte; `false` = explicit off (`--no-mcp` appended for
+  `cli: "pi"` only); `true` = builtin workers gain native pi-memory tools
+  (`memory_search`/`memory_store`/`memory_stats` on the shared
+  `~/.pi/agent/memory/experiences.json` store, append-only, corrupt store
+  degrades to empty) and MCP stdio clients (pi-compatible `mcp.json`
+  discovery via `AF_MCP_JSON`, tools as `mcp__<server>__<tool>`, per-attempt
+  child lifecycle, dead server = error result). New modules `src/memory.rs`,
+  `src/mcp.rs`, test fixture `mcp_stub`.
+- Prompt context: `{{ATTEMPT}}`/`{{MAX_ATTEMPTS}}` attempt facts,
+  `{{#CONFLICT}}` rebase guidance section (renders only on a merge-conflict
+  retry), `{{#MEMORY}}` capability section (only for `mcp: true` workers);
+  shipped `prompts/worker.md` rewritten with tightened boilerplate.
+- `AF_MCP_JSON` env override for MCP config discovery.
+
 ### Changed
 
 - README: hero concept diagram (`docs/diagrams/hero.svg`) now heads the page;

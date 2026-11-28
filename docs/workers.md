@@ -57,5 +57,6 @@ each. Kimi has no instances — it is excluded.
 
 ## See also
 
+- Worker field `"mcp": true` unlocks persistent memory + MCP tools for builtin workers — README §Worker memory & MCP tools.
 - `src/config.rs::KNOWN_PROBLEM_MODELS` — the enforcement side of this file.
 - `README.md` worker configuration section — worker schema (`api_base`, `model`, `max_in_flight`).

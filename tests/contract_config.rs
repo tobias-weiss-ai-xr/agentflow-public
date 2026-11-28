@@ -435,6 +435,39 @@ fn worker_cost_basis_is_declared_and_defaults_to_neutral() {
     assert_eq!(old.workers[0].price_per_mtok_usd, None);
 }
 
+/// The `mcp` worker field is a TRI-STATE switch: absent (`None`) keeps the
+/// legacy behaviour byte-for-byte, `false` opts out explicitly, `true`
+/// opts in to the memory/MCP capability surface. A workers.json that
+/// never mentions it loads unchanged.
+// spec: config/worker-schema-loading#mcp-absent-keeps-workers-json-unchanged
+// spec: config/worker-schema-loading#mcp-true-parses
+#[test]
+fn worker_mcp_field_is_tri_state() {
+    let d = fresh_dir("mcp-field");
+
+    let (t_tf, w_tf) = write_config(
+        &d,
+        ONE_TASK,
+        r#"{ "workers": [
+            {"name":"on","provider":"p","model":"m","mcp":true},
+            {"name":"off","provider":"p","model":"m","mcp":false}
+        ] }"#,
+    );
+    let cfg = load(&t_tf, &w_tf).expect("mcp true/false parse");
+    let on = cfg.workers.iter().find(|w| w.name == "on").unwrap();
+    let off = cfg.workers.iter().find(|w| w.name == "off").unwrap();
+    assert_eq!(on.mcp, Some(true), "mcp:true parses");
+    assert_eq!(off.mcp, Some(false), "mcp:false parses");
+
+    // Legacy file without the field: None everywhere.
+    let (t_lg, w_lg) = write_config(&d.join("legacy"), ONE_TASK, ONE_WORKER);
+    let old = load(&t_lg, &w_lg).expect("legacy loads");
+    assert_eq!(old.workers[0].mcp, None, "absent mcp => None");
+
+    // Struct Default agrees.
+    assert_eq!(Worker::default().mcp, None);
+}
+
 /// `cost::basis_label` names the KIND of measurement a declared basis is —
 /// `"priced"` for real USD/Mtok, `"sized"` for the `params_b` proxy — as a
 /// stable, allocation-free (`&'static str`) identifier, so a machine
