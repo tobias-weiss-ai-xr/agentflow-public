@@ -1566,6 +1566,8 @@ mod tests {
     }
 
     #[test]
+    // spec: config/worker-schema-loading#mcp-false-adds-the-pi-kill-switch
+    // spec: config/worker-schema-loading#mcp-false-leaves-other-clis-untouched
     fn spawn_argv_no_mcp_only_for_pi_worker_with_mcp_false() {
         let mut st = Settings::from_env();
         st.sandbox_cmd = vec![];

@@ -508,7 +508,7 @@ mod tests {
     }
 
     #[test]
-    // spec: lifecycle/mcp-tool-access#remote-and-disabled-entries-are-skipped
+    // spec: lifecycle/mcp-tool-access-for-builtin-workers#remote-and-disabled-entries-are-skipped
     fn parse_config_skips_remote_and_disabled_entries() {
         let warnings = std::sync::Mutex::new(Vec::new());
         let lk = lookup(&[("HOME", "/home/u")]);
@@ -541,6 +541,7 @@ mod tests {
 
     #[test]
     // spec: sandbox/mcp-and-memory-server-child-environment#mcp-child-env-is-minimal-and-declared
+    // spec: sandbox/mcp-and-memory-server-child-environment#unset-expansion-is-empty-not-an-error
     fn parse_config_expands_env_from_lookup() {
         let lk = lookup(&[("HOME", "/home/u"), ("CACHE", "cache")]);
         let cfg = parse_config(
@@ -556,7 +557,7 @@ mod tests {
     }
 
     #[test]
-    // spec: lifecycle/mcp-tool-access#config-discovery-order
+    // spec: lifecycle/mcp-tool-access-for-builtin-workers#config-discovery-order
     fn discover_prefers_af_mcp_json_then_home_then_repo() {
         let dir = std::env::temp_dir().join(format!("af-mcp-disc-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&dir);
@@ -606,7 +607,7 @@ mod tests {
     }
 
     #[test]
-    // spec: lifecycle/mcp-tool-access#dead-server-degrades-gracefully
+    // spec: lifecycle/mcp-tool-access-for-builtin-workers#dead-server-degrades-gracefully
     fn registry_degrades_on_dead_server() {
         let cfg = parse_config(
             r#"{"mcpServers": {"dead": {"command": "false"}}}"#,

@@ -23,6 +23,7 @@ fn stub_entry(name: &str) -> ServerEntry {
     }
 }
 
+// spec: lifecycle/mcp-tool-access-for-builtin-workers#tool-call-round-trip
 #[test]
 fn client_handshake_lists_and_calls_tools() {
     let mut cfg = agentflow::mcp::Config::default();

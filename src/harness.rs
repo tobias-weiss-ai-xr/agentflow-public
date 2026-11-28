@@ -921,6 +921,7 @@ mod tests {
 
     #[test]
     // spec: lifecycle/worker-memory-access-pi-memory#memory-tools-are-gated-on-worker-mcp
+    // spec: lifecycle/worker-memory-access-pi-memory#memory-tools-registered-only-when-enabled
     fn memory_tools_unknown_when_disabled_and_exempt_from_guards() {
         let d = wt();
         let log = |_: &str| {};
