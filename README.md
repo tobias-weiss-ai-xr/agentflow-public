@@ -240,7 +240,7 @@ unique, human-readable version with no manual version bumps in between:
 - a `.dirty` suffix is appended when the tree has uncommitted changes at
   build time.
 - Plain `X.Y.Z` is printed exactly when the build sits on a semver release
-  tag (`0.2.0` or `v0.2.0`) with a clean tree.
+  tag (`0.3.0` or `v0.3.0`) with a clean tree.
 - Outside a git checkout, `af --version` falls back to the plain crate
   version. The build never fails because of git — versioning is metadata,
   not a gate.
@@ -249,7 +249,7 @@ unique, human-readable version with no manual version bumps in between:
 
 ```sh
 bash scripts/bump-version.sh 0.2.0   # bumps Cargo.toml, syncs README docker tags,
-                                     # builds, verifies `af --version`, commits + tags v0.2.0
+                                     # builds, verifies `af --version`, commits + tags v0.3.0
 git push && git push --tags
 ```
 
@@ -267,7 +267,7 @@ automatically by `.github/workflows/release.yml` when a `v*` tag is pushed
 x86_64 build:
 
 ```sh
-curl -sfL https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/download/v0.2.0/af-linux-x64-v0.2.0.tar.gz | tar xz
+curl -sfL https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/download/v0.3.0/af-linux-x64-v0.3.0.tar.gz | tar xz
 sudo install -m0755 af /usr/local/bin/af
 af --version
 ```
