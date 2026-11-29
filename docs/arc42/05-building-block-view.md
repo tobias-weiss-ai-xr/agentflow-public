@@ -8,6 +8,7 @@ flowchart TB
     M[main.rs — CLI parse, wiring, exit codes]
     subgraph lib[agentflow crate]
       RUN[run — dispatch loop, reap, retry, budgets, auto-reuse, recover, cost, status, attach, stop]
+      DIR[director — control loop: typed actions, validation, request prompt, journal]
       EX[execute — worktree → agent CLI or builtin → gate → merge/archive]
       HARNESS[harness — native in-process agent: chat completions, tools, scope enforcement, token capture]
       WT[worktree — create/remove/merge/archive/parse/heal/clean]
@@ -31,6 +32,10 @@ flowchart TB
   RUN --> RT
   RUN --> COST
   RUN --> WT
+  RUN -->|decision points| DIR
+  DIR -->|consult_cli / complete_once| EX
+  DIR -->|memory snippets| HARNESS
+  DIR -->|rewrite tasks.json| CFG
   EX --> WT
   EX --> G
   EX --> ST
@@ -64,22 +69,23 @@ LOC measured with `wc -l` on the current tree.
 
 | Module | LOC | Responsibility | Depends on | Depended on by |
 |--------|-----|----------------|-----------|----------------|
-| `main.rs` | 837 | Parse args (`run/status/api/attach/cost/clean/recover/validate/stop/campaign`), load config, wire runtime, exit codes; legacy-layout hint before config load | `config`, `campaign`, `run` | — |
-| `campaign` | 576 | Campaign homes under `$XDG_DATA_HOME/agentflow/campaigns/<name>/`: `new` (atomic temp+rename, generated `launch.sh`, scaffolds), `ls`, `rm` (lock-aware), `migrate` (move-not-delete, cross-fs copy+verify, launcher rewrite + root delegate); pure over an injected env lookup | `config` (`xdg_*`, `legacy_state_entries`), `state` (lock), serde | `main` |
-| `config` | 2382 | Load/validate `tasks.json`, `workers.json`, `repos.json`; `Task`, `Worker`, `WorkerDefaults`, `Settings`; `resolve_state_dir` (explicit → XDG → HOME → `./.af-state`, keyed by repo basename); `touch` validation; cycle detection | serde | `run`, `execute`, `harness`, `main`, `campaign` |
-| `scheduler` | 575 | DAG build + depths, ready queue (deps, contention, priority, retry budget), deadlock detection — pure functions, no I/O | `config` | `run` |
+| `main.rs` | 975 | Parse args (`run/status/api/attach/cost/clean/recover/validate/stop/campaign`, `--no-director`), load config, wire runtime, exit codes (`0/2/3/4`); legacy-layout hint before config load | `config`, `campaign`, `run` | — |
+| `campaign` | 818 | Campaign homes under `$XDG_DATA_HOME/agentflow/campaigns/<name>/`: `new` (atomic temp+rename, generated `launch.sh`, scaffolds), `ls`, `rm` (lock-aware), `migrate` (move-not-delete, cross-fs copy+verify, launcher rewrite + root delegate); pure over an injected env lookup | `config` (`xdg_*`, `legacy_state_entries`), `state` (lock), serde | `main` |
+| `config` | 2559 | Load/validate `tasks.json` (incl. the `goal` block: `statement`, `done` gate, `director` limits), `workers.json`, `repos.json`; `Task`, `Worker`, `WorkerDefaults`, `Settings`; `resolve_state_dir` (explicit → XDG → HOME → `./.af-state`, keyed by repo basename); `touch` validation; cycle detection | serde | `run`, `execute`, `harness`, `main`, `campaign` |
+| `scheduler` | 579 | DAG build + depths, ready queue (deps, contention, priority, retry budget), deadlock detection — pure functions, no I/O | `config` | `run` |
+| `director` | 3437 | Advisory control loop for campaigns with a `goal.director` (ADR-17): `actions` (typed `Action` parse tolerant of prose/unknown kinds, pure `validate`, `apply` → atomic `tasks.json` rewrite + run-state re-arm), `prompt` (request renderer: goal, done-gate output, task facts, budgets, prior actions, memory snippets for `mcp: true`), `journal` (append-only `director.jsonl`, tolerant `read_all`, summary), `control` (`Control`: budget bookkeeping, decision-point reasons, `at_focusing` = parse → evaluate → write → journal, `cost_trigger`, `periodic_due`, status line/JSON, dry-run lines) | `config`, `state`, `gate` (via `run`), `execute` (`consult_cli`), `harness` (`complete_once`), `memory`, `transcript`, `serde_json` | `run` |
 | `router` | 453 | UCB1 worker selection from receipts; cost tie-break (declared basis); duration tie-break (measured mean) | `state`, `config` | `run` |
-| `execute` | 1798 | Task lifecycle: worktree create → prompt render → spawn agent CLI or builtin harness → gate → merge/archive; attempt/retry loop; dirty-commit; scope check; preserve_work on every failure path | `worktree`, `gate`, `state`, `subprocess`, `transcript`, `config`, `harness` | `run`, `harness`¹ |
-| `memory` | 534 | Native pi-memory access for `mcp: true` builtin workers: tolerant `Entry` parse (pi-memory schema), append-only atomic store writes (`experiences.json`, unique tmp names), keyword search (topic×3/tags×2/content×1, importance-boosted) skipping superseded/expired entries, stats counts; corrupt store degrades to empty | `state` (`now_ts`), serde | `harness` |
-| `mcp` | 627 | Minimal MCP stdio client for `mcp: true` builtin workers: pi-compatible config discovery (`AF_MCP_JSON` → `~/.pi/agent/mcp.json` → `<repo>/.pi/mcp.json`), `${VAR}` env expansion, remote (`url`) entries skipped, per-attempt child lifecycle (spawn → initialize → tools/list → tools/call → kill), reader-thread + channel, per-request timeout; dead servers degrade to error results | serde_json, std | `harness` |
-| `harness` | 957 | Native in-process agent for `cli: "builtin"`: OpenAI-compatible `/chat/completions` round-trips, tools (`bash`/`write`/`edit`, plus memory/MCP tools for `mcp: true` workers), scope enforcement, turn caps, first-class token/cost capture (no transcript parsing) | `config`, `subprocess`, `gate` (`shell`), `memory`, `mcp`, `execute`¹ | `execute` |
-| `worktree` | 1034 | `git worktree add/remove`, branch delete, merge (serialized per repo), conflict detection, archive (`<branch>-rejected-[<attempt>-]<ts>`), parse archived name, heal stale, clean, commits_ahead, is_dirty, commit_all | git subprocess | `execute`, `run` |
+| `execute` | 2734 | Task lifecycle (and `consult_cli`, the director's CLI transport): worktree create → prompt render → spawn agent CLI or builtin harness → gate → merge/archive; attempt/retry loop; dirty-commit; scope check; preserve_work on every failure path | `worktree`, `gate`, `state`, `subprocess`, `transcript`, `config`, `harness` | `run`, `harness`¹ |
+| `memory` | 541 | Native pi-memory access for `mcp: true` builtin workers: tolerant `Entry` parse (pi-memory schema), append-only atomic store writes (`experiences.json`, unique tmp names), keyword search (topic×3/tags×2/content×1, importance-boosted) skipping superseded/expired entries, stats counts; corrupt store degrades to empty | `state` (`now_ts`), serde | `harness` |
+| `mcp` | 628 | Minimal MCP stdio client for `mcp: true` builtin workers: pi-compatible config discovery (`AF_MCP_JSON` → `~/.pi/agent/mcp.json` → `<repo>/.pi/mcp.json`), `${VAR}` env expansion, remote (`url`) entries skipped, per-attempt child lifecycle (spawn → initialize → tools/list → tools/call → kill), reader-thread + channel, per-request timeout; dead servers degrade to error results | serde_json, std | `harness` |
+| `harness` | 1362 | Native in-process agent for `cli: "builtin"`: OpenAI-compatible `/chat/completions` round-trips, tools (`bash`/`write`/`edit`, plus memory/MCP tools for `mcp: true` workers), scope enforcement, turn caps, first-class token/cost capture (no transcript parsing) | `config`, `subprocess`, `gate` (`shell`), `memory`, `mcp`, `execute`¹ | `execute` |
+| `worktree` | 1093 | `git worktree add/remove`, branch delete, merge (serialized per repo), conflict detection, archive (`<branch>-rejected-[<attempt>-]<ts>`), parse archived name, heal stale, clean, commits_ahead, is_dirty, commit_all | git subprocess | `execute`, `run` |
 | `gate` | 128 | Run `accept` shell with scoped env + timeout; exit-0 contract; replay contract (`AF_GATE_REPLAY`) | `subprocess` | `execute`, `harness` (`shell`) |
-| `state` | 812 | Read/update/append `state/` JSON atomically (single writer, lock file); receipts (with `outcome`, `cost_micros`); `counts_as_verdict()`; `TaskStatus`, `AttemptPhase` | serde | `run`, `execute`, `router`, `cost` |
+| `state` | 844 | Read/update/append `state/` JSON atomically (single writer, lock file); receipts (with `outcome`, `cost_micros`); `counts_as_verdict()`; `TaskStatus`, `AttemptPhase` | serde | `run`, `execute`, `router`, `cost` |
 | `subprocess` | 545 | Spawn → optional streaming tail → wait with timeout → stall watchdog → kill-tree; `CmdKind` (Success/NonZero/Timeout/Stalled/Missing); `EnvMode` (trusted/sandbox) | std | `execute`, `gate`, `harness` |
-| `transcript` | 717 | Parse JSON Lines agent transcript → human-readable log; extract `totalTokens` + `cost.total` (micro-USD); `Usage` struct | serde_json | `execute` |
+| `transcript` | 725 | Parse JSON Lines agent transcript → human-readable log; extract `totalTokens` + `cost.total` (micro-USD); `Usage` struct | serde_json | `execute` |
 | `cost` | 441 | `Basis { Priced(f64), Sized(f64) }`; `estimate_usd`; `size_ratio`; cost-basis comparison; expense classification; waste/recovery ledger | `state`, `config` | `run` |
-| `run` | 4315 | Dispatch loop, reap, retry, budget caps, auto-reuse, `af recover`, `af cost`, `af status`, `af attach`, `af api`, `af stop`, hot-reload, heal stale, `branch_merged_into_head`, `CostFilter` | All | `main` |
+| `run` | 5622 | Dispatch loop, reap, retry, budget caps, auto-reuse, director decision points + done gate (exit `4`), `af recover`, `af cost`, `af status` (director line), `af attach`, `af api`, `af stop`, hot-reload, heal stale, `branch_merged_into_head`, `CostFilter` | All (incl. `director`) | `main` |
 | `version` | 120 | Pure version-composition rules (semver tag + clean tree → plain `X.Y.Z`; else `base+<count>.<sha>[.dirty]`); std-only, tested in-crate and shared verbatim with `build.rs` via `include!` | std (no crate internals) | `build.rs` (`include!`), `tests/version.rs` |
 
 ¹ `execute` and `harness` deliberately share `pub(crate)` helpers in both
@@ -92,7 +98,11 @@ pairing kept out of the public API (see 5.3).
   `gate` / `subprocess` / `state` / `version` import **no** other core module
   (pure data + logic); `harness` imports `config` / `subprocess` / `gate` and
   `execute` helpers; `execute` imports `worktree` / `gate` / `state` /
-  `subprocess` / `transcript` / `harness`; `run` imports everything.
+  `subprocess` / `transcript` / `harness`; `director` imports `config`,
+  `state`, `memory`, `transcript` and the two transports (`execute`'s
+  `consult_cli`, `harness::complete_once`) but never `worktree` or `gate`
+  — it cannot merge or judge (ADR-17); the done gate is run by `run` through
+  `gate::run_accept`; `run` imports everything.
 - The `execute` ↔ `harness` pairing is the deliberate exception: shared
   `pub(crate)` helpers (`changed_paths`, `scope_violations`, `agent_env`) are
   NOT public API and never cross into `run`.

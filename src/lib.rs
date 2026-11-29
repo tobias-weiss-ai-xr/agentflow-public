@@ -9,6 +9,7 @@
 pub mod campaign;
 pub mod config;
 pub mod cost;
+pub mod director;
 pub mod execute;
 pub mod gate;
 pub mod harness;

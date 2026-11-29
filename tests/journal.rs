@@ -305,6 +305,8 @@ fn phase_serializes_snake_case_in_persisted_state() {
             phase: Some(AttemptPhase::AgentDone),
             attempt_started_ts: None,
             attempt_worker: None,
+            hint: None,
+            hint_budget: None,
         },
     );
     store.save(&m).expect("save journaled state");

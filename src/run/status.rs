@@ -44,6 +44,14 @@ pub fn status_board(cfg: &Config, st: &Settings) -> String {
         out.push_str(&format!("warning: {p}\n"));
     }
     out.push_str(&board_of(cfg, &status));
+    // A declared director reports its live budget + last consultation
+    // (spec: director-activity-is-journaled); absent without `goal.director`.
+    if let Some(d) = crate::director::Control::new(cfg, st, true) {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("{}\n", d.status_line()));
+    }
     out
 }
 
@@ -127,6 +135,9 @@ pub fn status_json(cfg: &Config, st: &Settings) -> String {
                 "failure_class": failure_class,
             }),
         );
+    }
+    if let Some(d) = crate::director::Control::new(cfg, st, true) {
+        map.insert("director".into(), d.status_json());
     }
     serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
 }

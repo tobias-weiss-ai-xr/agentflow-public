@@ -1,8 +1,8 @@
 # Coverage ratchet
 
 `agentflow` enforces a **line-coverage floor** in CI so coverage can only move
-up. The measured baseline on the current tree is **95.69% of lines**; the floor
-is set just below it at **94%** and may only be raised from there.
+up. The measured baseline on the current tree is **95.0% of lines** (with the director module); the floor
+is set just below it in `.coverage-min` and may only be raised from there.
 
 ## What it enforces
 

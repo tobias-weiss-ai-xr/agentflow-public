@@ -114,7 +114,7 @@ pub(crate) fn mark_resumed_failure(
     if let Some(s) = status.get_mut(id) {
         s.last_error = Some(err.to_string());
         s.phase = None; // next attempt journals from Spawned again
-        s.state = if s.attempts >= max_attempts {
+        s.state = if s.attempts >= s.attempt_ceiling(max_attempts) {
             TaskState::Failed
         } else {
             TaskState::Ready
@@ -436,10 +436,11 @@ pub(crate) fn heal_stale_attempt(
         // terminal Failed once the crash loop has started `max_attempts`
         // attempts, so it can never re-buy the agent again.
         if let Some(s) = status.get_mut(id) {
-            if s.attempts >= max_attempts {
+            let ceiling = s.attempt_ceiling(max_attempts);
+            if s.attempts >= ceiling {
                 s.state = TaskState::Failed;
                 s.last_error = Some(format!(
-                    "previous run interrupted; retry budget exhausted ({}/{max_attempts})",
+                    "previous run interrupted; retry budget exhausted ({}/{ceiling})",
                     s.attempts
                 ));
             } else {

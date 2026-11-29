@@ -30,6 +30,8 @@ fn done_status() -> TaskStatus {
         phase: None,
         attempt_started_ts: None,
         attempt_worker: None,
+        hint: None,
+        hint_budget: None,
     }
 }
 

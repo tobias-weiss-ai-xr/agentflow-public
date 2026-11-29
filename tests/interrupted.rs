@@ -181,6 +181,8 @@ fn a_killed_attempt_is_recorded_as_interrupted_and_excluded_from_trust() {
             phase: Some(AttemptPhase::Spawned),
             attempt_started_ts: None,
             attempt_worker: None,
+            hint: None,
+            hint_budget: None,
         },
     );
     store.save(&status).unwrap();
@@ -339,6 +341,8 @@ fn the_healed_receipt_names_the_worker_and_an_upper_bound_duration() {
             phase: Some(AttemptPhase::Spawned),
             attempt_started_ts: Some(agentflow::state::now_ts() - OFFSET_S),
             attempt_worker: Some("w1".to_string()),
+            hint: None,
+            hint_budget: None,
         },
     );
     store.save(&status).unwrap();
@@ -415,6 +419,8 @@ fn a_state_without_attempt_identity_heals_as_before() {
             phase: Some(AttemptPhase::Spawned),
             attempt_started_ts: None,
             attempt_worker: None,
+            hint: None,
+            hint_budget: None,
         },
     );
     store.save(&status).unwrap();

@@ -285,6 +285,69 @@ fn native_harness_happy_path_merges() {
     assert_eq!(r.tokens, Some(20), "15 (bash turn) + 5 (final turn)");
 }
 
+// spec: director/director-responses-are-typed-actions
+// spec: director/director-activity-is-journaled
+#[test]
+fn builtin_director_is_consulted_through_the_native_harness() {
+    // Task A runs on the builtin worker `nat`; the director `boss` is a
+    // builtin worker too (`cli: "builtin"` + api_base) — consulted through
+    // `harness::complete_once`: one [system, user] request, NO tools, the
+    // model's plain text is the action array.
+    let stub = StubLlm::spawn(vec![
+        bash_turn("echo work > A.txt && git add A.txt && git commit -m w"),
+        final_turn("done"),
+        final_turn(r#"[{"kind":"give_up","reason":"nothing left to add"}]"#),
+    ]);
+    let workers = format!(
+        r#"{{ "defaults": {{ "max_attempts": 1, "accept_timeout_s": 10, "agent_timeout_s": 60 }},
+            "workers": [
+              {{ "name": "nat", "provider": "stub", "model": "stub-1",
+                 "api_base": "{}", "cli": "builtin", "max_turns": 8, "enabled": true }},
+              {{ "name": "boss", "provider": "stub", "model": "stub-1", "api_base": "{}",
+                 "cli": "builtin", "price_per_mtok_usd": 10.0, "enabled": true }}
+            ] }}"#,
+        stub.url, stub.url
+    );
+    let tasks = r#"{"goal": {"statement": "ship A", "done": "test -f missing.txt",
+                          "director": {"worker": "boss"}},
+            "tasks": [{"id": "A", "title": "touch a file", "scope": ["A.txt"], "accept": "true"}]}"#;
+    let f = fixture(tasks, &workers);
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(code, 4, "board green, done gate fails, director gives up");
+    let bodies = stub.bodies.lock().unwrap();
+    assert_eq!(bodies.len(), 3, "2 agent turns + 1 director consultation");
+    let req: serde_json::Value = serde_json::from_str(&bodies[2]).unwrap();
+    let msgs = req["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 2, "consultation = [system, user]");
+    assert_eq!(msgs[0]["role"], "system");
+    assert_eq!(msgs[1]["role"], "user");
+    assert!(msgs[1]["content"].as_str().unwrap().contains("## Goal"));
+    assert!(msgs[1]["content"].as_str().unwrap().contains("missing.txt"));
+    assert!(
+        req.get("tools").is_none(),
+        "no tools are offered to the director: {req}"
+    );
+    assert_eq!(req["model"], "stub-1");
+    drop(bodies);
+    let j = agentflow::director::Journal::new(&f.st.state_dir).read_all();
+    assert_eq!(j.len(), 1);
+    assert_eq!(j[0].reason, "goal_unmet");
+    assert_eq!(j[0].response_status, "ok");
+    assert_eq!(j[0].worker, "boss");
+    assert_eq!(j[0].actions[0].kind, "give_up");
+    assert!(j[0].actions[0].applied);
+    assert_eq!(j[0].tokens, Some(5));
+    // 5 tokens × $10/M = $0.00005 = 50 micro-USD, ledgered as measured.
+    assert_eq!(j[0].cost_micros, Some(50));
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    let d = receipts.iter().find(|r| r.task == "__director__").unwrap();
+    assert_eq!(
+        (d.worker.as_str(), d.outcome.as_str(), d.cost_micros),
+        ("boss", "consulted", Some(50))
+    );
+    let _ = std::fs::remove_dir_all(&f.dir);
+}
+
 #[test]
 fn native_harness_turn_cap_fails_and_archives() {
     // The model never stops: queue 8 identical tool-call turns; cap at 2.

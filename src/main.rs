@@ -57,6 +57,8 @@ struct Args {
     worker: Option<String>,
     task: Option<String>,
     poll: Option<u64>,
+    /// `--no-director`: never consult the director this run.
+    no_director: bool,
     json: bool,
     tasks_file: Option<PathBuf>,
     workers_file: Option<PathBuf>,
@@ -79,6 +81,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         worker: None,
         task: None,
         poll: None,
+        no_director: false,
         json: false,
         tasks_file: None,
         workers_file: None,
@@ -120,6 +123,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         match arg.as_str() {
             "--once" => a.once = true,
             "--dry-run" => a.dry_run = true,
+            "--no-director" => a.no_director = true,
             "--detach" => a.detach = true,
             "--json" => a.json = true,
             "--worker" => a.worker = Some(it.next().ok_or("--worker needs a value")?.clone()),
@@ -511,6 +515,7 @@ fn main() -> ExitCode {
                     worker_filter: args.worker.clone(),
                     task_filter: args.task.clone(),
                     poll_secs: args.poll,
+                    no_director: args.no_director,
                 };
                 run::run_loop(&cfg, &st, &opts)
             }
@@ -840,12 +845,17 @@ mod tests {
             "w1".to_string(),
             "--poll".to_string(),
             "3".to_string(),
+            "--no-director".to_string(),
         ];
         let a = parse(&argv).unwrap();
         assert_eq!(a.cmd, "run");
         assert!(a.once);
         assert_eq!(a.worker.as_deref(), Some("w1"));
         assert_eq!(a.poll, Some(3));
+        assert!(
+            a.no_director,
+            "--no-director parsed (spec: director/director-can-be-disabled-per-run)"
+        );
     }
 
     #[test]

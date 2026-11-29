@@ -77,7 +77,7 @@ pub fn ready_tasks(
         if st.state.is_terminal() {
             continue;
         }
-        if st.attempts >= max_attempts {
+        if st.attempts >= st.attempt_ceiling(max_attempts) {
             continue; // exhausted; deadlock logic will flag it
         }
         let deps_done = t.deps.iter().all(|d| {
@@ -159,7 +159,7 @@ pub fn readiness_of(
         TaskState::Failed => Readiness::Failed,
         TaskState::Running => Readiness::StaleRunning,
         TaskState::Ready => {
-            if st.attempts >= max_attempts {
+            if st.attempts >= st.attempt_ceiling(max_attempts) {
                 Readiness::Exhausted(st.attempts, max_attempts)
             } else {
                 let pending: Vec<String> = t
@@ -283,6 +283,8 @@ mod tests {
                         phase: None,
                         attempt_started_ts: None,
                         attempt_worker: None,
+                        hint: None,
+                        hint_budget: None,
                     },
                 )
             })
@@ -559,6 +561,8 @@ mod tests {
                         phase: None,
                         attempt_started_ts: None,
                         attempt_worker: None,
+                        hint: None,
+                        hint_budget: None,
                     },
                 );
             }

@@ -45,7 +45,12 @@ sequenceDiagram
       end
     end
   end
-  M-->>U: final status board (exit 0 = all done, 2 = deadlock, 3 = budget)
+  end
+  opt campaign declares a goal (director decision points: 6.7)
+    S->>G: run goal.done gate from repo root on the base branch
+    G-->>S: exit 0 → exit 0; non-zero → director consult → exit 4 when no work is created
+  end
+  M-->>U: final status board (exit 0 = all done + goal met, 2 = deadlock, 3 = budget, 4 = goal unmet)
 ```
 
 ![Runtime view — af run](assets/06-runtime.png)
@@ -156,7 +161,50 @@ ever save money.
   `--task`) as the rest of the report, so a worker's drift over a specific
   window is visible next to its trust.
 
-## 6.7 Concurrency model
+## 6.7 Director decision points (campaign with `goal.director`)
+
+Only when the campaign declares a director; a campaign without `goal`
+behaves exactly as in 6.1. The director is consulted at five decision
+points and at no other time, so its cost is bounded by the number of
+decision points, never by the number of attempts.
+
+```mermaid
+sequenceDiagram
+  participant L as run loop
+  participant C as director::Control
+  participant P as prompt
+  participant X as execute::consult_cli / harness::complete_once
+  participant D as Director worker
+  participant A as actions
+  participant F as tasks.json
+  participant J as director.jsonl
+
+  L->>L: reap / hot-reload / deadlock check
+  alt (a) deadlock · (b) task exhausted retries · (c) board green, done gate failed · (d) campaign spend crossed a budget quarter · (e) every check_every_rounds rounds
+    L->>C: at_focusing(reason, explanation, focus = task ids)
+    C->>C: may_consult? (rounds, new-task budget, director spend) → journal `skipped` and answer give_up otherwise
+    C->>P: render request (goal, done-gate output, task facts + receipt history, budgets, prior actions, memory if mcp)
+    P->>X: prompt file prompts/director-{round}.md, cwd = state dir
+    X->>D: run director worker (no tools, bounded)
+    D-->>C: JSON array of typed actions (or prose / error)
+    C->>A: parse (tolerant) → validate (pure) → apply (atomic rewrite)
+    A->>F: add/revise task (re-parse check, temp+rename) — hot-reload picks it up
+    A->>L: retry_with_hint → run-state re-arm (Ready, hint budget ≤ 2 × max_attempts)
+    C->>J: append record (round, reason, facts, raw response, verdicts, cost, duration)
+    C->>L: receipt under __director__ + Consulted { creates_work, gave_up, … }
+    alt creates_work
+      L->>L: invalidate config mtime → re-evaluate (deadlock → continue; done gate re-runs once new work is done)
+    else no work / give_up / out of rounds
+      L->>L: deadlock → exit 2 · unmet goal → print done-gate tail, exit 4
+    end
+  end
+```
+
+The director worker never executes campaign tasks (`pick_worker` skips
+it); `--no-director` short-circuits `Control::new` before the journal is
+even read; `--dry-run` prints the decision points without a consultation.
+
+## 6.8 Concurrency model
 
 - One process; per-attempt threads via `std::thread::scope`; git/agent/gate run
   as subprocesses awaited with timeouts and kill-trees (no zombies).

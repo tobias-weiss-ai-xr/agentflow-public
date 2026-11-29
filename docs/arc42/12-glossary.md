@@ -12,6 +12,9 @@
 | **Basis** | How a worker's expense is measured: `Priced(f64)` = $/Mtok, `Sized(f64)` = parameter count in billions. See `src/cost.rs`. |
 | **Branch prefix** | `AF_BRANCH_PREFIX` — prefix for worktree branches (default `tf`). Example: task `foo` with prefix `af` → branch `af/foo`. |
 | **Changed paths** | `git diff --name-only <base>...<branch>` — files changed on the attempt branch relative to the merge base. Always operates on committed state. |
+| **Director** | Advisory worker declared in `goal.director` (ADR-17). Consulted only at decision points (deadlock, retries exhausted, green board + failed done gate, spend crossing a budget quarter, every `check_every_rounds` rounds) with a JSON array of typed actions; actions are validated, applied by an atomic `tasks.json` rewrite and journaled in `<state dir>/director.jsonl`; never marks work done or merges. |
+| **Done gate** | `goal.done` — shell command run from the repo root once every in-scope task is `Done`; exit 0 = campaign achieved (exit `0`), otherwise `af run` exits `4` (after consulting the director, if declared). |
+| **Goal** | Top-level `tasks.json` block: `statement`, `done` gate, optional `done_prose`, optional `director` (`worker`, `max_rounds` 8, `max_new_tasks` 20, `check_every_rounds` 0, `max_cost_usd`). |
 | **Clean** | `af clean [--dry-run]` — removes archived rejected branches and stale worktree directories. Never removes running worktrees or base branches. |
 | **Config** | JSON files: `tasks.json` (task definitions), `workers.json` (LLM provider+model slots), optional `repos.json` (multi-repo mapping). |
 | **Cost basis** | See `Basis`. A declared basis enables expense comparison and estimation; no declared basis → neutral (excluded from cost tie-breaks). |

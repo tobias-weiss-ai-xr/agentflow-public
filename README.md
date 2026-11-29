@@ -67,6 +67,7 @@ Tasks, workers, and repos are plain JSON — full references in the
   - [Docker / Nix](#docker--nix)
 - [Versioning & releases](#versioning--releases)
 - [CLI](#cli)
+- [Goal-directed campaigns (director)](#goal-directed-campaigns-director)
 - [Campaign monitoring](#campaign-monitoring)
 - [Task schema](#task-schema-configtasksjson)
 - [Worker schema](#worker-schema-configworkersjson)
@@ -88,6 +89,7 @@ Tasks, workers, and repos are plain JSON — full references in the
 - **Honest success** — `Merged` means the base really contains the work, and it is never inferred from an exit code: if the agent exits 0 leaving a dirty worktree the harness commits that tree before judging it (so the scope check, the gate and the merge all see the same content), an attempt that ends with zero commits ahead of the base is a failure rather than a silent `Done`, and the merge is verified against the base before it is reported
 - **Work preserved on every failure path** — a stall, a timeout, a non-zero agent exit, a scope violation, a merge conflict or an interrupted campaign all archive the attempt's branch as `<branch>-rejected-[<attempt>-]<ts>`; `af recover`, or the next `af run`, can then land that work without paying an agent for it twice
 - **Dependency DAG** — `deps` ordering, critical-path priority, deadlock detection
+- **Goal-directed campaigns** — a top-level `goal` adds a `done` gate (exit `0` only when it passes, `4` when the board is green but the goal is not) and an optional **director**: an advisory worker consulted only at decision points (deadlock, exhausted retries, unmet goal, budget quarters, periodic checks) whose typed actions — validated, journaled, budgeted — can only edit the task list, never a verdict
 - **Contention avoidance** — tasks with overlapping `scope` globs are not dispatched concurrently
 - **Retry** — `max_attempts` per task, fresh branch + worktree on every attempt
 - **Self-healing** — atomic JSON state; crash-safe resume; orphan worktree cleanup at startup, plus `af clean [--dry-run]` to sweep leftovers from crashed runs — including the archived `<branch>-rejected-*` refs, whose branches are kept while their task is still running
@@ -290,7 +292,7 @@ retry without a restart (a broken file keeps the last good config and warns
 once).
 
 ```
-af run [--once] [--dry-run] [--worker NAME] [--task ID] [--poll SECS]
+af run [--once] [--dry-run] [--no-director] [--worker NAME] [--task ID] [--poll SECS]
 af status [--json]
 af api status [--json] | results --task ID
 af attach ID
@@ -308,9 +310,10 @@ af --version | -V      # prints the build version — see "Versioning & releases
 
 | Code | Meaning |
 |------|---------|
-| `0` | Done — every in-scope task reached `done` (or `--dry-run`/`--once` finished its work) |
-| `2` | Configuration error, unknown flag/command, or **deadlock** (no task can make progress) |
+| `0` | Done — every in-scope task reached `done` (or `--dry-run`/`--once` finished its work); with a campaign `goal`, only when the `done` gate exits 0 once the board is green |
+| `2` | Configuration error, unknown flag/command, or **deadlock** (no task can make progress) — with a declared director, only after it was consulted and added nothing |
 | `3` | Stopped early — the wall-clock **or token** budget was exhausted before every in-scope task could be started |
+| `4` | Goal unmet — the board is green but the campaign's `done` gate fails and the director is absent, disabled, out of rounds, or created no new work (see [Goal-directed campaigns](#goal-directed-campaigns-director)) |
 
 ### Campaign budget (`AF_MAX_WALL_CLOCK_S`)
 
@@ -481,6 +484,88 @@ campaign) is reported by name with one `warning:` line — `af cost` and
 `af status` load receipts through the checked loader — and is never allowed
 to block the command: the readable history is still accounted for.
 
+## Goal-directed campaigns (director)
+
+A campaign may declare a **goal** at the top of `config/tasks.json`. With a
+goal, the board being green is no longer enough: `af run` runs the goal's
+`done` gate from the repository root on the base branch once every in-scope
+task is `done`, and the run exits `0` only when that gate exits `0`.
+
+```json
+{
+  "_meta": { "campaign": "docs-refresh" },
+  "goal": {
+    "statement": "Every README in examples/ names the current CLI flags",
+    "done": "test -f examples/FLAGS_OK",
+    "done_prose": "A script greps every README for --no-director and writes FLAGS_OK",
+    "director": {
+      "worker": "boss",
+      "max_rounds": 8,
+      "max_new_tasks": 20,
+      "check_every_rounds": 0,
+      "max_cost_usd": 25.0
+    }
+  },
+  "tasks": [ … ]
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `statement` | The goal in one sentence — goes into every director request |
+| `done` | Shell command, run like an accept gate (`AF_GATE_REPLAY` in the env, POSIX shell); exit 0 = goal met |
+| `done_prose` | Optional natural-language success criteria for the director |
+| `director.worker` | Name of an **enabled** worker (CLI or builtin) that answers the consultations. It never executes campaign tasks — the router skips it |
+| `director.max_rounds` | Consultations the director gets (default `8`) |
+| `director.max_new_tasks` | Tasks the director may add (default `20`) |
+| `director.check_every_rounds` | Consult every N dispatch rounds (default `0` = never) |
+| `director.max_cost_usd` | Optional cost ceiling; each quarter of it is a decision point |
+
+A `goal` without `done`, a `director.worker` naming no enabled worker, or a
+non-positive limit is a configuration error (`af validate` names the field).
+Without `director`, the goal still contributes its done gate and the `4`
+exit code; without `goal`, nothing changes at all.
+
+**The director is advisory.** It is a worker like any other (the same
+`command`/`cli`/`mcp` fields, the same sandbox and env discipline) that
+receives one prompt per consultation and answers with a JSON array of typed
+actions — `add_task`, `revise_task`, `retry_with_hint`, `spawn_subtask`,
+`request_budget`, `declare_done`, `give_up`. Every action is validated
+before it takes effect (unique id, non-empty scope, an `accept` gate unless
+`manual`, only the editable fields of a not-yet-done task, re-arm budget of
+at most `2 × max_attempts`) and applied by rewriting `tasks.json`
+atomically — so the hot-reload picks the new work up and it goes through the
+same accept gate, scope guard and merge as a hand-written task. There is no
+action that marks a task done, merges a branch, edits the goal or bypasses a
+gate: the director can only *edit the task list*, never the verdicts.
+
+**Decision points.** The director is consulted only when (a) the scheduler
+detects a deadlock, (b) a task exhausts its retries (one consultation per
+reap, naming the tasks and their receipt history), (c) the board is green
+but the `done` gate fails, (d) the campaign's spent cost crosses the next
+quarter of `max_cost_usd`, or (e) every `check_every_rounds` dispatch
+rounds. Between decision points nothing is spent on the director; past
+`max_rounds`, past `max_new_tasks`, or past `max_cost_usd` the loop proceeds
+as if the director had answered `give_up` (the journal records why). The
+limits belong to the **campaign**: a resumed run inherits the consumed
+rounds and tasks from the journal.
+
+**Journal and status.** Every consultation appends one record to
+`<state dir>/director.jsonl` (round, reason, task summary, raw response,
+each action with `applied`/`ignored` and why, measured cost and duration);
+the request prompts land in `<state dir>/prompts/director-<round>.md` and
+the director's spend is ledgered under the synthetic task id `__director__`.
+`af status` prints a `director: R/max consultations used, T/max tasks
+added, last reason …` line and `af status --json` carries a `director`
+object — only when a director is declared.
+
+**Flags.** `af run --no-director` skips every consultation for that run
+(nothing is journaled) while keeping the done gate and the exit-code
+contract. `af run --dry-run` prints the worker and the decision points it
+would be consulted at, and never contacts it. `--once` never consults
+either — there is no loop to act on the answer — but a declared done gate
+still decides between `0` and `4` when the single round finishes the board.
+
 ## Campaign home
 
 Every campaign used to leave `config/<name>/`, a `state-<name>/` dir and a
@@ -536,9 +621,11 @@ Beyond the board:
   the raw record to read when the board shows a task stuck or failed
   (`af attach ID` is that file, streamed).
 - **Exit codes** of `af run`: `0` = done (every in-scope task reached
-  `done`), `2` = configuration error or deadlock (no task can make
-  progress), `3` = stopped early (`af stop`, or the wall-clock/token
-  budget cap was hit before every in-scope task started).
+  `done`, and the campaign `done` gate — if any — passed), `2` =
+  configuration error or deadlock (no task can make progress), `3` =
+  stopped early (`af stop`, or the wall-clock/token budget cap was hit
+  before every in-scope task started), `4` = board green but the goal's
+  `done` gate fails with no director action left.
 - **Hot-reload**: `af run` re-reads the tasks/workers config files each
   poll round when their mtimes change — a scope/accept fix reaches the next
   retry without a restart; a broken file keeps the last good config and

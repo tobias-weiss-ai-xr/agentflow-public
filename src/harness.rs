@@ -784,6 +784,124 @@ pub fn run(
     }
 }
 
+/// One tool-less completion for the director transport (spec:
+/// director/director-request-carries-the-campaign-state): `[system, user]`
+/// — the same turn-1 shape the loop uses, because strict gateways reject a
+/// system-only array — with NO tools, NO MCP registry and NO worktree. The
+/// model can only answer in text; every action it proposes is validated by
+/// `director::actions` afterwards. Builtin workers only (`cli: "builtin"`);
+/// CLI workers go through `execute::consult_cli`.
+pub fn complete_once(
+    worker: &Worker,
+    st: &Settings,
+    system: &str,
+    user: &str,
+    log: &dyn Fn(&str),
+) -> Output {
+    let url = format!(
+        "{}/chat/completions",
+        worker
+            .api_base
+            .as_deref()
+            .unwrap_or("")
+            .trim_end_matches('/')
+    );
+    let key = worker
+        .api_key_env
+        .as_ref()
+        .and_then(|k| std::env::var(k).ok())
+        .filter(|v| !v.is_empty());
+    let agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(st.agent_timeout_s)))
+        .http_status_as_error(false)
+        .build()
+        .new_agent();
+    let body = json!({
+        "model": worker.model,
+        "messages": [
+            {"role": "system", "content": system},
+            {"role": "user", "content": user},
+        ],
+        "max_tokens": MAX_OUTPUT_TOKENS,
+    });
+    log("harness: director consultation (single turn, no tools)");
+    let resp = match chat_once(&agent, &url, key.as_deref(), &body) {
+        Ok(r) => r,
+        Err(e) => {
+            log(&format!("harness: {e}"));
+            return Output {
+                final_text: String::new(),
+                total_tokens: 0,
+                prompt_tokens: None,
+                completion_tokens: None,
+                turns: 1,
+                stop: Stop::ProviderError,
+                error: Some(format!("harness: {e}")),
+            };
+        }
+    };
+    let total_tokens = resp
+        .pointer("/usage/total_tokens")
+        .and_then(|t| t.as_u64())
+        .unwrap_or(0);
+    let pick = |p: &str| resp.pointer(p).and_then(|t| t.as_u64());
+    let (prompt_tokens, completion_tokens) = (
+        pick("/usage/prompt_tokens"),
+        pick("/usage/completion_tokens"),
+    );
+    let (msg, calls) = match parse_message(&resp) {
+        Ok(m) => m,
+        Err(e) => {
+            log(&format!("harness: {e}"));
+            return Output {
+                final_text: String::new(),
+                total_tokens,
+                prompt_tokens,
+                completion_tokens,
+                turns: 1,
+                stop: Stop::ProviderError,
+                error: Some(format!("harness: {e}")),
+            };
+        }
+    };
+    let final_text = msg
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+    // A tool call is not an answer here: no tools were offered, so a
+    // model that emits one anyway (or answers nothing) is a protocol error.
+    if !calls.is_empty() || is_empty_response(&msg) {
+        let reason = if calls.is_empty() {
+            "provider empty response (no text, no tool_calls)"
+        } else {
+            "provider answered with tool calls although none were offered"
+        };
+        log(&format!("harness: {reason}"));
+        return Output {
+            final_text,
+            total_tokens,
+            prompt_tokens,
+            completion_tokens,
+            turns: 1,
+            stop: Stop::ProviderError,
+            error: Some(format!("harness: {reason}")),
+        };
+    }
+    log(&format!(
+        "harness: director answered ({total_tokens} tokens)"
+    ));
+    Output {
+        final_text,
+        total_tokens,
+        prompt_tokens,
+        completion_tokens,
+        turns: 1,
+        stop: Stop::Normal,
+        error: None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

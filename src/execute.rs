@@ -1150,6 +1150,72 @@ pub(crate) fn scope_violations(changed: &[String], scope: &[String]) -> Vec<Stri
 
 /// Full agent child argv: optional sandbox wrapper prefix, then the CLI and
 /// its arguments (sandbox layer 3; pure for testing).
+/// Director consultation through a CLI worker (spec:
+/// director/director-request-carries-the-campaign-state): the request
+/// prompt is written to `<state dir>/prompts/director.md` and the worker
+/// is spawned EXACTLY like a task attempt — command template or argv,
+/// `sandbox_cmd`, agent env allowlist, `agent_timeout_s`, stall watchdog —
+/// but with the repository root as cwd and NO worktree, gate or merge. The
+/// model can only answer in text. Returns the raw `CmdOut`; lifting the
+/// answer out of a `--mode json` stream is the caller's job
+/// (`transcript::parse`).
+pub(crate) fn consult_cli(
+    st: &Settings,
+    store: &Store,
+    worker: &Worker,
+    prompt: &str,
+    round: u32,
+    cwd: &Path,
+    log: &dyn Fn(&str),
+) -> CmdOut {
+    // One prompt file per consultation (spec §3.2): `director-<round>.md`.
+    let name = format!("director-{round}.md");
+    let prompt_path = std::path::absolute(store.prompt_dir().join(&name))
+        .unwrap_or_else(|_| store.prompt_dir().join(&name));
+    if let Some(parent) = prompt_path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Err(e) = fs::write(&prompt_path, prompt) {
+        log(&format!("director: write prompt: {e}"));
+        return CmdOut {
+            kind: crate::subprocess::CmdKind::NonZero,
+            code: None,
+            stdout: String::new(),
+            stderr: format!("director: write prompt: {e}"),
+        };
+    }
+    let using_command = worker.command.is_some();
+    let (cmd, args) = match &worker.command {
+        Some(tpl) => command_argv(tpl, &prompt_path),
+        None => {
+            let mut argv = spawn_argv(st, worker, &prompt_path).into_iter();
+            let c = argv.next().unwrap_or_default();
+            (c, argv.collect())
+        }
+    };
+    let (env_pairs_static, env_allow) = agent_env(worker, &|k| std::env::var(k).ok());
+    let env_pairs: Vec<(String, String)> = env_pairs_static
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+    let env_mode = if using_command {
+        crate::subprocess::EnvMode::Inherit
+    } else {
+        crate::subprocess::EnvMode::Allowlist(env_allow)
+    };
+    let stall = (st.agent_stall_s > 0).then(|| Duration::from_secs(st.agent_stall_s));
+    log(&format!("-- director worker {} --", worker.name));
+    crate::subprocess::run_with_stall(
+        &cmd,
+        &args,
+        Some(cwd),
+        &env_pairs,
+        env_mode,
+        Duration::from_secs(st.agent_timeout_s),
+        stall,
+    )
+}
+
 fn spawn_argv(st: &Settings, worker: &Worker, prompt_path: &Path) -> Vec<String> {
     let mut argv = st.sandbox_cmd.clone();
     argv.push(worker.cli.clone());

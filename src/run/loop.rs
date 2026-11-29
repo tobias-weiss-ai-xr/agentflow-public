@@ -10,7 +10,9 @@ use super::recover::heal_stale_attempt;
 use super::reuse::{reuse_before_dispatch, reuse_disabled};
 use super::status::board_of;
 use crate::config::{Config, Settings, TaskState};
+use crate::director::{campaign_spend_usd, reason, Consulted, Control};
 use crate::execute::{self, ExecCtx, Outcome};
+use crate::gate;
 use crate::router::Router;
 use crate::scheduler;
 use crate::state::{Receipt, Store, TaskStatus};
@@ -28,6 +30,10 @@ pub struct RunOptions {
     pub worker_filter: Option<String>,
     pub task_filter: Option<String>,
     pub poll_secs: Option<u64>,
+    /// `--no-director`: skip every director consultation for this run; the
+    /// goal's done gate and exit-code contract stay in force (spec:
+    /// director/director-can-be-disabled-per-run).
+    pub no_director: bool,
 }
 
 /// Escalating per-worker backoff state. `level` is the number of
@@ -153,7 +159,10 @@ fn reap(
     max_attempts: u32,
     enabled_workers: usize,
     wait: Option<Duration>,
-) {
+) -> Vec<String> {
+    // Task ids that became `Failed` (attempts exhausted / design defect) in
+    // THIS reap: the director's `retries_exhausted` decision point (b).
+    let mut exhausted: Vec<String> = Vec::new();
     let first = match wait {
         Some(d) => rx.recv_timeout(d).ok(),
         None => rx.try_recv().ok(),
@@ -242,14 +251,16 @@ fn reap(
                         "repeated identical gate failure ({}) — task design defect",
                         tail
                     ));
+                    exhausted.push(id.clone());
                     println!(
                         "  ⛐ {id} failed (attempt {}/{}): repeated identical gate failure",
                         s.attempts, max_attempts
                     );
                 } else {
                     s.last_error = Some(err.clone());
-                    if s.attempts >= max_attempts {
+                    if s.attempts >= s.attempt_ceiling(max_attempts) {
                         s.state = TaskState::Failed;
+                        exhausted.push(id.clone());
                         println!(
                             "  ✗ {id} failed (attempt {}/{}): {}",
                             s.attempts, max_attempts, err
@@ -263,6 +274,7 @@ fn reap(
         }
         let _ = store.save(status);
     }
+    exhausted
 }
 
 /// UCB1 selection among the free, enabled, filter-matching workers.
@@ -276,10 +288,20 @@ pub fn pick_worker<'a>(
     let busy = busy.lock().unwrap();
     let backoff = backoff.lock().unwrap();
     let now = std::time::Instant::now();
+    // The director never executes campaign tasks: it advises (spec:
+    // director/director-actions-are-validated-before-they-take-effect — "the
+    // director SHALL NOT be able to ... mark a task done, merge anything"),
+    // and a worker that both judges and builds would blur that line.
+    let director_worker = cfg
+        .goal
+        .as_ref()
+        .and_then(|g| g.director.as_ref())
+        .map(|d| d.worker.as_str());
     let eligible: Vec<&crate::config::Worker> = cfg
         .workers
         .iter()
         .filter(|w| w.enabled)
+        .filter(|w| Some(w.name.as_str()) != director_worker)
         .filter(|w| match filter {
             Some(f) => w.name == f,
             None => true,
@@ -361,9 +383,19 @@ pub fn pick_for_attempt<'a>(
 /// new attempts complete, avoiding full directory scans on every iteration.
 ///
 /// **Exit codes**:
-/// - `0`: all in-scope tasks done
-/// - `2`: deadlock detected
-/// - `3`: wall-clock budget exhausted
+/// - `0`: all in-scope tasks done (and the goal's done gate, when declared, passed)
+/// - `2`: deadlock detected (after a declared director had its consultation)
+/// - `3`: wall-clock/token budget exhausted, or a `af stop` drain
+/// - `4`: goal unmet — all tasks done, the done gate failed and no director
+///   action remains (goal-directed campaigns only)
+///
+/// **Director** (goal-directed campaigns, `openspec/specs/director`): a
+/// campaign with `goal.director` is consulted ONLY at decision points —
+/// (a) deadlock, (b) a task exhausted its retries, (c) all done but the done
+/// gate fails, (d) the campaign spend crossed a budget quarter, (e) every
+/// `check_every_rounds` dispatch rounds. Every consultation is journaled,
+/// every action validated; the director can only add/revise tasks and
+/// re-arm exhausted ones with a hint, never bypass a gate or merge.
 // PidFile: removes the pid file on any exit path of `run_loop` (drop runs on
 // normal returns AND on unwinding panics). A `kill -9` leaves it behind;
 // `af stop` reports a stale pid file as a warning, never fatal.
@@ -503,6 +535,21 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     let _ = std::fs::create_dir_all(&log_dir);
     let _ = std::fs::create_dir_all(store.prompt_dir());
 
+    // The director (spec: director/director-is-consulted-only-at-decision-
+    // points): `None` without a declared `goal.director`; with
+    // `--no-director` it exists but consults nothing and journals nothing,
+    // so the done gate and exit codes stay exactly as declared.
+    let mut director = Control::new(&cfg, st, !opts.no_director);
+    if director.is_some() && opts.no_director {
+        println!("director: disabled for this run (--no-director)");
+    }
+    // Tasks that exhausted their retries since the last consultation
+    // (coalesced into ONE decision point per reap) and the dispatch-round /
+    // periodic-check bookkeeping for decision points (b) and (e).
+    let mut exhausted_since_last: Vec<String> = Vec::new();
+    let mut dispatch_rounds: u32 = 0;
+    let mut checked_at_round: u32 = 0;
+
     let (tx, rx) = mpsc::channel::<(String, String, Outcome, f64)>();
     let merge_locks = worktree::MergeLocks::new();
     let worker_busy: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
@@ -624,7 +671,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
         // appended (receipt count changed). typically only 0-1 new receipts
         // per loop iteration, so this avoids full directory scans.
         let receipt_count_before = all_receipts_cache.len();
-        reap(
+        exhausted_since_last.extend(reap(
             &rx,
             &running,
             &worker_busy,
@@ -635,7 +682,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
             max_attempts,
             enabled_workers,
             wait,
-        );
+        ));
         // Check if new receipts were appended (reap or recover writes them).
         // If so, reload and update cache.
         let all_receipts_fresh = store.load_receipts();
@@ -661,6 +708,85 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
             in_scope = in_scope_of!(cfg);
         }
 
+        // Director decision points (spec: director/director-is-consulted-
+        // only-at-decision-points). (b) retries exhausted: one consultation
+        // per reap, naming every task that just gave up with its receipt
+        // history. (d) budget quarter of the CAMPAIGN's spend. (e) periodic
+        // check. Each runs at most once per iteration and only while the
+        // run is live — never in `--once`, never while draining.
+        if director.is_some() && !opts.once && !draining {
+            let mut created_work = false;
+            if !exhausted_since_last.is_empty() {
+                let ids = std::mem::take(&mut exhausted_since_last);
+                let errors: Vec<String> = ids
+                    .iter()
+                    .filter_map(|id| {
+                        let s = status.get(id)?;
+                        let e = s.last_error.as_deref()?;
+                        Some(format!("{id}: {}", e.lines().next().unwrap_or("")))
+                    })
+                    .collect();
+                let explanation = format!(
+                    "{} exhausted {} attempt(s): {}",
+                    ids.join(", "),
+                    max_attempts,
+                    errors.join("; ")
+                );
+                created_work |= consult_director(
+                    &mut director,
+                    reason::RETRIES_EXHAUSTED,
+                    explanation,
+                    &ids,
+                    &cfg,
+                    &mut status,
+                    st,
+                    &store,
+                )
+                .creates_work;
+            }
+            let campaign_spent = campaign_spend_usd(&cfg, &all_receipts_cache);
+            if let Some(why) = director
+                .as_mut()
+                .and_then(|d| d.cost_trigger(campaign_spent))
+            {
+                created_work |= consult_director(
+                    &mut director,
+                    reason::BUDGET,
+                    why,
+                    &[],
+                    &cfg,
+                    &mut status,
+                    st,
+                    &store,
+                )
+                .creates_work;
+            }
+            if dispatch_rounds > checked_at_round
+                && director
+                    .as_ref()
+                    .is_some_and(|d| d.periodic_due(dispatch_rounds))
+            {
+                checked_at_round = dispatch_rounds;
+                created_work |= consult_director(
+                    &mut director,
+                    reason::CHECK,
+                    format!("periodic check after {dispatch_rounds} dispatch round(s)"),
+                    &[],
+                    &cfg,
+                    &mut status,
+                    st,
+                    &store,
+                )
+                .creates_work;
+            }
+            // An applied action that creates work (new/revised task in
+            // tasks.json, or a re-armed task) must reach the next round:
+            // force the hot-reload to look again.
+            if created_work {
+                last_cfg_mt = None;
+            }
+        }
+
         // Cooperative stop (feedback §6.4): no NEW dispatches while draining;
         // in-flight attempts finish through their normal reap path.
         if !draining && stop_flag.exists() {
@@ -678,7 +804,49 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
         let all_done = in_scope
             .iter()
             .all(|t| matches!(status.get(&t.id).map(|s| &s.state), Some(TaskState::Done)));
-        if all_done {
+        if all_done && running.lock().unwrap().is_empty() {
+            // Goal-directed campaigns (spec: director/done-gate-decides-
+            // campaign-success): the done gate decides. Without a goal the
+            // exit-code contract is unchanged.
+            if let Some(goal) = cfg.goal.as_ref() {
+                let (passed, code, text) = run_done_gate(goal, &cfg, st);
+                if passed {
+                    println!("goal met: done gate exited 0");
+                    println!("{}", board_of(&cfg, &status));
+                    print_director_line(&director);
+                    return 0;
+                }
+                eprintln!("goal unmet: done gate `{}` exited {code}", goal.done);
+                let mut created_work = false;
+                if let Some(d) = director.as_mut() {
+                    d.set_done_output(&text);
+                    created_work = consult_director(
+                        &mut director,
+                        reason::GOAL_UNMET,
+                        format!("done gate `{}` exited {code}", goal.done),
+                        &[],
+                        &cfg,
+                        &mut status,
+                        st,
+                        &store,
+                    )
+                    .creates_work;
+                }
+                if created_work {
+                    println!(
+                        "director: new work scheduled — the done gate re-runs once it is done"
+                    );
+                    last_cfg_mt = None;
+                    continue;
+                }
+                println!("{}", board_of(&cfg, &status));
+                print_director_line(&director);
+                // The done gate's output is the LAST thing on stdout (spec:
+                // green-board-unmet-goal).
+                println!("\ndone gate output (last lines of `{}`):", goal.done);
+                print!("{}", last_lines(&text, 20));
+                return 4;
+            }
             println!("\nAll tasks done.");
             println!("{}", board_of(&cfg, &status));
             return 0;
@@ -734,11 +902,36 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
             if ready_in_scope == 0 {
                 let blocked = scheduler::find_deadlock_in(&cfg, &status, &[], &in_scope)
                     .unwrap_or_else(|| in_scope.iter().map(|t| t.id.clone()).collect());
+                // Decision point (a): a declared, enabled director gets the
+                // chance to unblock (add the missing dependency, re-arm the
+                // failed one with a hint) BEFORE the run gives up; exit 2
+                // is reported only after that consultation (spec:
+                // scheduling/deadlock-detection). `--no-director` exits 2
+                // immediately, exactly as before.
+                if director.is_some() && !opts.once {
+                    let created_work = consult_director(
+                        &mut director,
+                        reason::DEADLOCK,
+                        deadlock_explanation(&cfg, &status, &blocked),
+                        &blocked,
+                        &cfg,
+                        &mut status,
+                        st,
+                        &store,
+                    )
+                    .creates_work;
+                    if created_work {
+                        println!("director: new work scheduled — re-evaluating");
+                        last_cfg_mt = None;
+                        continue;
+                    }
+                }
                 eprintln!(
                     "DEADLOCK: no task can make progress. Blocked: {}",
                     blocked.join(", ")
                 );
                 eprintln!("{}", board_of(&cfg, &status));
+                print_director_line(&director);
                 return 2;
             }
         }
@@ -758,6 +951,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
             // iteration, so the reap has nothing to block on and the pass
             // would hot-spin re-checking git status ([spin], fixed below).
             let mut parked_pass = false;
+            let mut dispatched = 0u32;
             for t in ready {
                 if let Some(f) = &opts.task_filter {
                     if &t.id != f {
@@ -829,6 +1023,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                             s.last_error = Some(format!(
                                 "token budget exhausted: spent {spent} of {cap} max_tokens"
                             ));
+                            exhausted_since_last.push(t.id.clone());
                             let _ = store.save(&status);
                             eprintln!(
                                 "  \u{2298} {} token budget exhausted: {spent}/{cap} tokens",
@@ -879,6 +1074,12 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     s.attempt_worker = Some(worker.name.clone());
                     s.attempts + 1
                 };
+                // Retry ceiling for the pacing decision below: the
+                // configured attempts plus any director-granted hint budget.
+                let attempt_ceiling = status
+                    .get(&t.id)
+                    .map(|s| s.attempt_ceiling(max_attempts))
+                    .unwrap_or(max_attempts);
                 let _ = store.save(&status);
 
                 *worker_busy
@@ -887,6 +1088,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     .entry(worker.name.clone())
                     .or_insert(0) += 1;
                 running.lock().unwrap().insert(t.id.clone(), ());
+                dispatched += 1;
                 let log_path = log_dir.join(format!("{}.log", t.id));
                 let tx2 = tx.clone();
                 let ctx2 = ctx.clone();
@@ -927,7 +1129,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     //     other slots keep dispatching.
                     if pace_retries
                         && retry_delay_s > 0
-                        && attempt < max_attempts
+                        && attempt < attempt_ceiling
                         && matches!(out, Outcome::Failed(_))
                     {
                         // Observable: one clear line naming the task and
@@ -949,6 +1151,9 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     let _ = tx2.send((id, wname, out, wall_s));
                 });
             }
+            if dispatched > 0 {
+                dispatch_rounds += 1;
+            }
             if opts.once {
                 // --once: dispatch no more after this round; wait for in-flight.
                 while !running.lock().unwrap().is_empty() {
@@ -967,6 +1172,22 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     std::thread::sleep(Duration::from_millis(200));
                 }
                 println!("{}", board_of(&cfg, &status));
+                // `--once` never consults (no loop to act on the answer),
+                // but a declared done gate still decides 0 vs 4 when the
+                // one round happened to finish the board.
+                if let Some(goal) = cfg.goal.as_ref() {
+                    if in_scope.iter().all(|t| {
+                        matches!(status.get(&t.id).map(|s| &s.state), Some(TaskState::Done))
+                    }) {
+                        let (passed, code, text) = run_done_gate(goal, &cfg, st);
+                        if !passed {
+                            eprintln!("goal unmet: done gate `{}` exited {code}", goal.done);
+                            println!("\ndone gate output (last lines of `{}`):", goal.done);
+                            print!("{}", last_lines(&text, 20));
+                            return 4;
+                        }
+                    }
+                }
                 return 0;
             }
             // PACE-when-parked: with nothing in flight the reap blocks on
@@ -983,4 +1204,125 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
         // completion channel while work is in flight (waking the instant
         // an attempt finishes) and bounds its wait by poll_secs otherwise.
     }
+}
+
+/// One director consultation from the loop: logs to stdout, persists the
+/// run-state when an action re-armed a task, and returns the verdict
+/// summary. With no director declared (`--no-director` or no `goal`) this
+/// is a no-op returning a `Consulted` that created nothing.
+#[allow(clippy::too_many_arguments)]
+fn consult_director(
+    director: &mut Option<Control>,
+    reason: &str,
+    explanation: String,
+    focus: &[String],
+    cfg: &Config,
+    status: &mut HashMap<String, TaskStatus>,
+    st: &Settings,
+    store: &Store,
+) -> Consulted {
+    let Some(d) = director.as_mut() else {
+        return Consulted::default();
+    };
+    let log = |m: &str| println!("{m}");
+    // CLI directors run in the state dir (spec §3.2), never in the repo:
+    // the director advises, it does not touch the campaign's code.
+    let res = d.at_focusing(
+        reason,
+        explanation,
+        focus,
+        cfg,
+        status,
+        st,
+        store,
+        &st.state_dir,
+        &log,
+    );
+    if res.state_changed {
+        let _ = store.save(status);
+    }
+    res
+}
+
+fn print_director_line(director: &Option<Control>) {
+    if let Some(d) = director {
+        println!("{}", d.status_line());
+    }
+}
+
+/// The goal's done gate (spec: director/done-gate-decides-campaign-success):
+/// run from the campaign's repository root on the base branch under the
+/// accept-gate environment discipline. Returns `(passed, exit code, output)`.
+fn run_done_gate(goal: &crate::config::Goal, cfg: &Config, st: &Settings) -> (bool, i32, String) {
+    println!("\nAll tasks done. Running done gate: {}", goal.done);
+    let out = gate::run_accept(
+        &goal.done,
+        &st.repo_dir,
+        &st.gate_env,
+        Duration::from_secs(cfg.defaults.accept_timeout_s),
+        false,
+    );
+    let text = format!("{}{}", out.stdout, out.stderr);
+    (out.passed(), out.code.unwrap_or(-1), text)
+}
+
+/// Last `n` lines of a gate output, each on its own line.
+fn last_lines(text: &str, n: usize) -> String {
+    let lines: Vec<&str> = text.trim_end().lines().collect();
+    let start = lines.len().saturating_sub(n);
+    let mut out = lines[start..].join("\n");
+    if !out.is_empty() {
+        out.push('\n');
+    }
+    out
+}
+
+/// The deadlock explanation handed to the director: every blocked task with
+/// the failed (or absent) dependencies that block it, each failed one with
+/// its first error line (spec: director-request-carries-the-campaign-state
+/// — "lists t3 as blocked and t1 as failed with the first line of its last
+/// error").
+fn deadlock_explanation(
+    cfg: &Config,
+    status: &HashMap<String, TaskStatus>,
+    blocked: &[String],
+) -> String {
+    let error_of = |id: &str| {
+        status
+            .get(id)
+            .and_then(|s| s.last_error.as_deref())
+            .map(|e| e.lines().next().unwrap_or("").trim().to_string())
+            .filter(|e| !e.is_empty())
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for id in blocked {
+        let Some(t) = cfg.by_id.get(id) else {
+            parts.push(format!("{id} blocked: absent from config"));
+            continue;
+        };
+        let blockers: Vec<String> = t
+            .deps
+            .iter()
+            .filter(|d| {
+                !cfg.by_id.contains_key(*d)
+                    || matches!(status.get(*d).map(|s| &s.state), Some(TaskState::Failed))
+            })
+            .map(|d| match error_of(d) {
+                Some(e) => format!("{d} failed: {e}"),
+                None if !cfg.by_id.contains_key(d) => format!("{d} absent"),
+                None => format!("{d} failed"),
+            })
+            .collect();
+        parts.push(format!(
+            "{} blocked by {}; last error: {}",
+            id,
+            if blockers.is_empty() {
+                "nothing dispatchable".to_string()
+            } else {
+                blockers.join(", ")
+            },
+            error_of(id).unwrap_or_else(|| "-".into())
+        ));
+    }
+    format!("deadlock: {}", parts.join("; "))
 }

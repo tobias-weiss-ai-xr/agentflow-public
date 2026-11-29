@@ -36,6 +36,28 @@ pub struct TaskStatus {
     /// place a killed orchestrator's choice survives.
     #[serde(default)]
     pub attempt_worker: Option<String>,
+    /// Director hint (spec: director/director-actions-are-validated-before-they-take-effect):
+    /// a `retry_with_hint` re-arms an exhausted task with this text, which
+    /// the next attempts render into the prompt's `{{#CONTEXT}}` section.
+    /// `None` on legacy state files and for every task the director never
+    /// touched.
+    #[serde(default)]
+    pub hint: Option<String>,
+    /// Extra attempts a `retry_with_hint` granted on top of
+    /// `max_attempts` (at most `max_attempts`, i.e. `2×` in total). `None`
+    /// = no grant; a second grant on the same task is refused.
+    #[serde(default)]
+    pub hint_budget: Option<u32>,
+}
+
+impl TaskStatus {
+    /// Attempts this task may spend in total: the configured `max_attempts`
+    /// plus any director-granted `hint_budget`. Every "exhausted?" check
+    /// (scheduler readiness, reap, startup heal) goes through here so a
+    /// re-armed task is dispatched and judged consistently everywhere.
+    pub fn attempt_ceiling(&self, max_attempts: u32) -> u32 {
+        max_attempts.saturating_add(self.hint_budget.unwrap_or(0))
+    }
 }
 
 impl Default for TaskStatus {
@@ -47,6 +69,8 @@ impl Default for TaskStatus {
             phase: None,
             attempt_started_ts: None,
             attempt_worker: None,
+            hint: None,
+            hint_budget: None,
         }
     }
 }
@@ -470,7 +494,7 @@ static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// deliberately NOT `*.json` — it is `<name>.tmp-<pid>-<counter>` — so an
 /// interrupted write can never be mistaken for a receipt. The temp file is
 /// removed if the write or the rename fails.
-fn atomic_write(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
+pub(crate) fn atomic_write(dir: &Path, name: &str, data: &[u8]) -> io::Result<()> {
     let final_path = dir.join(name);
     let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!("{name}.tmp-{}-{seq}", std::process::id()));
@@ -523,6 +547,8 @@ mod tests {
                 phase: None,
                 attempt_started_ts: None,
                 attempt_worker: None,
+                hint: None,
+                hint_budget: None,
             },
         );
         store.save(&m).unwrap();
@@ -573,6 +599,8 @@ mod tests {
                 phase: Some(AttemptPhase::AgentDone),
                 attempt_started_ts: None,
                 attempt_worker: None,
+                hint: None,
+                hint_budget: None,
             },
         );
         store.save(&m).unwrap();

@@ -1333,3 +1333,188 @@ fn task_readonly_parses_and_validates() {
         "readonly+accept is contradictory, naming the task: {err}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// spec: config/campaign-goal-block — `tasks.json`'s optional top-level
+// `goal` block and the validation `af validate` performs on it.
+// ---------------------------------------------------------------------------
+
+/// A well-formed goal block: statement + done gate + director limits, all
+/// visible on the loaded `Config`, with the documented defaults applied to
+/// the limits the operator left out.
+#[test]
+fn goal_block_parses_with_director_defaults() {
+    let d = fresh_dir("goal-ok");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "goal": {
+              "statement": "Every module has a README",
+              "done": "test -f DONE.txt",
+              "done_prose": "- [ ] README exists",
+              "director": { "worker": "w1", "max_rounds": 3, "max_cost_usd": 1.5 }
+            },
+            "tasks": [{"id":"A","title":"a","accept":"true"}] }"#,
+        ONE_WORKER,
+    );
+    let cfg = load(&tasks, &workers).expect("goal campaign loads");
+    let goal = cfg.goal.as_ref().expect("goal is exposed on the config");
+    assert_eq!(goal.statement, "Every module has a README");
+    assert_eq!(goal.done, "test -f DONE.txt");
+    assert_eq!(goal.done_prose.as_deref(), Some("- [ ] README exists"));
+    let dir = goal.director.as_ref().expect("director parsed");
+    assert_eq!(dir.worker, "w1");
+    assert_eq!(dir.max_rounds, Some(3));
+    assert_eq!(dir.max_cost_usd, Some(1.5));
+    // Documented defaults for the limits left out.
+    assert_eq!(dir.rounds(), 3, "declared max_rounds wins");
+    assert_eq!(dir.new_tasks(), 20, "default max_new_tasks is 20");
+    assert_eq!(
+        dir.check_every(),
+        0,
+        "default check_every_rounds is 0 (never)"
+    );
+    // A goal with no director is legal (done gate + exit-code contract only).
+    let d2 = fresh_dir("goal-no-director");
+    let (t2, w2) = write_config(
+        &d2,
+        r#"{ "goal": { "statement": "s", "done": "true" }, "tasks": [] }"#,
+        ONE_WORKER,
+    );
+    let cfg2 = load(&t2, &w2).expect("goal without director loads");
+    assert!(cfg2.goal.is_some() && cfg2.goal.as_ref().unwrap().director.is_none());
+}
+
+// spec: config/campaign-goal-block#absent-goal-is-a-no-op
+#[test]
+fn absent_goal_is_a_no_op() {
+    let d = fresh_dir("goal-absent");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "tasks": [{"id":"A","title":"a","accept":"true"}] }"#,
+        ONE_WORKER,
+    );
+    let cfg = load(&tasks, &workers).expect("legacy file loads exactly as before");
+    assert!(
+        cfg.goal.is_none(),
+        "no goal key ⇒ no goal, nothing else changes"
+    );
+    assert_eq!(cfg.tasks.len(), 1);
+    // The warnings are exactly the legacy ones (the cost-basis note is
+    // pre-existing); nothing goal-related appears.
+    assert!(
+        !cfg.warnings.iter().any(|w| w.contains("goal")),
+        "{:?}",
+        cfg.warnings
+    );
+}
+
+// spec: config/campaign-goal-block#goal-without-done-gate-is-rejected
+#[test]
+fn goal_without_done_gate_is_rejected() {
+    let d = fresh_dir("goal-no-done");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "goal": { "statement": "s" }, "tasks": [] }"#,
+        ONE_WORKER,
+    );
+    let err = load(&tasks, &workers).unwrap_err();
+    assert!(
+        err.contains("goal.done"),
+        "the error names the missing field: {err}"
+    );
+    // The sibling case: a goal with a done gate but no statement.
+    let d2 = fresh_dir("goal-no-statement");
+    let (t2, w2) = write_config(
+        &d2,
+        r#"{ "goal": { "done": "true" }, "tasks": [] }"#,
+        ONE_WORKER,
+    );
+    let err2 = load(&t2, &w2).unwrap_err();
+    assert!(err2.contains("goal.statement"), "{err2}");
+    // Blank text counts as missing.
+    let d3 = fresh_dir("goal-blank-statement");
+    let (t3, w3) = write_config(
+        &d3,
+        r#"{ "goal": { "statement": "  ", "done": "true" }, "tasks": [] }"#,
+        ONE_WORKER,
+    );
+    assert!(load(&t3, &w3).unwrap_err().contains("goal.statement"));
+}
+
+// spec: config/campaign-goal-block#director-naming-an-unknown-worker-is-rejected
+#[test]
+fn director_naming_an_unknown_worker_is_rejected() {
+    let d = fresh_dir("goal-unknown-director");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "goal": { "statement": "s", "done": "true",
+                        "director": { "worker": "ghost" } },
+            "tasks": [] }"#,
+        ONE_WORKER,
+    );
+    let err = load(&tasks, &workers).unwrap_err();
+    assert!(
+        err.contains("ghost") && err.contains("goal.director.worker"),
+        "names the worker AND the field: {err}"
+    );
+    // A DISABLED worker is "unknown" to the director too.
+    let d2 = fresh_dir("goal-disabled-director");
+    let (t2, w2) = write_config(
+        &d2,
+        r#"{ "goal": { "statement": "s", "done": "true",
+                        "director": { "worker": "off" } },
+            "tasks": [] }"#,
+        r#"{ "workers": [
+              {"name":"w1","provider":"openai","model":"m","enabled":true},
+              {"name":"off","provider":"openai","model":"m","enabled":false} ] }"#,
+    );
+    let err2 = load(&t2, &w2).unwrap_err();
+    assert!(
+        err2.contains("off") && err2.contains("goal.director.worker"),
+        "{err2}"
+    );
+}
+
+// spec: config/campaign-goal-block#negative-limit-is-rejected
+#[test]
+fn non_positive_director_limit_is_rejected() {
+    let cases: [(&str, &str); 5] = [
+        ("rounds", r#"{ "worker":"w1", "max_rounds": -1 }"#),
+        ("tasks", r#"{ "worker":"w1", "max_new_tasks": 0 }"#),
+        ("check", r#"{ "worker":"w1", "check_every_rounds": -2 }"#),
+        ("cost", r#"{ "worker":"w1", "max_cost_usd": 0 }"#),
+        ("frac", r#"{ "worker":"w1", "max_rounds": 2.5 }"#),
+    ];
+    let expected = [
+        "goal.director.max_rounds",
+        "goal.director.max_new_tasks",
+        "goal.director.check_every_rounds",
+        "goal.director.max_cost_usd",
+        "goal.director.max_rounds",
+    ];
+    for (i, (label, director)) in cases.iter().enumerate() {
+        let d = fresh_dir(&format!("goal-bad-limit-{label}"));
+        let body = format!(
+            r#"{{ "goal": {{ "statement": "s", "done": "true", "director": {director} }},
+                 "tasks": [] }}"#
+        );
+        let (tasks, workers) = write_config(&d, &body, ONE_WORKER);
+        let err = load(&tasks, &workers).unwrap_err();
+        assert!(
+            err.contains(expected[i]),
+            "{label}: the error names the limit: {err}"
+        );
+    }
+    // `check_every_rounds: 0` is the documented "never" default, so an
+    // explicit 0 is fine — only NEGATIVE values are rejected there.
+    let d = fresh_dir("goal-check-zero");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "goal": { "statement": "s", "done": "true",
+                        "director": { "worker":"w1", "check_every_rounds": 0 } },
+            "tasks": [] }"#,
+        ONE_WORKER,
+    );
+    let cfg = load(&tasks, &workers).expect("check_every_rounds 0 is legal");
+    assert_eq!(cfg.goal.unwrap().director.unwrap().check_every(), 0);
+}

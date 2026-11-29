@@ -81,9 +81,16 @@ flowchart TD
   EX --> TX
   EX --> SUB
   SCH --> CFG
+  DIR[Director: typed actions, validation, prompt, journal, control]
+  RUN -->|decision points| DIR
+  DIR -->|consult worker| EX
+  DIR -->|rewrite tasks.json| CFG
 ```
 
 ![Solution strategy](assets/04-strategy.png)
+
+*(The Mermaid source above is authoritative; the rendered PNG does not yet
+show the `director` module.)*
 
 ## 4.4 Feature evolution (14 dogfooding rounds)
 
@@ -102,3 +109,4 @@ flowchart TD
 | 12 | touch/clean/recover | `touch` validation, `af clean` prunes archives, `af recover --task ID` |
 | 13 | work integrity + auto-recover | dirty worktree committed, zero-commits = failure, merge verified, archive on ALL failure paths, auto-reuse |
 | 14 | recovery ledger | archive name encodes attempt, `recovered` receipt, `af cost` RECOVERED line, `--attempt N` flag |
+| — | goal-directed campaigns (ADR-17) | `goal` block with `done` gate (exit `4`), advisory `director` consulted only at five decision points; typed actions validated → applied → journaled, bounded by rounds/tasks/cost; `--no-director`; a campaign without `goal` is unchanged |

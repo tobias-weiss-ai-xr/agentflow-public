@@ -137,6 +137,16 @@ These three checks close:
   to scope check)
 - The **zero-change false success** (empty task needs `manual: true`)
 
+A campaign can extend the same honesty to the **goal** (ADR-17): `goal.done`
+is a shell gate run from the repo root once every in-scope task is `Done`.
+A green board whose gate fails is **not** success — `af run` consults the
+director (if declared) and otherwise exits `4`, printing the gate's output.
+The director is advisory: it can add/revise tasks and re-arm a failed one
+with a hint, each validated and journaled (`<state dir>/director.jsonl`),
+never mark work done or merge — new work passes through the same gate,
+scope check and merge as hand-written work, and the director's spend is
+ledgered under the synthetic task `__director__`.
+
 ## 8.5 Work Preservation
 
 On **every failure path** the attempt's committed work is preserved in a branch

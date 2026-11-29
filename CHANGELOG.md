@@ -9,6 +9,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Goal-directed campaigns and the director (ADR-17).** `config/tasks.json`
+  may declare a top-level `goal` — `statement`, a `done` shell gate (run from
+  the repo root once every in-scope task is done; exit 0 = exit `0`, a
+  failing gate = new exit code `4`) and an optional `director` worker
+  (`max_rounds` 8, `max_new_tasks` 20, `check_every_rounds` 0,
+  `max_cost_usd`). The director is an ordinary worker entry consulted ONLY
+  at decision points — deadlock, a task exhausting its retries, a green board
+  whose done gate fails, the campaign's spend crossing a quarter of
+  `max_cost_usd`, every `check_every_rounds` dispatch rounds — and answers
+  with a JSON array of typed actions (`add_task`, `revise_task`,
+  `retry_with_hint`, `spawn_subtask`, `request_budget`, `declare_done`,
+  `give_up`). Actions are parsed tolerantly, validated by pure rules,
+  applied through an atomic `tasks.json` rewrite (hot-reload picks them up;
+  new work goes through the normal gate/scope/merge pipeline) and journaled
+  to `<state dir>/director.jsonl` with `__director__` receipts; the limits
+  belong to the campaign and survive restarts. No action can mark a task
+  done, merge, or change the goal; the director never executes campaign
+  tasks. `af run --no-director` disables it per run (done gate and exit
+  codes stay), `--dry-run` prints the decision points without consulting,
+  `af status [--json]` shows a `director:` line / object only when
+  declared. New `src/director/` module (actions, prompt, journal, control),
+  `harness::complete_once` for builtin directors, 24 unit + 14 offline E2E
+  tests (`tests/e2e_director.rs`, scripted shell director).
 - **`af campaign new|ls|rm|migrate`** — campaign homes outside the repo
   (`src/campaign.rs`, new `campaign` module). `new <name> [--repos FILE]`
   creates `$XDG_DATA_HOME/agentflow/campaigns/<name>/` atomically with an

@@ -160,6 +160,7 @@ mod tests {
             repos: BTreeMap::new(),
             warnings: vec![],
             module_map: None,
+            goal: None,
         }
     }
 
@@ -200,6 +201,8 @@ mod tests {
             phase,
             attempt_started_ts: None,
             attempt_worker: None,
+            hint: None,
+            hint_budget: None,
         }
     }
 
@@ -275,6 +278,8 @@ mod tests {
                 phase: None,
                 attempt_started_ts: None,
                 attempt_worker: None,
+                hint: None,
+                hint_budget: None,
             },
         );
         status.insert(
@@ -286,6 +291,8 @@ mod tests {
                 phase: None,
                 attempt_started_ts: None,
                 attempt_worker: None,
+                hint: None,
+                hint_budget: None,
             },
         );
         let board = board_of(&cfg, &status);
@@ -328,6 +335,8 @@ mod tests {
                 phase: None,
                 attempt_started_ts: None,
                 attempt_worker: None,
+                hint: None,
+                hint_budget: None,
             },
         );
         Store::new(st.state_dir.clone()).save(&status).unwrap();

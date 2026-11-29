@@ -69,6 +69,7 @@ fn cfg_of(tasks: Vec<Task>) -> Config {
         repos: BTreeMap::new(),
         warnings: vec![],
         module_map: None,
+        goal: None,
     }
 }
 
@@ -86,6 +87,8 @@ fn status_with(pairs: &[(&str, TaskState, u32)]) -> HashMap<String, TaskStatus> 
                     phase: None,
                     attempt_started_ts: None,
                     attempt_worker: None,
+                    hint: None,
+                    hint_budget: None,
                 },
             )
         })

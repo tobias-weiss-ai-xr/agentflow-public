@@ -61,6 +61,11 @@ pub struct Transcript {
     /// Usage from the LAST event that carried one — the authoritative
     /// final total. `None` when no event did.
     pub usage: Option<Usage>,
+    /// The LAST assistant message's text (the answer a non-tool reply
+    /// ends with). `None` when no assistant message carried text — the
+    /// director transport (spec: director/director-request-carries-the-
+    /// campaign-state) reads its JSON action array from here.
+    pub final_text: Option<String>,
 }
 
 /// Parse a captured `--mode json` stdout stream.
@@ -138,6 +143,9 @@ pub fn parse(stdout: &str) -> Transcript {
                             .get("role")
                             .and_then(Value::as_str)
                             .unwrap_or("assistant");
+                        if role == "assistant" {
+                            t.final_text = Some(text.clone());
+                        }
                         match role {
                             "assistant" | "user" => lines.push(format!("{role}: {text}")),
                             other => lines.push(format!("[{other}]\n{text}")),

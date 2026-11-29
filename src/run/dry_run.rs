@@ -154,6 +154,11 @@ pub fn dry_run(cfg: &Config, st: &Settings) -> i32 {
             );
         }
     }
+    // A declared director: the decision points at which a run WOULD consult
+    // (spec: cli/run-commands) — a dry run never contacts it.
+    for line in crate::director::dry_run_lines(cfg, &status) {
+        println!("  {line}");
+    }
     println!("  ({ready_now} ready now; nothing was created or changed)");
     0
 }

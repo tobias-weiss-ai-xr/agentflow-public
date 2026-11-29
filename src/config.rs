@@ -386,6 +386,12 @@ pub struct Config {
     pub workers: Vec<Worker>,
     pub defaults: WorkerDefaults,
     pub by_id: HashMap<String, Task>,
+    /// The campaign goal block (spec: config/campaign-goal-block), declared
+    /// at the top level of `tasks.json`. `None` = no goal: the campaign
+    /// loads, validates and runs exactly as before (a hard contract, pinned
+    /// by the unchanged legacy suite). `Some` adds the done gate + exit-code
+    /// contract and, with a `director`, the advisory control loop.
+    pub goal: Option<Goal>,
     /// Named repositories (multi-repo mode, optional). Missing/empty map =
     /// single-repo mode: every task targets `AF_REPO_DIR`.
     pub repos: BTreeMap<String, PathBuf>,
@@ -399,10 +405,18 @@ pub struct Config {
     pub warnings: Vec<String>,
 }
 
+/// The raw shape of `tasks.json` as read from disk. Public so the director's
+/// `tasks.json` rewriter can re-parse its own output and refuse an
+/// unloadable write (`director::actions::TasksDoc`); construct it through
+/// `load`/serde, never literally.
 #[derive(Debug, Clone, Default, Deserialize)]
-struct TasksFile {
+pub struct TasksFile {
     #[serde(default)]
     _meta: Option<serde_json::Value>,
+    /// Campaign goal block (spec: config/campaign-goal-block). Absent =
+    /// feature off; present = validated by `validate_goal` below.
+    #[serde(default)]
+    pub goal: Option<Goal>,
     /// ADR-16 (code-graph-assisted task scoping): optional path to a static
     /// JSON module map declared by the campaign at the TOP LEVEL of
     /// tasks.json (sibling of `_meta`/`tasks`). Consumed by `af validate`;
@@ -410,7 +424,7 @@ struct TasksFile {
     #[serde(default)]
     module_map: Option<String>,
     #[serde(default)]
-    tasks: Vec<Task>,
+    pub tasks: Vec<Task>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -433,6 +447,13 @@ pub fn load(tasks_path: &Path, workers_path: &Path) -> Result<Config, String> {
         .map_err(|e| format!("parse {}: {e}", workers_path.display()))?;
 
     let mut warnings = validate(&tf.tasks, &wf.workers)?;
+
+    // Campaign goal block (spec: config/campaign-goal-block): hard errors,
+    // so `af validate` exits 2 naming the broken field BEFORE any agent is
+    // paid. An absent block is a no-op.
+    if let Some(goal) = &tf.goal {
+        validate_goal(goal, &wf.workers)?;
+    }
 
     // ADR-16: the module map is declared at the top level of tasks.json.
     // Relative paths resolve against the tasks file's parent directory so a
@@ -488,7 +509,160 @@ pub fn load(tasks_path: &Path, workers_path: &Path) -> Result<Config, String> {
         defaults: wf.defaults,
         by_id,
         warnings,
+        goal: tf.goal,
     })
+}
+
+// ---------------------------------------------------------------------------
+// Campaign goal block (spec: config/campaign-goal-block)
+// ---------------------------------------------------------------------------
+
+/// The campaign goal: a `statement` of intent, a `done` shell gate that must
+/// exit 0 for the campaign to count as achieved, an optional human
+/// `done_prose` checklist, and an optional advisory `director`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Goal {
+    #[serde(default)]
+    pub statement: String,
+    #[serde(default)]
+    pub done: String,
+    #[serde(default)]
+    pub done_prose: Option<String>,
+    #[serde(default)]
+    pub director: Option<DirectorConfig>,
+}
+
+/// The advisory director's worker and hard limits. Limits are `Option` so
+/// validation can tell "absent" (documented default) from "present but
+/// unusable" (rejected, naming the field) — a plain `u32` field would turn
+/// `-1` into an anonymous serde type error instead.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DirectorConfig {
+    /// The worker (an ENABLED entry in `workers.json`) the director is
+    /// consulted through. Never dispatched task work.
+    pub worker: String,
+    #[serde(default, deserialize_with = "de_max_rounds")]
+    pub max_rounds: Option<u32>,
+    #[serde(default, deserialize_with = "de_max_new_tasks")]
+    pub max_new_tasks: Option<u32>,
+    #[serde(default, deserialize_with = "de_max_cost_usd")]
+    pub max_cost_usd: Option<f64>,
+    #[serde(default, deserialize_with = "de_check_every_rounds")]
+    pub check_every_rounds: Option<u32>,
+}
+
+impl DirectorConfig {
+    pub const DEFAULT_MAX_ROUNDS: u32 = 8;
+    pub const DEFAULT_MAX_NEW_TASKS: u32 = 20;
+
+    /// Consultation budget for the whole run (declared, else 8).
+    pub fn rounds(&self) -> u32 {
+        self.max_rounds.unwrap_or(Self::DEFAULT_MAX_ROUNDS)
+    }
+
+    /// How many tasks the director may add over the whole run (declared,
+    /// else 20).
+    pub fn new_tasks(&self) -> u32 {
+        self.max_new_tasks.unwrap_or(Self::DEFAULT_MAX_NEW_TASKS)
+    }
+
+    /// Consult every N dispatch rounds; 0 (the default) = never.
+    pub fn check_every(&self) -> u32 {
+        self.check_every_rounds.unwrap_or(0)
+    }
+
+    /// Cost ceiling in USD for director consultations; `None` = uncapped.
+    pub fn cost_cap(&self) -> Option<f64> {
+        self.max_cost_usd
+    }
+}
+
+/// Hard validation of the goal block. Every error names the broken field so
+/// `af validate`'s exit-2 message points at the line to fix.
+pub fn validate_goal(goal: &Goal, workers: &[Worker]) -> Result<(), String> {
+    if goal.statement.trim().is_empty() {
+        return Err("goal.statement must be a non-empty text".to_string());
+    }
+    if goal.done.trim().is_empty() {
+        return Err(
+            "goal.done must be a non-empty shell command that exits 0 once the goal is reached"
+                .to_string(),
+        );
+    }
+    if let Some(d) = &goal.director {
+        if !workers.iter().any(|w| w.name == d.worker && w.enabled) {
+            return Err(format!(
+                "goal.director.worker '{}' names no enabled worker",
+                d.worker
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// One optional integer limit: absent/`null` → `None`; present → a whole
+/// number `>= min`, else an error naming `field`. Deserialization is where
+/// the raw value is still visible, so `-1` is reported as
+/// `goal.director.max_rounds` instead of serde's anonymous type error.
+fn de_limit<'de, D>(d: D, field: &str, min: u64) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => match n.as_u64() {
+            Some(u) if u >= min && u <= u32::MAX as u64 => Ok(Some(u as u32)),
+            _ => Err(serde::de::Error::custom(format!(
+                "{field} must be a positive whole number (got {n})"
+            ))),
+        },
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "{field} must be a positive whole number (got {other})"
+        ))),
+    }
+}
+
+fn de_max_rounds<'de, D>(d: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_limit(d, "goal.director.max_rounds", 1)
+}
+
+fn de_max_new_tasks<'de, D>(d: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    de_limit(d, "goal.director.max_new_tasks", 1)
+}
+
+fn de_check_every_rounds<'de, D>(d: D) -> Result<Option<u32>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    // 0 is the documented "never" default, so only negatives are rejected.
+    de_limit(d, "goal.director.check_every_rounds", 0)
+}
+
+fn de_max_cost_usd<'de, D>(d: D) -> Result<Option<f64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use serde::Deserialize;
+    let raw = Option::<serde_json::Value>::deserialize(d)?;
+    match raw {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n))
+            if n.as_f64().is_some_and(|v| v.is_finite() && v > 0.0) =>
+        {
+            Ok(n.as_f64())
+        }
+        Some(other) => Err(serde::de::Error::custom(format!(
+            "goal.director.max_cost_usd must be a positive number (got {other})"
+        ))),
+    }
 }
 
 /// ADR-16: a `module_map` declared relative in tasks.json resolves against
@@ -535,7 +709,7 @@ fn cost_basis_is_usable(v: f64) -> bool {
 const KNOWN_PROBLEM_MODELS: &[&str] = &["kimi"];
 
 /// Returns warnings (non-fatal) or a hard error.
-fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>, String> {
+pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     // unique ids
     let mut seen: HashSet<&str> = HashSet::new();
@@ -1245,6 +1419,7 @@ pub fn load_workers_str(json: &str) -> Result<Config, String> {
         repos: BTreeMap::new(),
         module_map: None,
         warnings,
+        goal: None,
     })
 }
 
@@ -2233,6 +2408,7 @@ mod repo_tests {
             repos: BTreeMap::new(),
             module_map: None,
             warnings: vec![],
+            goal: None,
         };
         let mk = |repo: &str| Task {
             id: "t".into(),
@@ -2288,6 +2464,7 @@ mod repo_tests {
             repos: BTreeMap::new(),
             module_map: None,
             warnings: vec![],
+            goal: None,
         };
         cfg.by_id = cfg
             .tasks
