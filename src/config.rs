@@ -987,15 +987,128 @@ pub(crate) fn prompt_file_override(lookup: &dyn Fn(&str) -> Option<String>) -> P
     }
 }
 
+/// State-directory resolution (campaign home layout). Pure over an injected
+/// lookup so the precedence rules are testable without touching the process
+/// environment (the race-prone pattern the `env_fallback` unit tests avoid).
+///
+/// Order: an explicit, non-empty `AF_STATE_DIR` wins exactly as given
+/// (relative stays relative — byte-identical to the pre-XDG behavior); else
+/// `$XDG_STATE_HOME/agentflow/<repo-basename>`; `XDG_STATE_HOME` defaults to
+/// `$HOME/.local/state`; with no `HOME` either (containers) a hidden dir in
+/// the cwd is used so the function can never panic and never picks `.`.
+pub fn resolve_state_dir(lookup: &dyn Fn(&str) -> Option<String>, repo_dir: &Path) -> PathBuf {
+    if let Some(p) = lookup("AF_STATE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(p);
+    }
+    // A relative `.` is useless as a namespace (every repo would be
+    // `default`): when AF_REPO_DIR is unset the operator is standing in the
+    // repo they launch, so key by the cwd's real name.
+    let key = if repo_dir == Path::new(".") {
+        std::env::current_dir().unwrap_or_else(|_| repo_dir.to_path_buf())
+    } else {
+        repo_dir.to_path_buf()
+    };
+    xdg_dir(lookup, "XDG_STATE_HOME", "state")
+        .join("agentflow")
+        .join(repo_basename(&key))
+}
+
+/// `<state dir>/worktrees` unless `AF_WORKTREE_ROOT` names another root.
+/// Derived from the RESOLVED state dir, so the XDG default moves worktrees
+/// out of the source tree together with receipts.
+pub(crate) fn worktree_root_for(
+    lookup: &dyn Fn(&str) -> Option<String>,
+    state_dir: &Path,
+) -> PathBuf {
+    match lookup("AF_WORKTREE_ROOT").filter(|v| !v.is_empty()) {
+        Some(p) => PathBuf::from(p),
+        None => state_dir.join("worktrees"),
+    }
+}
+
+/// `$XDG_DATA_HOME` (default `$HOME/.local/share`); a relative or empty XDG
+/// value is malformed per the XDG Base Dir spec and is ignored.
+pub(crate) fn xdg_data_home(lookup: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    xdg_dir(lookup, "XDG_DATA_HOME", "share")
+}
+
+fn xdg_dir(lookup: &dyn Fn(&str) -> Option<String>, var: &str, leaf: &str) -> PathBuf {
+    if let Some(p) = lookup(var).filter(|v| !v.is_empty()) {
+        if Path::new(p.as_str()).is_absolute() {
+            return PathBuf::from(p);
+        }
+    }
+    match lookup("HOME").filter(|v| !v.is_empty()) {
+        Some(h) => PathBuf::from(h).join(".local").join(leaf),
+        None => PathBuf::from(".af-state"),
+    }
+}
+
+/// Last meaningful path component of a repo dir; `default` for `.`, `..`,
+/// `/` and empty inputs (two campaigns against an unnamed repo share that
+/// namespace — the single-writer state lock keeps them apart).
+pub(crate) fn repo_basename(repo_dir: &Path) -> String {
+    repo_dir
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .next_back()
+        .unwrap_or_else(|| "default".to_string())
+}
+
+/// Number of legacy layout entries in `cwd`: a `state/` dir or any `state-*`
+/// entry. Drives the one-line `af campaign migrate` hint. Zero on any read
+/// error (a hint must never break a command).
+pub fn legacy_state_entries(cwd: &Path) -> usize {
+    if !in_git_worktree(cwd) {
+        return 0;
+    }
+    let Ok(rd) = std::fs::read_dir(cwd) else {
+        return 0;
+    };
+    rd.flatten()
+        .filter(|e| {
+            let n = e.file_name();
+            let n = n.to_string_lossy();
+            n == "state" || n.starts_with("state-")
+        })
+        .count()
+}
+
+/// `true` when `dir` or an ancestor holds a `.git` entry — the "this is a
+/// source tree" test the legacy hint needs (a scratch dir with a stray
+/// `state-x` folder is not the problem the hint solves). No subprocess.
+pub fn in_git_worktree(dir: &Path) -> bool {
+    let mut cur = Some(dir.to_path_buf());
+    while let Some(d) = cur {
+        if d.join(".git").exists() {
+            return true;
+        }
+        cur = d.parent().map(|p| p.to_path_buf());
+    }
+    false
+}
+
+/// Whether the run's state dir came from the XDG default — i.e. neither the
+/// `AF_STATE_DIR` nor the legacy `TF_STATE_DIR` name is set. Read from the
+/// env names directly: `af_var` would emit the deprecation notice a second
+/// time, and this predicate must stay side-effect free.
+pub fn state_dir_is_xdg_default(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    lookup("AF_STATE_DIR").map(|v| v.is_empty()).unwrap_or(true)
+        && lookup("TF_STATE_DIR").map(|v| v.is_empty()).unwrap_or(true)
+}
+
 impl Settings {
     pub fn from_env() -> Settings {
-        let state_dir = PathBuf::from(env_or("AF_STATE_DIR", "state"));
+        let repo_dir = PathBuf::from(env_or("AF_REPO_DIR", "."));
+        // `af_var`, not `std::env::var`: the legacy TF_* twins must keep
+        // working (and warn) here exactly as everywhere else.
+        let state_dir = resolve_state_dir(&af_var, &repo_dir);
         Settings {
-            repo_dir: PathBuf::from(env_or("AF_REPO_DIR", ".")),
-            worktree_root: PathBuf::from(env_or(
-                "AF_WORKTREE_ROOT",
-                &state_dir.join("worktrees").to_string_lossy(),
-            )),
+            worktree_root: worktree_root_for(&af_var, &state_dir),
+            repo_dir,
             state_dir,
             max_parallel: env_or_int("AF_MAX_PARALLEL", 0) as usize,
             branch_prefix: env_or("AF_BRANCH_PREFIX", "tf"),
@@ -1215,6 +1328,165 @@ mod tests {
             None,
             "a name without the AF_ prefix has no legacy twin"
         );
+    }
+
+    // spec: config/environment-overrides#state-dir-defaults-to-xdg
+    #[test]
+    fn state_dir_defaults_to_xdg_under_repo_basename() {
+        let env = |k: &str| match k {
+            "XDG_STATE_HOME" => Some("/tmp/xdg-state".to_string()),
+            _ => None,
+        };
+        let st = resolve_state_dir(&env, Path::new("/work/some-repo"));
+        assert_eq!(st, PathBuf::from("/tmp/xdg-state/agentflow/some-repo"));
+        assert_eq!(
+            worktree_root_for(&env, &st),
+            PathBuf::from("/tmp/xdg-state/agentflow/some-repo/worktrees")
+        );
+    }
+
+    // spec: config/environment-overrides#xdg-unset-falls-back-to-home
+    #[test]
+    fn xdg_unset_falls_back_to_home() {
+        let env = |k: &str| match k {
+            "HOME" => Some("/home/op".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_state_dir(&env, Path::new("/work/some-repo")),
+            PathBuf::from("/home/op/.local/state/agentflow/some-repo")
+        );
+    }
+
+    // spec: config/environment-overrides#explicit-state-dir-is-unchanged
+    #[test]
+    fn explicit_state_dir_is_unchanged() {
+        let env = |k: &str| match k {
+            "AF_STATE_DIR" => Some("state-legacy".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_state_dir(&env, Path::new("/work/some-repo")),
+            PathBuf::from("state-legacy"),
+            "an explicit relative AF_STATE_DIR stays relative"
+        );
+        // An empty value counts as unset ( shells export `VAR=` all too
+        // often) and must not produce the cwd.
+        let empty = |k: &str| match k {
+            "AF_STATE_DIR" => Some(String::new()),
+            "HOME" => Some("/home/op".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            resolve_state_dir(&empty, Path::new("/work/r")),
+            PathBuf::from("/home/op/.local/state/agentflow/r")
+        );
+    }
+
+    #[test]
+    fn state_dir_falls_back_when_home_is_unset() {
+        // Containers and test harnesses may run with no HOME at all: never
+        // panic, never pick the bare cwd — a hidden dir inside it instead.
+        let env = |_k: &str| None;
+        assert_eq!(
+            resolve_state_dir(&env, Path::new("/work/r")),
+            PathBuf::from(".af-state/agentflow/r"),
+            "no HOME: a hidden dir inside the cwd, never the bare cwd"
+        );
+    }
+
+    #[test]
+    fn relative_repo_dir_keys_by_the_cwd_name() {
+        // `af` run from inside a repo with AF_REPO_DIR unset: the namespace
+        // must be the repo's real name, not the useless `default`.
+        let env = |k: &str| -> Option<String> {
+            let _ = k;
+            None
+        };
+        let cwd_name =
+            repo_basename(&std::env::current_dir().unwrap_or_else(|_| PathBuf::from("default")));
+        let got = resolve_state_dir(&env, Path::new("."));
+        assert_eq!(got, PathBuf::from(".af-state/agentflow").join(&cwd_name));
+        // An explicit relative dir other than `.` is keyed by its own name.
+        assert_eq!(
+            resolve_state_dir(&env, Path::new("../other-repo")),
+            PathBuf::from(".af-state/agentflow/other-repo")
+        );
+    }
+
+    #[test]
+    fn repo_basename_handles_edge_paths() {
+        let b = |p: &str| repo_basename(Path::new(p));
+        assert_eq!(b("/work/some-repo"), "some-repo");
+        assert_eq!(b("/work/some-repo/"), "some-repo");
+        assert_eq!(b("a/b"), "b");
+        assert_eq!(b("."), "default");
+        assert_eq!(b("/"), "default");
+        assert_eq!(b(""), "default");
+        assert_eq!(b(".."), "default");
+        // NOT resolved: the last *named* component wins, whatever precedes
+        // it. `../x/..` is therefore keyed as `x` (a conservative choice —
+        // distinct names never share a namespace).
+        assert_eq!(b("../x/.."), "x");
+        assert_eq!(b("/work/./x/../y"), "y");
+    }
+
+    #[test]
+    fn xdg_data_home_resolves_like_state_home() {
+        let env = |k: &str| match k {
+            "XDG_DATA_HOME" => Some("/tmp/xdg-data".to_string()),
+            _ => None,
+        };
+        assert_eq!(xdg_data_home(&env), PathBuf::from("/tmp/xdg-data"));
+        let home_only = |k: &str| match k {
+            "HOME" => Some("/home/op".to_string()),
+            _ => None,
+        };
+        assert_eq!(
+            xdg_data_home(&home_only),
+            PathBuf::from("/home/op/.local/share")
+        );
+        // A relative XDG value is malformed per the spec and is ignored.
+        let rel = |k: &str| match k {
+            "XDG_DATA_HOME" => Some("relative/x".to_string()),
+            "HOME" => Some("/home/op".to_string()),
+            _ => None,
+        };
+        assert_eq!(xdg_data_home(&rel), PathBuf::from("/home/op/.local/share"));
+    }
+
+    // spec: campaign/legacy-layout-hint#no-hint-with-an-explicit-state-dir
+    #[test]
+    fn xdg_default_predicate_sees_both_names() {
+        let none = |_k: &str| None::<String>;
+        assert!(state_dir_is_xdg_default(&none));
+        let af = |k: &str| (k == "AF_STATE_DIR").then(|| "/pinned".to_string());
+        assert!(!state_dir_is_xdg_default(&af));
+        let tf = |k: &str| (k == "TF_STATE_DIR").then(|| "/pinned".to_string());
+        assert!(!state_dir_is_xdg_default(&tf), "the legacy twin pins too");
+        let empty = |k: &str| (k == "AF_STATE_DIR").then(String::new);
+        assert!(state_dir_is_xdg_default(&empty), "empty = unset");
+    }
+
+    #[test]
+    fn legacy_state_entries_are_counted_in_cwd_only() {
+        let d = std::env::temp_dir().join(format!("af-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        std::fs::create_dir_all(d.join("state-a")).unwrap();
+        std::fs::write(d.join("state-b-launch.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(d.join("unrelated.txt"), "x").unwrap();
+        assert_eq!(legacy_state_entries(&d), 0, "not a git worktree: no hint");
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        assert_eq!(legacy_state_entries(&d), 3);
+        assert!(
+            in_git_worktree(&d.join("state-a/receipts")),
+            "ancestors count"
+        );
+        let empty = d.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert_eq!(legacy_state_entries(&empty), 0);
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

@@ -153,7 +153,8 @@ worker names an excluded model id).
 
 ```sh
 export AF_REPO_DIR=/path/to/repo/being/modified   # the repo tasks modify
-export AF_STATE_DIR=state                         # receipts + worktrees live here
+# AF_STATE_DIR is optional: unset → ~/.local/state/agentflow/<repo-basename>/
+# (see "Campaign home" below). Pin it to keep receipts inside a chosen dir.
 export ZAI_API_KEY=...                            # whatever api_key_env names
 ```
 
@@ -185,7 +186,7 @@ the config files and state dir live under the current directory.
 | Variable | Meaning (default) |
 |----------|-------------------|
 | `AF_REPO_DIR` | The repository tasks modify — base for branches, worktrees and merges (`.`) |
-| `AF_STATE_DIR` | Where receipts, the pid file and worktrees live (`state`) |
+| `AF_STATE_DIR` | Where receipts, the pid file and worktrees live (default `$XDG_STATE_HOME/agentflow/<repo-basename>/`, i.e. `~/.local/state/agentflow/<repo-basename>/` — see [Campaign home](#campaign-home); an explicit value is used exactly as given) |
 | `AF_WORKTREE_ROOT` | Where task worktrees are created (`<state>/worktrees`) |
 | `AF_TASKS_JSON` | Tasks file (`config/tasks.json`) |
 | `AF_WORKERS_JSON` | Workers file (`config/workers.json`) |
@@ -298,6 +299,8 @@ af clean [--dry-run]
 af recover --task ID [--attempt N] [--dry-run]
 af validate [--worker NAME]
 af stop
+af campaign new <name> [--repos FILE] | ls [--json] | rm <name> [--force]
+            | migrate <state-dir> [--name <name>]     # see "Campaign home"
 af --version | -V      # prints the build version — see "Versioning & releases"
 ```
 
@@ -478,11 +481,47 @@ campaign) is reported by name with one `warning:` line — `af cost` and
 `af status` load receipts through the checked loader — and is never allowed
 to block the command: the readable history is still accounted for.
 
+## Campaign home
+
+Every campaign used to leave `config/<name>/`, a `state-<name>/` dir and a
+`state-<name>-launch.sh` in the repo root — 70 such entries in agentflow's
+own repo before this landed. `af campaign` gives each campaign a **home**
+outside the repo and keeps the two things a campaign needs together:
+
+```
+$XDG_DATA_HOME/agentflow/campaigns/<name>/     ← the home (default ~/.local/share/…)
+  tasks.json  workers.json  repos.json          the config
+  launch.sh                                     generated launcher: pins AF_STATE_DIR
+                                                to the state dir below, runs af
+  legacy-launch.sh                              (migrate only) your original launcher
+$XDG_STATE_HOME/agentflow/campaigns/<name>/    ← receipts, logs, af.pid, worktrees
+                                                (default ~/.local/state/…)
+```
+
+| Command | What it does |
+|---------|--------------|
+| `af campaign new <name> [--repos FILE]` | Creates the home atomically (a refused name leaves nothing behind) with an executable `launch.sh` and config scaffolds; `launch.sh` is location-independent and forwards extra `af run` args (`./launch.sh --dry-run`). |
+| `af campaign ls [--json]` | Every home: name, task count, last activity. |
+| `af campaign rm <name> [--force]` | Removes home + state dir. Refuses while a run holds the state lock (naming the pid); asks `y/N` unless `--force`. |
+| `af campaign migrate <state-dir> [--name <name>]` | Moves a legacy `<repo>/state-<name>/` (never deletes; copy+verify across filesystems) to its XDG state dir, copies the sibling `state-<name>-launch.sh` into the home as `legacy-launch.sh` with `AF_STATE_DIR` rewritten, and replaces the root launcher with a 5-line delegate so old invocations keep working. Refuses a non-state dir and an occupied target. |
+
+**The one default change (breaking for un-pinned runs):** with `AF_STATE_DIR`
+unset, `af` used to write `./state` inside the repo. It now writes to
+`$XDG_STATE_HOME/agentflow/<repo-basename>/` (`XDG_STATE_HOME` unset →
+`~/.local/state`; `HOME` unset too → `./.af-state`). `<repo-basename>` is the
+last path component of `AF_REPO_DIR`, or of the current directory when
+`AF_REPO_DIR` is unset. An explicit `AF_STATE_DIR` is honored exactly as
+before — every fleet launcher pins one, so nothing running moves. When `af
+run`/`af status` are started from a git work tree that still holds legacy
+`state`/`state-*` entries and no state dir is pinned, one hint line names
+`af campaign migrate`.
+
 ## Campaign monitoring
 
-A running campaign needs no dashboard: the state dir (default `state`,
-override with `AF_STATE_DIR`) plus four read-only commands answer "where is
-my budget going?"
+A running campaign needs no dashboard: the state dir (default
+`~/.local/state/agentflow/<repo-basename>/`, override with `AF_STATE_DIR` —
+see [Campaign home](#campaign-home)) plus four read-only commands answer
+"where is my budget going?"
 
 | Command | What it tells you |
 |---------|-------------------|
@@ -759,7 +798,9 @@ to two or more workers. Here is a full two-repo / two-worker campaign.
 
 ```sh
 export AF_REPO_DIR=/abs/path/to/agentflow
-export AF_STATE_DIR=state
+# no AF_STATE_DIR → the campaign home (~/.local/state/agentflow/agentflow/);
+# or manage this campaign with `af campaign new dogfood` and run its launch.sh.
+# The tracked example configs live in examples/dogfood/.
 
 ./target/release/af run --dry-run \
     --tasks config/tasks.json --workers config/workers.json --repos config/repos.json

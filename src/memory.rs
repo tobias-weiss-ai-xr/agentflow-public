@@ -106,9 +106,16 @@ fn now_iso() -> String {
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}.000Z")
 }
 
+/// ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`) for an arbitrary instant — shared
+/// with the campaign listing's last-activity column.
+pub(crate) fn iso_from(secs: u64) -> String {
+    let (y, mo, d, h, mi, s) = epoch_to_utc(secs);
+    format!("{y:04}-{mo:02}-{d:02}T{h:02}:{mi:02}:{s:02}Z")
+}
+
 /// Convert epoch seconds to UTC calendar fields (no external time crate —
 /// std-only, proleptic Gregorian via the days-since-epoch algorithm).
-fn epoch_to_utc(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
+pub(crate) fn epoch_to_utc(secs: u64) -> (u64, u64, u64, u64, u64, u64) {
     let days = secs / 86_400;
     let rem = secs % 86_400;
     let (h, mi, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);

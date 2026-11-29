@@ -7,8 +7,8 @@ input-heavy (the conversation is re-sent every turn), so the default basis is
 a 3:1 input:output blend. Override with --blend IN_RATIO.
 
 Usage:
-  python3 scripts/fill-prices.py config/dogfood15-workers.json          # dry run
-  python3 scripts/fill-prices.py config/dogfood15-workers.json --write  # apply
+  python3 scripts/fill-prices.py examples/dogfood/dogfood15-workers.json          # dry run
+  python3 scripts/fill-prices.py examples/dogfood/dogfood15-workers.json --write  # apply
 Skips workers that already declare price_per_mtok_usd (use --force to refill).
 Unmatched model names are left alone and reported.
 """

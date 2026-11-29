@@ -6,6 +6,7 @@
 //!
 //! See `docs/arc42/` for the architecture documentation.
 
+pub mod campaign;
 pub mod config;
 pub mod cost;
 pub mod execute;

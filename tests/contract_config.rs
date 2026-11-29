@@ -1062,13 +1062,29 @@ fn settings_env_defaults_and_overrides_contract() {
             .collect()
     }
 
-    // Phase 1: every AF_*/TF_* unset => documented defaults.
+    // Phase 1: every AF_*/TF_* unset => documented defaults. The state dir
+    // now follows the XDG campaign layout (spec state-layout-campaign-home):
+    // $XDG_STATE_HOME/agentflow/<repo-basename>, keyed by the cwd's name when
+    // AF_REPO_DIR is unset. Pin XDG/HOME so the phase is deterministic.
     {
         let _cleared = clear_all();
+        let _xdg = EnvVar::set("XDG_STATE_HOME", "/tmp/af-xdg-state-probe");
+        let _home = EnvVar::remove("HOME");
         let s = Settings::from_env();
         assert_eq!(s.repo_dir, PathBuf::from("."));
-        assert_eq!(s.state_dir, PathBuf::from("state"));
-        assert_eq!(s.worktree_root, PathBuf::from("state").join("worktrees"));
+        let cwd_name = std::env::current_dir()
+            .unwrap()
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        let want = PathBuf::from("/tmp/af-xdg-state-probe/agentflow").join(&cwd_name);
+        assert_eq!(s.state_dir, want);
+        assert_eq!(
+            s.worktree_root,
+            want.join("worktrees"),
+            "worktrees follow the state dir"
+        );
         assert_eq!(
             s.max_parallel, 0,
             "0 means 'one slot per enabled worker' downstream"

@@ -24,6 +24,8 @@ flowchart TB
   end
   BUILD[build.rs — git facts → AF_BUILD_VERSION]
   M --> RUN
+  M --> CAMP[campaign — homes: new/ls/rm/migrate]
+  CAMP --> CFG
   RUN --> SCH
   RUN --> EX
   RUN --> RT
@@ -47,6 +49,9 @@ flowchart TB
 
 ![Whitebox overall](assets/05-whitebox.png)
 
+*(The Mermaid source above is authoritative; the rendered PNG does not yet
+show the `campaign` module — `main → campaign → config`.)*
+
 `main.rs` reads `AF_BUILD_VERSION` (emitted by `build.rs` from git facts via
 `version::compose`) for `--version`; at runtime the orchestrator never calls
 `version` — it is build tooling shared verbatim with the build script.
@@ -59,8 +64,9 @@ LOC measured with `wc -l` on the current tree.
 
 | Module | LOC | Responsibility | Depends on | Depended on by |
 |--------|-----|----------------|-----------|----------------|
-| `main.rs` | 599 | Parse args (`run/status/api/attach/cost/clean/recover/validate/stop`), load config, wire runtime, exit codes | `config`, `run` | — |
-| `config` | 1542 | Load/validate `tasks.json`, `workers.json`, `repos.json`; `Task`, `Worker`, `WorkerDefaults`, `Settings`; `touch` validation; cycle detection | serde | `run`, `execute`, `harness`, `main` |
+| `main.rs` | 837 | Parse args (`run/status/api/attach/cost/clean/recover/validate/stop/campaign`), load config, wire runtime, exit codes; legacy-layout hint before config load | `config`, `campaign`, `run` | — |
+| `campaign` | 576 | Campaign homes under `$XDG_DATA_HOME/agentflow/campaigns/<name>/`: `new` (atomic temp+rename, generated `launch.sh`, scaffolds), `ls`, `rm` (lock-aware), `migrate` (move-not-delete, cross-fs copy+verify, launcher rewrite + root delegate); pure over an injected env lookup | `config` (`xdg_*`, `legacy_state_entries`), `state` (lock), serde | `main` |
+| `config` | 2382 | Load/validate `tasks.json`, `workers.json`, `repos.json`; `Task`, `Worker`, `WorkerDefaults`, `Settings`; `resolve_state_dir` (explicit → XDG → HOME → `./.af-state`, keyed by repo basename); `touch` validation; cycle detection | serde | `run`, `execute`, `harness`, `main`, `campaign` |
 | `scheduler` | 575 | DAG build + depths, ready queue (deps, contention, priority, retry budget), deadlock detection — pure functions, no I/O | `config` | `run` |
 | `router` | 453 | UCB1 worker selection from receipts; cost tie-break (declared basis); duration tie-break (measured mean) | `state`, `config` | `run` |
 | `execute` | 1798 | Task lifecycle: worktree create → prompt render → spawn agent CLI or builtin harness → gate → merge/archive; attempt/retry loop; dirty-commit; scope check; preserve_work on every failure path | `worktree`, `gate`, `state`, `subprocess`, `transcript`, `config`, `harness` | `run`, `harness`¹ |

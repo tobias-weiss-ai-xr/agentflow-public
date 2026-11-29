@@ -25,7 +25,7 @@ flowchart LR
 | Artifact | Cargo crate `agentflow` → single binary `af` (also published to crates.io). Packaging/distribution: nix flake (`flake.nix`) → package, static binary, container image (§7.5) |
 | Host | Linux, macOS, Windows (WSL). CI: GitHub Actions (Ubuntu) |
 | Preconditions | `git` on PATH; an OpenAI-compatible agent CLI on PATH; network to LLM providers |
-| Data | `config/` input JSON; `state/` (status.json, receipts/, logs/, worktrees/) as the only writable runtime dir |
+| Data | Input JSON from `--tasks/--workers/--repos` (classic `config/*.json`, tracked examples in `examples/dogfood/`, or a **campaign home**); the **state dir** (`run-state.json`, receipts/, logs/, worktrees/) is the only writable runtime dir: an explicit `AF_STATE_DIR`, else `$XDG_STATE_HOME/agentflow/<repo-basename>/` (`~/.local/state/…`; `./.af-state` when `HOME` is unset). A campaign home (`$XDG_DATA_HOME/agentflow/campaigns/<name>/`: tasks/workers/repos.json, generated `launch.sh`, optional `legacy-launch.sh`) pins its own state dir under `$XDG_STATE_HOME/agentflow/campaigns/<name>/`; `af campaign new\|ls\|rm\|migrate` manages it and `taskfile.gen` writes there by default. |
 | Env vars | `AF_REPO_DIR`, `AF_STATE_DIR`, `AF_MAX_PARALLEL`, `AF_BRANCH_PREFIX`, `AF_POLL`, `AF_GATE_ENV`, `AF_TASKS_JSON`, `AF_WORKERS_JSON`, `AF_REPOS_JSON`, `AF_AGENT_TIMEOUT_S`, `AF_AGENT_STALL_S`, `AF_MAX_WALL_CLOCK_S`, `AF_SANDBOX_CMD`, `AF_AGENT_ENV_PASSTHROUGH`, `AF_NO_REUSE`, `AF_WORKTREE_ROOT` |
 | Two modes | Interactive local; CI front-end (status board as machine-readable JSON) |
 
@@ -53,6 +53,8 @@ af cost      [--task ID] [--last] [--since DATE|UNIX_TS]
 af clean     [--dry-run]
 af recover   --task ID [--attempt N] [--dry-run]
 af validate  [--worker NAME] [--tasks FILE] [--workers FILE]
+af campaign  new <name> [--repos FILE] | ls [--json] | rm <name> [--force]
+             | migrate <state-dir> [--name <name>]
 af --help | --version
 ```
 

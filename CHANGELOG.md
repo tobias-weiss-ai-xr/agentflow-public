@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **`af campaign new|ls|rm|migrate`** — campaign homes outside the repo
+  (`src/campaign.rs`, new `campaign` module). `new <name> [--repos FILE]`
+  creates `$XDG_DATA_HOME/agentflow/campaigns/<name>/` atomically with an
+  executable, location-independent `launch.sh` and config scaffolds;
+  `ls [--json]` lists homes (name, task count, last activity); `rm <name>
+  [--force]` removes home + state dir, refusing while a run holds the
+  state lock and prompting `y/N` unless forced; `migrate <state-dir>
+  [--name <name>]` moves a legacy `state-<name>/` dir (never deletes,
+  copy+verify across filesystems) to `$XDG_STATE_HOME/agentflow/campaigns/
+  <name>/`, copies the sibling launcher into the home as `legacy-launch.sh`
+  with `AF_STATE_DIR` rewritten and replaces the root launcher with a
+  delegate. 21 contract tests in `tests/contract_campaign.rs`.
+
+### Changed
+
+- **BREAKING — default state dir leaves the repo.** With `AF_STATE_DIR`
+  unset, `af` wrote `./state` into the current directory; it now resolves
+  `$XDG_STATE_HOME/agentflow/<repo-basename>/` (`XDG_STATE_HOME` unset →
+  `~/.local/state`; `HOME` unset too → `./.af-state`; a relative XDG value
+  is ignored). `<repo-basename>` is the last component of `AF_REPO_DIR`, or
+  of the current directory when `AF_REPO_DIR` is unset. `AF_WORKTREE_ROOT`
+  follows. **An explicit `AF_STATE_DIR` is honored exactly as before** (the
+  legacy `TF_STATE_DIR` twin still pins and warns), so every launcher that
+  pins the path is unaffected. `af run`/`af status` started from a git work
+  tree that still holds legacy `state`/`state-*` entries print one hint line
+  naming `af campaign migrate`. Tracked dogfood examples moved from
+  `config/dogfood*.json` to `examples/dogfood/` (this repo ships the
+  publishable subset); `IMPROVEMENT_TRACKING.md` moved to `docs/campaigns/`.
+
 ## [0.3.0] - 2026-11-28
 
 ### Added

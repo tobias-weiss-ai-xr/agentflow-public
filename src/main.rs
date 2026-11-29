@@ -1,5 +1,6 @@
 //! The `af` binary: thin CLI over the agentflow library.
 
+use agentflow::campaign;
 use agentflow::config::{self, Settings};
 use agentflow::run::{self, RunOptions};
 use std::path::{Path, PathBuf};
@@ -19,6 +20,10 @@ USAGE:
   af resume    resume an interrupted run (alias for `af run`)
   af recover   --task ID [--attempt N] [--dry-run]
   af validate  [--worker NAME] [--tasks FILE] [--workers FILE]
+  af campaign  new <name> [--repos FILE] | ls [--json] | rm <name> [--force]
+               | migrate <state-dir> [--name <name>]
+               (campaign home: $XDG_DATA_HOME/agentflow/campaigns/<name>/,
+                state:      $XDG_STATE_HOME/agentflow/campaigns/<name>/)
   af --help | --version
 
 COST REPORT WINDOWS (af cost):
@@ -38,7 +43,10 @@ COST REPORT WINDOWS (af cost):
 
 ENV: AF_REPO_DIR, AF_STATE_DIR, AF_MAX_PARALLEL, AF_BRANCH_PREFIX, AF_POLL,
      AF_GATE_ENV, AF_TASKS_JSON, AF_WORKERS_JSON, AF_AGENT_TIMEOUT_S
-     (legacy TF_* names still work but are deprecated; use AF_*)";
+     (legacy TF_* names still work but are deprecated; use AF_*)
+     AF_STATE_DIR unset → $XDG_STATE_HOME/agentflow/<repo-basename>/
+     (XDG_STATE_HOME unset → ~/.local/state); an explicit AF_STATE_DIR is
+     honored exactly as given.";
 
 #[derive(Debug)]
 struct Args {
@@ -56,6 +64,10 @@ struct Args {
     last: bool,
     since: Option<u64>,
     attempt: Option<u32>,
+    /// `af campaign rm --force`: skip the confirmation prompt.
+    force: bool,
+    /// `af campaign migrate --name NAME`.
+    name: Option<String>,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -74,6 +86,8 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         last: false,
         since: None,
         attempt: None,
+        force: false,
+        name: None,
     };
     let mut it = argv.iter();
     a.cmd = it.next().cloned().unwrap_or_default();
@@ -89,6 +103,18 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             .next()
             .ok_or("af api requires a subcommand: status | results")?;
         a.cmd = format!("api-{sub}");
+    }
+    // `campaign` collapses the same way: new | ls | rm | migrate. The
+    // subcommand's positional (name / state dir) lands in `task` via the
+    // bare-positional arm below, like `af attach <id>`.
+    if a.cmd == "campaign" {
+        let sub = it
+            .next()
+            .ok_or("af campaign requires a subcommand: new | ls | rm | migrate")?;
+        if !matches!(sub.as_str(), "new" | "ls" | "rm" | "migrate") {
+            return Err(format!("unknown af campaign subcommand: {sub}"));
+        }
+        a.cmd = format!("campaign-{sub}");
     }
     while let Some(arg) = it.next() {
         match arg.as_str() {
@@ -116,6 +142,8 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 a.repos_file = Some(PathBuf::from(it.next().ok_or("--repos needs a value")?))
             }
             "--last" => a.last = true,
+            "--force" => a.force = true,
+            "--name" => a.name = Some(it.next().ok_or("--name needs a value")?.clone()),
             "--attempt" => {
                 a.attempt = Some(
                     it.next()
@@ -259,6 +287,109 @@ fn load_cfg_inner(
     Ok((cfg, st))
 }
 
+fn is_status_candidate(cmd: &str) -> bool {
+    matches!(cmd, "status" | "api-status" | "run")
+}
+
+/// `af campaign new|ls|rm|migrate` — thin CLI over [`campaign`]. Exit 0 on
+/// success, 1 with a one-line reason otherwise; no partial writes on failure
+/// (the library guarantees that).
+fn campaign_cmd(args: &Args) -> Result<String, String> {
+    let lookup = |k: &str| std::env::var(k).ok();
+    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    // Interactive confirmation (y/N on stderr + stdin); `--force` skips it.
+    let confirm = |question: &str| -> bool {
+        eprint!("{question} [y/N] ");
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).is_ok() && line.trim().eq_ignore_ascii_case("y")
+    };
+    campaign_cmd_in(args, &lookup, &cwd, &confirm)
+}
+
+/// The body of `campaign_cmd` over injected env, cwd and confirmation — the
+/// unit tests drive every branch without touching process-global state.
+fn campaign_cmd_in(
+    args: &Args,
+    lookup: &dyn Fn(&str) -> Option<String>,
+    cwd: &Path,
+    confirm: &dyn Fn(&str) -> bool,
+) -> Result<String, String> {
+    let positional = || -> Result<String, String> {
+        args.task.clone().ok_or_else(|| {
+            format!(
+                "af campaign {} requires a <name> / <state-dir> positional",
+                args.cmd.trim_start_matches("campaign-")
+            )
+        })
+    };
+    match args.cmd.as_str() {
+        "campaign-new" => {
+            let name = positional()?;
+            let repos = args.repos_file.clone();
+            campaign::new(&name, repos.as_deref(), lookup, cwd)
+                .map(|p| format!("created {}\n  state dir: {}\n  next: edit tasks.json + workers.json, then ./launch.sh --dry-run", p.home.display(), p.state_dir.display()))
+        }
+        "campaign-ls" => {
+            let rows = campaign::ls(lookup)?;
+            if args.json {
+                Ok(serde_json::to_string_pretty(&rows).unwrap_or_else(|e| e.to_string()))
+            } else if rows.is_empty() {
+                Ok(format!(
+                    "no campaigns (homes live under {})",
+                    campaign::campaigns_root(lookup).display()
+                ))
+            } else {
+                let mut s = String::new();
+                for r in &rows {
+                    s.push_str(&format!(
+                        "{:<24} {:>3} task{}  last activity {}\n",
+                        r.name,
+                        r.tasks,
+                        if r.tasks == 1 { "" } else { "s" },
+                        r.last_activity
+                    ));
+                }
+                Ok(s)
+            }
+        }
+        "campaign-rm" => {
+            let name = positional()?;
+            // Confirmation is the CLI's job (the library never prompts).
+            if !args.force && !confirm(&format!("remove campaign {name} and its state dir?")) {
+                return Ok(format!("kept {name}"));
+            }
+            campaign::rm(&name, args.force, lookup).map(|_| format!("removed {name}"))
+        }
+        "campaign-migrate" => {
+            let dir = positional()?;
+            // A relative <state-dir> is resolved against the cwd, like --repos.
+            let path = Path::new(&dir);
+            let path = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                cwd.join(path)
+            };
+            campaign::migrate(&path, args.name.as_deref(), lookup).map(|p| {
+                let launcher = match &p.legacy_launcher {
+                    Some(l) => format!(
+                        "\n  launcher: {} now delegates to {}/legacy-launch.sh (original text, AF_STATE_DIR rewritten)",
+                        l.display(),
+                        p.home.display()
+                    ),
+                    None => String::new(),
+                };
+                format!(
+                    "migrated {} → {}\n  home: {}{launcher}",
+                    dir,
+                    p.state_dir.display(),
+                    p.home.display()
+                )
+            })
+        }
+        other => Err(format!("unknown campaign command {other}")),
+    }
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
@@ -280,15 +411,49 @@ fn main() -> ExitCode {
         }
     };
 
+    // Campaign-home management needs no run config (and must work on a
+    // machine that has no tasks.json yet) — dispatch it before anything
+    // reads AF_STATE_DIR or a config file.
+    if args.cmd.starts_with("campaign-") {
+        return match campaign_cmd(&args) {
+            Ok(s) => {
+                println!("{s}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                ExitCode::from(1)
+            }
+        };
+    }
+
+    // Legacy-layout hint (campaign spec): only when the state dir came from
+    // the XDG default and the cwd still holds `state`/`state-*` entries. One
+    // line, stderr, printed before config loading so it is seen even when
+    // the command then fails on config — the clutter is the real problem.
+    if is_status_candidate(&args.cmd)
+        && config::state_dir_is_xdg_default(&|n| std::env::var(n).ok())
+    {
+        let n =
+            config::legacy_state_entries(&std::env::current_dir().unwrap_or_else(|_| ".".into()));
+        if n > 0 {
+            eprintln!(
+                "hint: {n} legacy state entr{} in this directory; move them out of the repo with `af campaign migrate <dir>`",
+                if n == 1 { "y" } else { "ies" }
+            );
+        }
+    }
+
     let is_status = args.cmd == "status" || args.cmd == "api-status";
     let (cfg, st) = if is_status {
         match load_cfg_status(&args) {
             Ok(x) => x,
             Err(e) => {
                 eprintln!("config error: {e}");
+                // Report the SAME path the run/status would have used.
                 eprintln!(
                     "  (state dir: {})",
-                    std::env::var("AF_STATE_DIR").unwrap_or_else(|_| "state".into())
+                    Settings::from_env().state_dir.display()
                 );
                 return ExitCode::from(2);
             }
@@ -555,6 +720,116 @@ fn module_map_contention_warnings(cfg: &config::Config) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A throwaway XDG pair + a lookup closure over it, for campaign_cmd_in.
+    fn xdg(tag: &str) -> (PathBuf, impl Fn(&str) -> Option<String>) {
+        let d = std::env::temp_dir().join(format!(
+            "af-main-campaign-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let (data, state) = (d.join("data"), d.join("state"));
+        let l = move |k: &str| match k {
+            "XDG_DATA_HOME" => Some(data.to_string_lossy().to_string()),
+            "XDG_STATE_HOME" => Some(state.to_string_lossy().to_string()),
+            _ => None,
+        };
+        (d, l)
+    }
+
+    fn run(argv: &[&str], l: &dyn Fn(&str) -> Option<String>, cwd: &Path, yes: bool) -> String {
+        run_res(argv, l, cwd, yes).unwrap()
+    }
+
+    fn run_res(
+        argv: &[&str],
+        l: &dyn Fn(&str) -> Option<String>,
+        cwd: &Path,
+        yes: bool,
+    ) -> Result<String, String> {
+        let argv: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+        let a = parse(&argv).unwrap();
+        campaign_cmd_in(&a, l, cwd, &|_| yes)
+    }
+
+    // spec: campaign/campaign-home-layout#new-creates-the-layout
+    #[test]
+    fn campaign_cmd_new_ls_rm_round_trip() {
+        let (d, l) = xdg("roundtrip");
+        let cwd = d.clone();
+        let out = run(&["campaign", "new", "demo"], &l, &cwd, false);
+        assert!(out.contains("demo") && out.contains("launch.sh"), "{out}");
+        assert!(d.join("data/agentflow/campaigns/demo/launch.sh").is_file());
+        // Positional is mandatory, the message names the subcommand.
+        let e = run_res(&["campaign", "new"], &l, &cwd, false).unwrap_err();
+        assert!(e.contains("requires a <name>"), "{e}");
+        // ls lists it.
+        let out = run(&["campaign", "ls"], &l, &cwd, false);
+        assert!(out.contains("demo"), "{out}");
+        // rm without --force and a "n" answer keeps it.
+        let out = run(&["campaign", "rm", "demo"], &l, &cwd, false);
+        assert!(out.contains("kept demo"), "{out}");
+        assert!(d.join("data/agentflow/campaigns/demo").is_dir());
+        // rm --force removes it without asking.
+        let out = run(&["campaign", "rm", "demo", "--force"], &l, &cwd, false);
+        assert!(out.contains("removed demo"), "{out}");
+        assert!(!d.join("data/agentflow/campaigns/demo").exists());
+        // An unknown subcommand is rejected — and parse() already refuses
+        // the ones that do not exist.
+        let a = Args {
+            cmd: "campaign-bogus".into(),
+            ..parse(&["campaign".to_string(), "ls".to_string()]).unwrap()
+        };
+        let e = campaign_cmd_in(&a, &l, &cwd, &|_| true).unwrap_err();
+        assert!(e.contains("unknown campaign command"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // spec: campaign/legacy-state-directories-can-be-migrated#migrate-moves-state-and-rewrites-the-launcher
+    #[test]
+    fn campaign_cmd_migrate_reports_home_and_delegate() {
+        let (d, l) = xdg("migrate");
+        let cwd = d.clone();
+        std::fs::create_dir_all(d.join("state-x/receipts")).unwrap();
+        std::fs::write(
+            d.join("state-x-launch.sh"),
+            "#!/bin/bash\nexport AF_STATE_DIR=\"/old/state-x\"\naf run\n",
+        )
+        .unwrap();
+        let out = run(&["campaign", "migrate", "state-x"], &l, &cwd, false);
+        assert!(out.contains("migrated state-x"), "{out}");
+        assert!(out.contains("now delegates to"), "delegate named: {out}");
+        assert!(out.contains("home:"), "{out}");
+        assert!(!d.join("state-x").exists());
+        // --name renames; without a launcher no delegate line is printed.
+        std::fs::create_dir_all(d.join("state-y/receipts")).unwrap();
+        let out = run(
+            &["campaign", "migrate", "state-y", "--name", "renamed"],
+            &l,
+            &cwd,
+            false,
+        );
+        assert!(out.contains("campaigns/renamed"), "{out}");
+        assert!(!out.contains("delegates to"), "{out}");
+        let e = run_res(&["campaign", "migrate", "nowhere"], &l, &cwd, false).unwrap_err();
+        assert!(e.contains("not a state dir"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn is_status_candidate_covers_run_and_the_boards() {
+        for c in ["run", "status", "api-status"] {
+            assert!(is_status_candidate(c), "{c}");
+        }
+        for c in ["campaign-ls", "cost", "validate", ""] {
+            assert!(!is_status_candidate(c), "{c}");
+        }
+    }
 
     #[test]
     fn parse_run_flags() {

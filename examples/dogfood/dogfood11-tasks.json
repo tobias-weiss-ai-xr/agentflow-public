@@ -1,0 +1,110 @@
+{
+ "_meta": {
+  "round": 11,
+  "goal": "Close the four gaps left open after round 10: a measured provider cost in the receipt, attempt identity so a killed attempt heals with a real worker and duration, archiving the work of scope-violation/merge-conflict failures, and a duration tie-break in the router.",
+  "schedule": "T1 alone (it touches state.rs, run.rs and execute.rs), then T2 || T3 (disjoint files), then T4.",
+  "invariants": [
+   "Every new behaviour is RED before it is GREEN.",
+   "A declared/estimated figure is never presented as a measurement; `-` means unknown, never free or zero.",
+   "No tie-break may ever outrank measured trust."
+  ]
+ },
+ "tasks": [
+  {
+   "id": "r11-measured-cost",
+   "title": "Record the cost the provider itself reports (a_reported_cost_is_captured_and_a_zero_is_not, the_cost_report_prefers_a_measured_cost_over_a_declared_one)",
+   "deps": [],
+   "manual": false,
+   "priority": 3,
+   "scope": [
+    "src/cost.rs",
+    "src/transcript.rs",
+    "src/router.rs",
+    "src/state.rs",
+    "src/execute.rs",
+    "src/run.rs",
+    "src/bin/example_agent.rs",
+    "tests/token_cost.rs",
+    "tests/cli.rs",
+    "tests/receipt_atomic.rs",
+    "tests/budget.rs",
+    "tests/conformance.rs",
+    "tests/ledger_truth.rs",
+    "tests/interrupted.rs",
+    "openspec/specs/state/spec.md",
+    "openspec/specs/cli/spec.md"
+   ],
+   "accept": "grep -q 'fn a_reported_cost_is_captured_and_a_zero_is_not' tests/token_cost.rs && grep -q 'fn the_cost_report_prefers_a_measured_cost_over_a_declared_one' tests/cli.rs && openspec validate --specs && ./scripts/coverage-gate.sh && cargo test && cargo fmt --check && cargo clippy --all-targets -- -D warnings",
+   "acceptance_prose": "GOAL: when the agent CLI reports what the attempt actually COST, agentflow records it and the cost report prefers it over any DECLARED estimate. Round 10 shipped declared bases (params_b / price_per_mtok_usd) because no provider reported a price; the transcript carries provider cost data, so where it is real it must reach the ledger.\n\n1. `Usage` in src/transcript.rs gains `pub cost_micros: Option<u64>` \u2014 the provider's OWN reported cost for the attempt, in MICRO-USD, an integer so the ledger never carries float drift. In `usage_from`, read `usage.cost.total` (USD, may arrive as a float like 0.0123) and record `(total * 1_000_000.0).round() as u64` ONLY when it is finite and STRICTLY POSITIVE. A reported `0` means \"not tracked\" \u2014 every provider tested here reports exactly `0`, which is indistinguishable from a genuinely free run \u2014 so a zero is NOT a measurement: it is `None`, never `Some(0)`. Be defensive like the rest of the module: a missing `cost`, a `cost` that is not an object, a `total` that is a string/negative/NaN \u2192 `None`. The rendered log line appends the cost only when present: `usage: 4240 in, 2 out, 4242 total ($0.0123)` (4 decimals), and is byte-identical to today when absent.\n\n2. `Receipt` in src/state.rs gains:\n    /// The provider's OWN reported cost for this attempt, in MICRO-USD\n    /// (integer, so the ledger carries no float drift). `None` means the\n    /// provider reported no cost \u2014 which is NOT zero: every provider tested\n    /// here reports exactly 0, indistinguishable from \"not tracked\", so a\n    /// reported 0 is recorded as `None`, never as a measured free run.\n    #[serde(default)]\n    pub cost_micros: Option<u64>,\n`Receipt` is built with struct literals in TEN files \u2014 src/execute.rs, src/run.rs, src/state.rs, src/router.rs, tests/budget.rs, tests/receipt_atomic.rs, tests/conformance.rs, tests/ledger_truth.rs, tests/interrupted.rs, tests/cli.rs \u2014 33 sites in total, and EVERY ONE must compile (add `cost_micros: None,` to fixtures/helpers). Wire the real value at the receipt-construction site in src/execute.rs where `tokens` is set today, and keep the rule that already governs `tokens`: a FAILED attempt still records what it spent.\n\n3. REPORT (the `cost` fn in src/run.rs, reusing the pure helpers). A measured cost is REAL MONEY and outranks a declared basis for the attempt it belongs to. Put the folding rule in src/cost.rs as a pure, unit-tested type, e.g.\n    pub enum Expense { Usd { micros: u64, estimated: bool }, Ratio(f64) }\n   * receipt with `cost_micros: Some(m)` \u2192 `Usd { micros: m, estimated: false }` (measured);\n   * else a `Priced(p)` basis + tokens \u2192 `Usd { estimated: true }` (dollars = tokens x price);\n   * else a `Sized(s)` basis \u2192 `Ratio(...)` (token-weighted across a row's attempts);\n   * else nothing.\n   The row rules keep round 10's invariant EXACTLY: a row is in DOLLARS only when every attempt in it can be expressed in dollars (measured or a declared price) \u2014 a measured dollar amount and a parameter RATIO are incommensurable, so a measured+sized row stays `-`, just as a price+sized row does today; a row is a RATIO only when every attempt is Sized. A dollars figure containing ANY estimated term is marked `~` (`~$0.0123`), so an assumption is never presented as a measurement; a row of purely measured costs carries no `~`. `-` still means unknown, never free. The `cost basis:` line names what was in force, e.g. `cost basis: provider-reported (USD); 1 of 2 attempt(s) estimated from a declared price`, and keeps the existing lines byte-for-byte when no receipt carries a measured cost. src/router.rs IS in your scope, but for ONE reason only: its test module builds a `Receipt` fixture, so it must gain `cost_micros: None` to compile. Change NOTHING else there \u2014 in particular do not touch `Router::pick`, the cost tie-break or the score logic: a measured cost is a per-attempt fact, not a worker property, and it must never influence routing.\n\n4. TESTS \u2014 use these exact names:\n   * tests/token_cost.rs `a_reported_cost_is_captured_and_a_zero_is_not`: with the stub reporting a known non-zero `cost.total`, the receipt's `cost_micros` equals that USD value in micro-USD and the log renders it; a second arm with `cost.total == 0` yields `cost_micros: None` with the log line unchanged.\n   * tests/cli.rs `the_cost_report_prefers_a_measured_cost_over_a_declared_one`: a receipt carrying a measured cost on a worker that ALSO declares a price shows the measured dollars and NO `~`; a row mixing a measured attempt with an estimated-priced attempt shows summed dollars WITH `~`; a measured+sized mix stays `-`; the basis line names the measured source.\n   To let the stub report a cost, extend src/bin/example_agent.rs: env `FAKE_AGENT_JSON_COST` (USD as a decimal string, e.g. \"0.0123\") makes `json_transcript_events` emit it as `cost.total`; the default stays 0. Keep that function pure and unit-tested, and keep the stub a thin printer: llvm-cov does NOT credit a line inside a spawned stub binary, so all real parsing must live in library code.\n\n5. SPECS: openspec/specs/state/spec.md \u2014 the receipt requirement gains the measured-cost field and the \"only when strictly positive\" rule; openspec/specs/cli/spec.md \u2014 the cost-report requirement gains measured-beats-declared, the `~` marker and the basis-line wording. Reproduce every surviving scenario verbatim and keep `openspec validate --specs` at 7/7."
+  },
+  {
+   "id": "r11-attempt-identity",
+   "title": "Persist who is running an attempt and when it started, so a killed attempt heals with a real worker and a real duration (the_healed_receipt_names_the_worker_and_an_upper_bound_duration, a_state_without_attempt_identity_heals_as_before)",
+   "deps": [
+    "r11-measured-cost"
+   ],
+   "manual": false,
+   "priority": 3,
+   "scope": [
+    "src/config.rs",
+    "src/state.rs",
+    "src/run.rs",
+    "src/scheduler.rs",
+    "tests/interrupted.rs",
+    "tests/budget.rs",
+    "tests/journal.rs",
+    "tests/state_strict.rs",
+    "tests/state_race.rs",
+    "tests/contract_scheduler.rs",
+    "tests/conformance.rs",
+    "tests/cli.rs",
+    "openspec/specs/state/spec.md"
+   ],
+   "accept": "grep -q 'fn the_healed_receipt_names_the_worker_and_an_upper_bound_duration' tests/interrupted.rs && grep -q 'fn a_state_without_attempt_identity_heals_as_before' tests/interrupted.rs && openspec validate --specs && ./scripts/coverage-gate.sh && cargo test && cargo fmt --check && cargo clippy --all-targets -- -D warnings",
+   "acceptance_prose": "GOAL: round 9 records an attempt lost to a killed orchestrator as an `interrupted` receipt, but honestly writes `worker: \"unknown\"`, `wall_clock_s: 0.0` and \"duration unknown\" \u2014 because the task state persisted neither WHO was running nor WHEN the attempt started. Persist both at dispatch, so the heal can tell the truth instead of a placeholder.\n\n1. `TaskStatus` in src/config.rs gains two fields, both `#[serde(default)]`, both `Option`, written at dispatch and consumed ONLY for a `Running` entry (nothing clears them, and nothing reads them for a finished task):\n    /// Unix ts when the running attempt was dispatched. Persisted BEFORE the\n    /// agent spawns, so a killed orchestrator still leaves behind the moment\n    /// the attempt started \u2014 the only thing that makes its spend measurable.\n    #[serde(default)]\n    pub attempt_started_ts: Option<u64>,\n    /// The worker that attempt was dispatched to: the task state is the only\n    /// place a killed orchestrator's choice survives.\n    #[serde(default)]\n    pub attempt_worker: Option<String>,\n`TaskStatus` is built with struct literals in ELEVEN files \u2014 src/run.rs, src/state.rs, src/scheduler.rs, tests/budget.rs, tests/journal.rs, tests/state_strict.rs, tests/state_race.rs, tests/contract_scheduler.rs, tests/conformance.rs, tests/interrupted.rs, tests/cli.rs \u2014 23 sites, and EVERY ONE must compile (`attempt_started_ts: None, attempt_worker: None,` for fixtures).\n\n2. DISPATCH: in src/run.rs, the block that sets `s.state = TaskState::Running` (around line 369) already persists with `store.save(&status)` BEFORE the agent is spawned. Set `s.attempt_started_ts = Some(crate::state::now_ts())` and `s.attempt_worker = Some(worker.name.clone())` in that same mutation, so a crash in the window is still recoverable \u2014 that ordering is the whole point of the change.\n\n3. HEAL (`fn heal_stale_attempt` in src/run.rs; the `Receipt` around line 741 writes `worker: UNKNOWN_WORKER`, `model: UNKNOWN_WORKER`, `wall_clock_s: 0.0` today):\n   * `worker` = the persisted `attempt_worker`, else `UNKNOWN_WORKER`;\n   * `model` = the configured worker's model when that worker is still in the config, else `UNKNOWN_WORKER` (a healed attempt must never claim a model nobody recorded);\n   * `wall_clock_s` = `now_ts() - attempt_started_ts` when present, else `0.0`;\n   * `error` stays truthful about what is actually measured: with a start time, \"orchestrator exited mid-attempt; duration is time since dispatch (the exit time is unknown, so this is an upper bound)\"; without one, keep today's exact text \"orchestrator exited mid-attempt; attempt duration unknown\".\n   The outcome stays `interrupted` and stays OUT of worker trust (`counts_as_verdict`): a measured duration does NOT turn it into a verdict, and the cost report must not footnote a now-named worker as missing.\n\n4. TESTS \u2014 exact names, both in tests/interrupted.rs:\n   * `the_healed_receipt_names_the_worker_and_an_upper_bound_duration`: seed a `Running` entry with both fields set, heal, then assert the receipt names that worker AND its configured model, carries a `wall_clock_s` at least the elapsed offset (not 0.0), says \"upper bound\", and still does not enter `WINS/TOTAL`.\n   * `a_state_without_attempt_identity_heals_as_before`: a `Running` entry with neither field (an older state file, or a crash before the first save) yields `worker: unknown`, `wall_clock_s: 0.0` and the ORIGINAL error text \u2014 the pre-change behaviour exactly.\n\n5. SPECS: openspec/specs/state/spec.md \u2014 the interrupted-attempt requirement gains what is persisted at dispatch and that the healed receipt names the worker and an upper-bound duration when they are known, while the unknown case keeps the placeholder. Reproduce every surviving scenario verbatim; keep `openspec validate --specs` at 7/7."
+  },
+  {
+   "id": "r11-rejected-work",
+   "title": "Keep the agent's committed work when a scope violation or a merge conflict fails an attempt (a_scope_violation_keeps_the_agents_work_on_an_archived_branch, a_merge_conflict_keeps_the_agents_work_on_an_archived_branch)",
+   "deps": [
+    "r11-measured-cost"
+   ],
+   "manual": false,
+   "priority": 3,
+   "scope": [
+    "src/worktree.rs",
+    "src/execute.rs",
+    "tests/scope_enforcement.rs",
+    "tests/e2e.rs",
+    "tests/contract_worktree.rs",
+    "openspec/specs/worktree/spec.md",
+    "tests/ledger_truth.rs"
+   ],
+   "accept": "grep -q 'fn a_scope_violation_keeps_the_agents_work_on_an_archived_branch' tests/scope_enforcement.rs && grep -q 'fn a_merge_conflict_keeps_the_agents_work_on_an_archived_branch' tests/e2e.rs && openspec validate --specs && ./scripts/coverage-gate.sh && cargo test && cargo fmt --check && cargo clippy --all-targets -- -D warnings",
+   "acceptance_prose": "GOAL: a failed attempt's committed work must never be destroyed. Round 7 taught this for the GATE path (the branch is kept on purpose and the retry re-runs only the gate). Two paths still delete it: a SCOPE VIOLATION and a MERGE CONFLICT. Both happen AFTER the agent did its paid work, and both currently throw that work away and pay for it again.\n\n1. src/worktree.rs gains, next to the existing `remove` / `remove_worktree_only`:\n    /// Keep a COPY of `branch`'s tip under a fresh, discoverable name \u2014\n    /// `<branch>-rejected-<now>` \u2014 so the work an attempt paid for survives\n    /// the cleanup that follows a failure, without disturbing the original\n    /// branch (the retry MUST still start clean from the current base).\n    /// Returns the new branch name. Never fails the caller: a git error or a\n    /// name collision that cannot be resolved yields `None`, because the\n    /// attempt's own failure is the story and archiving is a courtesy.\n    pub fn archive_branch(repo: &Path, branch: &str, now: u64) -> Option<String>\n   Implement it with `git branch <new> <branch>` (a COPY \u2014 never a rename, so the existing cleanup and the retry are unaffected) and, if that name already exists, retry with a `-<n>` suffix. Leave the worktree alone.\n\n2. src/execute.rs: on the SCOPE VIOLATION path (the message \"attempt edited files out of scope\", around line 325) and on the MERGE-CONFLICT path (around line 396), archive the branch BEFORE the existing `cleanup(&repo, &wt)` and append the archived name to the failure message, e.g.\n     attempt edited files out of scope: rogue.txt (allowed: DONE.txt); work kept on branch <name>\n   so the receipt \u2014 and therefore `af api results` \u2014 names exactly what was preserved. When archiving yields `None` the message must be unchanged, with no empty suffix.\n   Change NOTHING else: not the success path, not the round-7 gate-failure path (that branch is deliberately kept and replayed), not the pre-agent failure paths (nothing was committed), and not the retry/resume logic. The retry must still create a clean branch off the current base \u2014 preserving the work under a NEW name is precisely what makes that safe.\n\n3. TESTS \u2014 exact names:\n   * tests/scope_enforcement.rs `a_scope_violation_keeps_the_agents_work_on_an_archived_branch`: run an attempt whose agent commits a file outside the task's scope; assert the attempt failed, that the receipt's error names the archived branch, that `git branch --list '<branch>-rejected-*'` lists it, that the archived branch really contains the agent's commit (the work is recoverable), and that the original branch is gone (so the retry is clean).\n   * tests/e2e.rs `a_merge_conflict_keeps_the_agents_work_on_an_archived_branch`: the same for a conflicting merge.\n   Reuse each file's existing harness and fixtures.\n\n4. SPECS: openspec/specs/worktree/spec.md gains a requirement (with scenarios for both triggers) that work from a rejected attempt is preserved under an archived branch name and that archiving can never fail the attempt. Reproduce every surviving scenario verbatim; keep `openspec validate --specs` at 7/7."
+  },
+  {
+   "id": "r11-duration-tiebreak",
+   "title": "Let the router read attempt duration, as the last tie-break, and report the statistic it reads (the_router_prefers_the_faster_worker_only_when_trust_and_cost_tie, the_cost_report_shows_the_duration_the_router_reads)",
+   "deps": [
+    "r11-measured-cost",
+    "r11-attempt-identity",
+    "r11-rejected-work"
+   ],
+   "manual": false,
+   "priority": 3,
+   "scope": [
+    "src/router.rs",
+    "src/run.rs",
+    "tests/contract_scheduler.rs",
+    "tests/cli.rs",
+    "tests/ledger_truth.rs",
+    "tests/interrupted.rs",
+    "openspec/specs/scheduling/spec.md",
+    "openspec/specs/cli/spec.md"
+   ],
+   "accept": "grep -q 'fn the_router_prefers_the_faster_worker_only_when_trust_and_cost_tie' tests/contract_scheduler.rs && grep -q 'fn the_cost_report_shows_the_duration_the_router_reads' tests/cli.rs && openspec validate --specs && ./scripts/coverage-gate.sh && cargo test && cargo fmt --check && cargo clippy --all-targets -- -D warnings",
+   "acceptance_prose": "GOAL: the router never reads how long an attempt takes (`wall_clock_s` is recorded on every receipt and ignored). Ship duration as the LAST tie-break \u2014 never above measured trust, never above a declared price \u2014 and report the statistic the router reads, so the choice is inspectable.\n\n1. src/router.rs: `Router` already replays receipts into per-worker `(wins, total)` stats. Add a third: the MEAN wall-clock seconds over the worker's VERDICT attempts (`Receipt::counts_as_verdict()`), held as a running sum + count so it stays O(1) and allocation-free. An `interrupted` receipt is EXCLUDED \u2014 its duration is a placeholder, not a measurement. Maintain it in `record`/`from_receipts` and expose `pub fn mean_duration_s(&self, worker: &str) -> Option<f64>` (`None` without verdict attempts).\n\n2. The tie-break chain in `pick` (keep the existing `SCORE_TIE_EPSILON` tolerance and its comment): a STRICTLY higher score always wins; on a score tie the CHEAPER declared basis wins (`cost::compare(..) == Some(Ordering::Less)`); when the costs do not decide \u2014 incomparable or equal \u2014 the worker with the strictly LOWER `mean_duration_s` wins; otherwise config order. A worker with no duration history (`None`) never displaces the incumbent, and a missing duration is never treated as zero. Document WHY duration is only a tie-break: wall-clock is confounded by task difficulty (the hard tasks go to the trusted worker), so a duration term in the score itself would penalise a worker for being given the hard tasks and starve it \u2014 while UCB1's exploration term still guarantees an unpicked worker is eventually tried, so no tie-break can starve one.\n\n3. src/run.rs: the WORKER table gains a `MEAN_S` column (ONE decimal) \u2014 the same mean the router reads, `-` when the worker has no verdict attempt. Do NOT change the TASK table or the existing columns.\n\n4. TESTS \u2014 exact names:\n   * tests/contract_scheduler.rs `the_router_prefers_the_faster_worker_only_when_trust_and_cost_tie`: equal trust, both costs undeclared, different mean durations \u2192 the faster worker wins; a strictly better trust score still beats a faster worker; a cheaper declared price still beats a faster worker; no duration history \u2192 config order (no swap); an `interrupted` receipt does not enter the mean.\n   * tests/cli.rs `the_cost_report_shows_the_duration_the_router_reads`: the WORKER table shows `MEAN_S` computed over verdict attempts only.\n\n5. SPECS: openspec/specs/scheduling/spec.md \u2014 the routing requirement gains the duration tie-break and the ordering \"trust > declared price > duration > config order\"; openspec/specs/cli/spec.md \u2014 the worker table's `MEAN_S` column. Reproduce every surviving scenario verbatim; keep `openspec validate --specs` at 7/7."
+  }
+ ]
+}

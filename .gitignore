@@ -2,37 +2,34 @@
 /node_modules
 /coverage
 /dist
-/state
-/config/workers.json
 *.log
 result*
 !src/run/results.rs
-/state-lw
+/.cgcignore
+
+# af state dirs: the legacy `state`/`state-<name>` layout (repo-root
+# clutter, see `af campaign migrate`) and the XDG-default `.af-state` fallback
+# used when HOME is unset. Receipts, locks and worktrees live here.
+/state/
+/state-*/
+/state-*.sh
+/.af-state-*/
 
 # Local campaign runtime artifacts (per-campaign configs, state dirs, launch
 # scripts). These are generated/consumed by `af run` campaigns and are not
 # meant to be committed; workers.json files may embed API keys. Deliberately-
-# tracked examples (config/dogfood*.json, config/lw*.json, …) stay committed
-# and are unaffected (gitignore never untracks already-tracked files).
+# tracked examples (examples/dogfood/*.json, …) stay committed and are
+# unaffected (gitignore never untracks already-tracked files).
 /config/*-repos.json
 /config/*-tasks.json
 /config/*-workers.json
-/config/tasks.json
+/config/workers.json
 /config/workers-*.json
+/config/tasks.json
+# Per-campaign config dirs: only the deliberately tracked examples/config
+# sets are committed (gitignore never untracks already-tracked files).
 /config/*/
-/state-*
-/.cgcignore
-/config/hessenbox-fix/
-/config/opensme-backlog/
-/config/opensme-round1/
-/config/opensme-round2/
-/config/sso-logout-fix/
-/state-*/
-/state-*.sh
 
-/config/self-improve/
-/state-self-improve/
-# af state dirs (AF_STATE_DIR default dirs and local campaign state).
-/.af-state-*/
 __pycache__/
 /gen-*.py
+/archive/
