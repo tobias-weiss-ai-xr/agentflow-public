@@ -2891,3 +2891,135 @@ fn native_receipt_records_turns_and_token_split() {
         "completion split accumulates across round-trips"
     );
 }
+
+/// Harness for the per-worker in-flight cap (config spec: "Per-worker
+/// in-flight concurrency"). ONE worker, two independent tasks, the stub
+/// agents sleeping `sleep_ms` so an overlap is comfortably observable;
+/// `max_parallel: 2` so the global cap never binds — only the worker's own
+/// `max_in_flight` can serialize the two. Returns whether A and B were ever
+/// `running` at the same instant (polled from the orchestrator's own
+/// persisted state), the run's wall time and the final state map.
+fn two_tasks_on_one_worker(
+    worker_extra: &str,
+    sleep_ms: &str,
+) -> (
+    bool,
+    std::time::Duration,
+    std::collections::HashMap<String, agentflow::state::TaskStatus>,
+) {
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [
+                {{"id":"A","title":"alpha","scope":["A.txt"],"accept":"{ga}"}},
+                {{"id":"B","title":"beta","scope":["B.txt"],"accept":"{gb}"}}
+            ] }}"#,
+            ga = gate_cmd("A.txt"),
+            gb = gate_cmd("B.txt"),
+        ),
+        &format!(
+            r#"{{ "defaults": {{ "max_attempts": 1, "accept_timeout_s": 10 }},
+                 "workers": [
+                    {{"name":"solo","provider":"p","model":"m","enabled":true,"cli":"{agent}"{extra}}}
+                 ] }}"#,
+            agent = AGENT.replace('\\', "\\\\"),
+            extra = worker_extra,
+        ),
+    );
+    // One model for both tasks, so each artifact is named after the TASK.
+    std::env::set_var(
+        "AF_AGENT_ENV_PASSTHROUGH",
+        "FAKE_AGENT_EXIT,FAKE_AGENT_TOUCH,FAKE_AGENT_TOUCH_FROM_TASK,FAKE_AGENT_SLEEP_MS",
+    );
+    std::env::set_var("FAKE_AGENT_TOUCH_FROM_TASK", "1");
+    std::env::set_var("FAKE_AGENT_SLEEP_MS", sleep_ms);
+
+    let cfg = f.cfg.clone();
+    let st = f.st.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<i32>();
+    let t0 = std::time::Instant::now();
+    std::thread::spawn(move || {
+        let code = run::run_loop(&cfg, &st, &RunOptions::default());
+        let _ = tx.send(code);
+    });
+
+    // Poll the persisted state for the WHOLE run: the negative case (one
+    // slot) must never catch both running, so we cannot stop at the first
+    // overlap.
+    let store = Store::new(f.st.state_dir.clone());
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut saw_concurrent = false;
+    let mut code: Option<i32> = None;
+    while std::time::Instant::now() < deadline {
+        let m = store.load();
+        let running = |k: &str| {
+            m.get(k)
+                .map(|s| s.state == TaskState::Running)
+                .unwrap_or(false)
+        };
+        saw_concurrent |= running("A") && running("B");
+        if let Ok(c) = rx.try_recv() {
+            code = Some(c);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let code = match code {
+        Some(c) => c,
+        None => rx
+            .recv_timeout(std::time::Duration::from_secs(40))
+            .expect("run completed"),
+    };
+    let elapsed = t0.elapsed();
+    assert_eq!(code, 0, "run_loop must exit 0 (all done)");
+    let final_state = store.load();
+    std::env::remove_var("FAKE_AGENT_SLEEP_MS");
+    std::env::remove_var("FAKE_AGENT_TOUCH_FROM_TASK");
+    (saw_concurrent, elapsed, final_state)
+}
+
+/// A worker without `max_in_flight` has ONE slot: with the global cap at 2
+/// and two ready tasks on a single worker, B can only start after A's attempt
+/// is over — so the two are never `running` at the same instant and the run
+/// costs at least both sleeps back to back. The lower bound is guaranteed by
+/// the sleeps themselves (no upper bound: load can only make it longer).
+// spec: config/per-worker-in-flight-concurrency
+// spec: config/per-worker-in-flight-concurrency#the-default-is-one-in-flight-attempt-per-worker
+#[test]
+fn worker_without_max_in_flight_runs_one_attempt_at_a_time() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    let (saw_concurrent, elapsed, final_state) = two_tasks_on_one_worker("", "600");
+    assert!(
+        !saw_concurrent,
+        "a worker without max_in_flight must never run two attempts at once"
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(1200),
+        "B starts only after A's attempt is over: {elapsed:?}"
+    );
+    assert_eq!(final_state["A"].state, TaskState::Done);
+    assert_eq!(final_state["B"].state, TaskState::Done);
+    assert_eq!(final_state["A"].attempts, 1);
+    assert_eq!(final_state["B"].attempts, 1);
+}
+
+/// `max_in_flight: 2` is two instances of the worker on one entry: the same
+/// two tasks now overlap — observed from the persisted state, the only way
+/// a real two-slot dispatcher can be told from a one-slot one.
+// spec: config/per-worker-in-flight-concurrency
+// spec: config/per-worker-in-flight-concurrency#an-explicit-instance-count-widens-the-pool
+#[test]
+fn max_in_flight_two_runs_two_attempts_on_one_worker() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    let (saw_concurrent, _elapsed, final_state) =
+        two_tasks_on_one_worker(r#","max_in_flight": 2"#, "1200");
+    assert!(
+        saw_concurrent,
+        "max_in_flight 2 must let A and B run at the same instant on one worker"
+    );
+    assert_eq!(final_state["A"].state, TaskState::Done);
+    assert_eq!(final_state["B"].state, TaskState::Done);
+}

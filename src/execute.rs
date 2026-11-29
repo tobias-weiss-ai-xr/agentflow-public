@@ -1799,11 +1799,11 @@ mod tests {
             "A",
             1,
             "failed",
-            Some("acceptance gate failed (exit 1): YAML-FAIL k8s/openedusuite/deploy-drawio.yaml"),
+            Some("acceptance gate failed (exit 1): YAML-FAIL k8s/demo/deploy-drawio.yaml"),
         )];
         let ctx = failure_context(&rs, "A", 2).unwrap();
         assert!(
-            ctx.contains("YAML-FAIL k8s/openedusuite/deploy-drawio.yaml"),
+            ctx.contains("YAML-FAIL k8s/demo/deploy-drawio.yaml"),
             "retry prompt shows the gate's failing line: {ctx}"
         );
         assert!(
@@ -2525,7 +2525,7 @@ b.md"
     fn gate_error_tail_returns_last_line_of_gate_output() {
         let banner =
             "warning: ".to_string() + &"x".repeat(120) + "\n" + "warning: " + &"y".repeat(120);
-        let combined = format!("{banner}\nYAML-FAIL k8s/openedusuite/deploy-drawio.yaml");
+        let combined = format!("{banner}\nYAML-FAIL k8s/demo/deploy-drawio.yaml");
         let err = format!("acceptance gate failed (exit 1): {}", combined);
         let tail = gate_error_tail(&err).expect("gate failure");
         assert!(
@@ -2533,7 +2533,7 @@ b.md"
             "prefix preserved: {tail}"
         );
         assert!(
-            tail.ends_with("YAML-FAIL k8s/openedusuite/deploy-drawio.yaml"),
+            tail.ends_with("YAML-FAIL k8s/demo/deploy-drawio.yaml"),
             "tail is the last line, not the banner: {tail}"
         );
         assert!(!tail.contains("warning: xxxxx"), "banner dropped");
@@ -2581,14 +2581,14 @@ b.md"
 
     #[test]
     fn gate_error_tail_strips_work_kept_suffix() {
-        let combined = "YAML-FAIL k8s/openedusuite/deploy-drawio.yaml";
+        let combined = "YAML-FAIL k8s/demo/deploy-drawio.yaml";
         let err = format!(
             "acceptance gate failed (exit 1): {}; work kept on branch tf/T1-3",
             combined
         );
         let tail = gate_error_tail(&err).expect("gate failure");
         assert!(
-            tail.ends_with("YAML-FAIL k8s/openedusuite/deploy-drawio.yaml"),
+            tail.ends_with("YAML-FAIL k8s/demo/deploy-drawio.yaml"),
             "kept suffix stripped, tail is the gate output: {tail}"
         );
         assert!(

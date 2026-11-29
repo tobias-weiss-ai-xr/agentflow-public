@@ -36,7 +36,7 @@ The "Previous attempts" block in a retry prompt SHALL quote the receipt's `error
 
 #### Scenario: retry prompt shows the gate's failing line
 
-GIVEN a task whose only failed attempt died at the gate with a trailing `YAML-FAIL k8s/openedusuite/deploy-drawio.yaml` line
+GIVEN a task whose only failed attempt died at the gate with a trailing `YAML-FAIL k8s/demo/deploy-drawio.yaml` line
 WHEN attempt 2 renders its "Previous attempts" block
 THEN the block contains that trailing line, exactly as recorded on the receipt.
 

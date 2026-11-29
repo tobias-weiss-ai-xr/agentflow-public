@@ -125,9 +125,9 @@ THEN the `interrupted` receipt records worker `unknown` and `wall_clock_s` 0.0 w
 
 #### Scenario: gate-failure receipts carry the failing tail
 
-GIVEN an agent whose change fails the acceptance gate (the gate's combined output ends in `YAML-FAIL k8s/openedusuite/deploy-drawio.yaml` after a long banner)
+GIVEN an agent whose change fails the acceptance gate (the gate's combined output ends in `YAML-FAIL k8s/demo/deploy-drawio.yaml` after a long banner)
 WHEN the failed attempt's receipt is loaded
-THEN `error` starts with `acceptance gate failed (exit 1):` and ends with the gate output's last line `YAML-FAIL k8s/openedusuite/deploy-drawio.yaml`, not the banner's first line.
+THEN `error` starts with `acceptance gate failed (exit 1):` and ends with the gate output's last line `YAML-FAIL k8s/demo/deploy-drawio.yaml`, not the banner's first line.
 
 #### Scenario: silent gate failure names the missing output
 

@@ -61,6 +61,32 @@ const UNMAPPED_SCENARIOS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The same list for repos without the private ops script. The fleet
+/// defaults scenario names that script and is covered by
+/// `tests/wo_loop_defaults.rs` wherever the script exists; the public repo
+/// ships neither, so there it is untestable by construction.
+const UNMAPPED_SCENARIOS_WITHOUT_FLEET_SCRIPT: &[(&str, &str)] = &[
+    (
+        "lifecycle/gate-and-agent-tool-shell-selection#no-posix-sh-falls-back-to-cmd",
+        "Windows-only fallback; no POSIX-host repro",
+    ),
+    (
+        "config/per-worker-in-flight-concurrency#the-fleet-defaults-encode-the-campaign-concurrency-lessons",
+        "names the private fleet script, absent from the public repo",
+    ),
+];
+
+/// The scenario allowlist in force for THIS checkout: the repo that carries
+/// the fleet-defaults test has the script it reads, so the scenario is
+/// covered there.
+fn scenario_allowlist() -> &'static [(&'static str, &'static str)] {
+    if repo_root().join("tests/wo_loop_defaults.rs").exists() {
+        UNMAPPED_SCENARIOS
+    } else {
+        UNMAPPED_SCENARIOS_WITHOUT_FLEET_SCRIPT
+    }
+}
+
 /// One `### Requirement:` heading parsed from a spec file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Requirement {
@@ -338,7 +364,7 @@ fn every_requirement_has_at_least_one_referencing_test() {
 fn every_scenario_has_a_referencing_test() {
     let scenarios = scenarios_from_specs_dir(&repo_root().join("openspec").join("specs"));
     let markers = collect_markers(&repo_root());
-    let missing = unmapped_scenarios(&scenarios, &markers, UNMAPPED_SCENARIOS);
+    let missing = unmapped_scenarios(&scenarios, &markers, scenario_allowlist());
     assert!(missing.is_empty(), "{}", scenario_failure_message(&missing));
 }
 
@@ -353,10 +379,10 @@ fn traceability_allowlist_stays_small() {
         UNMAPPED.len()
     );
     assert!(
-        UNMAPPED_SCENARIOS.len() <= 3,
+        scenario_allowlist().len() <= 3,
         "UNMAPPED_SCENARIOS holds {} entries; the cap is 3 so the gap can \
          only shrink. Give the unmapped scenario a test instead.",
-        UNMAPPED_SCENARIOS.len()
+        scenario_allowlist().len()
     );
     let reqs = requirements_from_specs_dir(&repo_root().join("openspec").join("specs"));
     let scenarios = scenarios_from_specs_dir(&repo_root().join("openspec").join("specs"));
@@ -371,7 +397,11 @@ fn traceability_allowlist_stays_small() {
              openspec/specs — a stale entry"
         );
     }
-    for (id, reason) in UNMAPPED_SCENARIOS {
+    // Both lists are checked, so an entry stays real in every checkout.
+    for (id, reason) in UNMAPPED_SCENARIOS
+        .iter()
+        .chain(UNMAPPED_SCENARIOS_WITHOUT_FLEET_SCRIPT)
+    {
         assert!(
             !reason.trim().is_empty(),
             "UNMAPPED_SCENARIOS entry {id} must document WHY it cannot be \

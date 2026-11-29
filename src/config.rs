@@ -1981,8 +1981,9 @@ mod tests {
     }
 
     #[test]
-    // spec: config/worker-validation-warns-on-known-problem-model-ids#enabled-worker-on-a-known-problem-model-warns
-    // spec: config/worker-validation-warns-on-known-problem-model-ids#prefixed-route-form-and-case-also-match
+    // spec: config/worker-validation-warns-on-excluded-model-ids
+    // spec: config/worker-validation-warns-on-excluded-model-ids#enabled-worker-on-an-excluded-model-warns
+    // spec: config/worker-validation-warns-on-excluded-model-ids#prefixed-route-and-mixed-case-also-match
     // long-running campaign: Kimi is operator-excluded (2026-11-24 directive) after
     // drift + mid-task crashes (OO 2.2/2.3, 2026-10-10) — docs/workers.md
     // and KNOWN_PROBLEM_MODELS. The warning exists so a stale familiar
@@ -2018,7 +2019,7 @@ mod tests {
     }
 
     #[test]
-    // spec: config/worker-validation-warns-on-known-problem-model-ids#prefixed-route-form-and-case-also-match
+    // spec: config/worker-validation-warns-on-excluded-model-ids#prefixed-route-and-mixed-case-also-match
     fn known_problem_model_matches_case_insensitively() {
         let d = tmpdir("cfg-badmodel-case");
         wt(
@@ -2038,7 +2039,7 @@ mod tests {
     }
 
     #[test]
-    // spec: config/worker-validation-warns-on-known-problem-model-ids#glm-5-2-awq-is-not-excluded-and-concurrency-is-the-fix
+    // spec: config/worker-validation-warns-on-excluded-model-ids#a-saturation-prone-model-is-not-excluded
     fn glm_52_awq_does_not_warn() {
         let d = tmpdir("cfg-awq");
         wt(
@@ -2058,7 +2059,7 @@ mod tests {
     }
 
     #[test]
-    // spec: config/worker-validation-warns-on-known-problem-model-ids#disabled-worker-on-a-known-problem-model-does-not-warn
+    // spec: config/worker-validation-warns-on-excluded-model-ids#disabled-worker-on-an-excluded-model-does-not-warn
     fn known_problem_model_does_not_warn_when_disabled() {
         let d = tmpdir("cfg-badmodel-disabled");
         wt(
@@ -2078,7 +2079,7 @@ mod tests {
     }
 
     #[test]
-    // spec: config/worker-validation-warns-on-known-problem-model-ids#a-proven-worker-never-warns
+    // spec: config/worker-validation-warns-on-excluded-model-ids
     fn proven_worker_never_warns() {
         let d = tmpdir("cfg-goodmodel");
         wt(

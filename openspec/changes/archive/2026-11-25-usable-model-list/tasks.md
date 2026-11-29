@@ -44,4 +44,4 @@
 - [ ] 4.3 Gates:
   `cargo fmt --check`, `cargo clippy --all-targets -- -D warnings`,
   `cargo test`, `./scripts/coverage-gate.sh` (ratchet must not fall).
-- [ ] 4.4 Commit (change-scoped).
+- [x] 4.4 Commit (as built: shipped with `e44d184`, the public sync commit).
