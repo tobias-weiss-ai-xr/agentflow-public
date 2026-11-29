@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+_Nothing yet._
+
+## [0.4.0] - 2026-11-29
+
 ### Added
 
 - **Goal-directed campaigns and the director (ADR-17).** `config/tasks.json`
@@ -60,6 +64,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming `af campaign migrate`. Tracked dogfood examples moved from
   `config/dogfood*.json` to `examples/dogfood/` (this repo ships the
   publishable subset); `IMPROVEMENT_TRACKING.md` moved to `docs/campaigns/`.
+
+### Fixed
+
+- **Same-second receipts keep their append order.** Receipts written within
+  one second sort by their file name, whose sub-second part was not
+  zero-padded: `…-50000000x.json` sorted after `…-123456789x.json`, so
+  `af cost`'s latest entry, `af status --json` verdicts and the director's
+  spend accounting could read the wrong receipt. New names pad the nanos to
+  nine digits and loading normalizes old names the same way.
 
 ## [0.3.0] - 2026-11-28
 
@@ -190,7 +203,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - N/A — initial release.
 
-[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.1.1...HEAD
+[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.4.0
+[0.3.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.3.0
 [0.2.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.2.0
 [0.1.1]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.1.1
 [0.1.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.1.0
