@@ -330,7 +330,8 @@ THEN the phase defaults to `Spawned` and the attempt re-runs the agent.
 conformance suite that any backend must pass. The suite SHALL assert that a
 torn write never corrupts the readable status file, that receipts are
 append-only (equal keys never overwrite one another), that `load_receipts`
-returns receipts ordered by timestamp, and that a saved status map round-trips
+returns receipts ordered by timestamp — and, within one timestamp, in the
+order they were appended — and that a saved status map round-trips
 through a fresh handle. The shipped JSON `Store` SHALL pass the suite.
 
 #### Scenario: torn write never corrupts
@@ -347,6 +348,11 @@ THEN both are present when receipts are loaded, with no overwrite.
 
 WHEN receipts are appended out of timestamp order
 THEN `load_receipts` returns them sorted ascending by timestamp.
+
+#### Scenario: same-timestamp receipts keep append order
+
+WHEN several receipts with the same timestamp are appended one after another
+THEN `load_receipts` returns them in append order — the sub-second part of a receipt's identity is compared as a number, never as text.
 
 #### Scenario: save round-trips across reopen
 
