@@ -2041,6 +2041,40 @@ mod tests {
         );
     }
 
+    /// The live-pid arm: `af stop` really signals a running orchestrator
+    /// (SIGTERM to the pid in `af.pid`), and a missing pid file is a
+    /// warning, never a failure. A decoy child stands in for the
+    /// orchestrator — its pid makes the `/proc/<pid>` liveness check true.
+    #[cfg(unix)]
+    #[test]
+    fn stop_cmd_signals_a_live_pid_and_tolerates_a_missing_one() {
+        let st = settings(unique_base("stop-live"));
+        std::fs::create_dir_all(&st.state_dir).unwrap();
+        let mut decoy = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("sleep is available on unix");
+        std::fs::write(st.state_dir.join("af.pid"), format!("{}\n", decoy.id())).unwrap();
+        assert_eq!(stop_cmd(&st), 0);
+        let status = decoy.wait().expect("decoy reaped");
+        assert!(
+            !status.success(),
+            "the decoy was signaled instead of idling its 30s: {status}"
+        );
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&status),
+            Some(15),
+            "SIGTERM is the early-termination signal"
+        );
+
+        // No pid file at all (never started here): a warning, exit 0, and
+        // the stop wish is still recorded.
+        let st2 = settings(unique_base("stop-none"));
+        std::fs::create_dir_all(&st2.state_dir).unwrap();
+        assert_eq!(stop_cmd(&st2), 0);
+        assert!(st2.state_dir.join("stop").exists());
+    }
+
     // --- cascade (escalation) routing -------------------------------------
 
     fn busy_with(names: &[&str]) -> std::sync::Mutex<HashMap<String, usize>> {
