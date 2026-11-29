@@ -38,7 +38,7 @@ THEN the output names the director and the decision points, and the director wor
 
 ### Requirement: Status and inspection commands
 
-`af status` SHALL print a human-readable status board; `af api status [--json]` SHALL output machine-readable status; `af api results --task <id>` SHALL show gate output and result; `af attach <id>` SHALL tail a running task's live log. When the campaign declares a director, `af status` SHALL additionally print one director summary line (consultations used of max, tasks added of max, last consultation reason) and `af api status --json` SHALL carry a `director` object with `rounds_used`, `max_rounds`, `tasks_added`, `max_new_tasks`, `last_reason`, and `journal` (path of `director.jsonl`); without a declared director the JSON output SHALL be unchanged.
+`af status` SHALL print a human-readable status board whose first line is `state dir: <resolved path>`; `af api status [--json]` SHALL output machine-readable status; `af api results --task <id>` SHALL show gate output and result; `af attach <id>` SHALL tail a running task's live log. The resolved path SHALL be the XDG default when `AF_STATE_DIR` is unset. When the campaign declares a director, `af status` SHALL additionally print one director summary line (consultations used of max, tasks added of max, last consultation reason) and `af api status --json` SHALL carry a `director` object with `rounds_used`, `max_rounds`, `tasks_added`, `max_new_tasks`, `last_reason`, and `journal` (path of `director.jsonl`); without a declared director the JSON output SHALL be unchanged.
 
 #### Scenario: json status
 
@@ -49,6 +49,12 @@ THEN valid JSON with every task's state is printed to stdout.
 
 WHEN a task is running and `af attach <id>` runs
 THEN it streams that task's log lines until the task finishes.
+
+#### Scenario: status names the XDG state dir
+
+GIVEN `AF_STATE_DIR` unset and `XDG_STATE_HOME` set to a temp dir
+WHEN `af status` prints the human board
+THEN the first line is `state dir: <tmp>/agentflow/<repo-basename>`.
 
 #### Scenario: director summary appears only when declared
 

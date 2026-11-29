@@ -62,11 +62,13 @@ THEN it loads with no context (the `{{CONTEXT}}` placeholder and its `{{#CONTEXT
 
 ### Requirement: Worker schema loading
 
-`af` SHALL load a `workers.json` file of the form `{ "defaults": {...}, "workers": [...] }`. Each worker SHALL support `name`, `provider`, `model`, `api_base`, `enabled`, and `args` — an array of extra agent-CLI arguments in which an absent field means an empty list. Validation SHALL reject duplicate worker names, a config with zero enabled workers, and any `args` entry that is an empty string (naming the worker). `args` entries SHALL be passed through to the agent CLI verbatim — agentflow never interprets or whitelists them (CLI-agnostic, ADR-1) — appended to the agent argv AFTER `--model` and BEFORE the `-p @file` prompt handoff, so a caller can reach CLI flags agentflow does not model (or override an earlier flag) while the prompt file always stays last.
+`af` SHALL load a `workers.json` file of the form `{ "defaults": {...}, "workers": [...] }`. Each worker SHALL support `name`, `provider`, `model`, `api_base`, `enabled`, `api_key_env`, `cli`, `command`, `max_turns`, `max_in_flight`, and `args` — an array of extra agent-CLI arguments in which an absent field means an empty list. Validation SHALL reject duplicate worker names, a config with zero enabled workers, and any `args` entry that is an empty string (naming the worker). `args` entries SHALL be passed through to the agent CLI verbatim — agentflow never interprets or whitelists them (CLI-agnostic, ADR-1) — appended to the agent argv AFTER `--model` and BEFORE the `-p @file` prompt handoff, so a caller can reach CLI flags agentflow does not model (or override an earlier flag) while the prompt file always stays last.
 
 Each worker SHALL also support `output` — the agent CLI's output mode: `"text"` (the default when the field is absent) or `"json"`. `"text"` keeps the legacy behaviour exactly: no extra argv entry, the raw stdout/stderr stream in the task log, and no token capture (`Receipt.tokens` stays `None`). `"json"` spawns the CLI with `--mode json` (placed with the built-in flags, before the worker's own `args` and never after the `-p @file` handoff), parses the JSON Lines transcript defensively (non-JSON lines and unknown event types are ignored; parsing never panics), takes the usage from the LAST event that carries one, writes a human-readable rendering of the transcript to the task log instead of raw JSON Lines, and records that total in the attempt receipt's `tokens`. A transcript that yields no usage at all (a crash, a truncation, a CLI that ignores the flag) SHALL leave the attempt otherwise unchanged with `tokens: None` — missing telemetry never fails an attempt. Any other `output` value SHALL be rejected at load time with an error naming the worker and the accepted values.
 
 Each worker SHALL also support two optional cost-basis fields — operator DECLARATIONS used only when the provider reports no price (agentflow never guesses a model's size from its name; these are assumptions, not vendor data): `params_b` (model size in billions of parameters, a proxy for expense) and `price_per_mtok_usd` (real price in USD per million tokens; a declared price beats the `params_b` proxy). Both absent SHALL mean neutral (no opinion), so a workers.json that never mentions the fields loads unchanged. A declared value that is not finite or not strictly positive SHALL be rejected at load time with an error naming the worker and the field. An ENABLED worker declaring neither field SHALL produce exactly one warning (cost estimates will be neutral for it); a disabled worker SHALL NOT warn — it is never dispatched.
+
+Each worker SHALL also support `mcp` — an optional boolean gating the worker's memory/MCP capability surface (tri-state by absence). Absent (the default) SHALL reproduce the legacy behaviour exactly: no argv change, no prompt capability section, no memory/MCP tools for builtin workers — an existing workers.json that never mentions the field loads and dispatches unchanged. `false` SHALL disable the capabilities explicitly: for `cli: "pi"` workers the agent argv SHALL gain `--no-mcp` (pi's documented kill switch, appended with the built-in flags before the worker's own `args` and always before the `-p @file` handoff); CLIs other than pi SHALL be left untouched (af never invents flags for unmodeled CLIs, ADR-1). `true` SHALL enable the capabilities: the `{{#MEMORY}}` prompt section renders for this worker, and builtin workers get the native memory tools and the MCP stdio client (see the lifecycle capability).
 
 #### Scenario: valid workers load
 
@@ -126,9 +128,31 @@ GIVEN an enabled worker that declares neither `params_b` nor `price_per_mtok_usd
 WHEN `workers.json` is loaded
 THEN loading succeeds with exactly one warning naming that worker, and a worker that declares either field (or is disabled) produces no such warning.
 
+#### Scenario: mcp absent keeps workers.json unchanged
+
+WHEN a workers.json without any `mcp` field loads
+THEN every worker has `mcp == None` and the dispatch argv is byte-identical to the legacy one.
+
+#### Scenario: mcp false adds the pi kill switch
+
+GIVEN a worker with `cli: "pi"` and `mcp: false`
+WHEN its argv is built
+THEN `--no-mcp` appears after the built-in flags and before both the worker's `args` and the `-p @file` handoff.
+
+#### Scenario: mcp false leaves other CLIs untouched
+
+GIVEN a worker with `cli: "opencode"` and `mcp: false`
+WHEN its argv is built
+THEN no `--no-mcp` is appended (af never invents flags for unmodeled CLIs).
+
+#### Scenario: mcp true parses
+
+WHEN a worker declares `"mcp": true`
+THEN the worker loads with `mcp == Some(true)` and is eligible for the memory/MCP capability surface.
+
 ### Requirement: Environment overrides
 
-`af` SHALL honor the environment variables `AF_REPO_DIR`, `AF_STATE_DIR`, `AF_MAX_PARALLEL`, `AF_BRANCH_PREFIX`, `AF_POLL`, `AF_GATE_ENV`, and `AF_PROMPT_FILE` with documented defaults, matching taskfleet semantics for drop-in compatibility. `AF_MAX_TOKENS` (campaign token spend ceiling, `0` = unlimited) SHALL be honored the same way, defaulting to `0`. `AF_PROMPT_FILE` SHALL override the prompt-template path, defaulting to `prompts/worker.md`; the template file SHALL be re-read for every rendered prompt. For every such variable af SHALL read the `AF_*` name first and, only when it is unset, fall back to the legacy `TF_*` name; when a legacy `TF_*` name is consulted af SHALL print a deprecation notice to stderr (`warning: TF_X is deprecated; use AF_X instead`) at most once per legacy name per process.
+`af` SHALL honor the environment variables `AF_REPO_DIR`, `AF_STATE_DIR`, `AF_MAX_PARALLEL`, `AF_BRANCH_PREFIX`, `AF_POLL`, `AF_GATE_ENV`, and `AF_PROMPT_FILE` with documented defaults, matching taskfleet semantics for drop-in compatibility. `AF_MAX_TOKENS` (campaign token spend ceiling, `0` = unlimited) SHALL be honored the same way, defaulting to `0`. `AF_PROMPT_FILE` SHALL override the prompt-template path, defaulting to `prompts/worker.md`; the template file SHALL be re-read for every rendered prompt. When `AF_STATE_DIR` is unset or empty, af SHALL resolve it to `$XDG_STATE_HOME/agentflow/<repo-basename>/` where `XDG_STATE_HOME` defaults to `~/.local/state` when unset or empty (and to `./.af-state` when `HOME` is unset too, so af never picks the bare cwd), a relative `XDG_STATE_HOME` value is malformed and ignored, and `<repo-basename>` is the final path component of `AF_REPO_DIR` — or of the current directory when `AF_REPO_DIR` is unset (`.` is useless as a namespace). af SHALL create that directory on demand. The resolution SHALL go through the same `AF_*`-then-`TF_*` lookup as every other variable, so the legacy `TF_STATE_DIR` pins the dir too. `AF_WORKTREE_ROOT` SHALL continue to default to `<state dir>/worktrees` under the resolved state dir. An explicit `AF_STATE_DIR` SHALL be honored exactly as given (relative or absolute), unchanged from before. For every such variable af SHALL read the `AF_*` name first and, only when it is unset, fall back to the legacy `TF_*` name; when a legacy `TF_*` name is consulted af SHALL print a deprecation notice to stderr (`warning: TF_X is deprecated; use AF_X instead`) at most once per legacy name per process.
 
 #### Scenario: overrides applied
 
@@ -156,6 +180,31 @@ THEN the poll interval is 5s and no deprecation notice is printed.
 
 WHEN no `AF_*` or legacy `TF_*` variables are set
 THEN defaults are used (max parallel = number of enabled workers, poll = 15s, prompt template = `prompts/worker.md`).
+
+#### Scenario: state dir defaults to XDG
+
+GIVEN `AF_STATE_DIR` unset, `XDG_STATE_HOME` set to a temp dir, and `AF_REPO_DIR=/work/some-repo`
+WHEN settings are loaded
+THEN the state dir is `<tmp>/agentflow/some-repo` and the worktree root is `<state dir>/worktrees`.
+
+#### Scenario: XDG unset falls back to HOME
+
+GIVEN `AF_STATE_DIR` and `XDG_STATE_HOME` unset and `HOME=/home/op`
+WHEN settings are loaded with `AF_REPO_DIR=/work/some-repo`
+THEN the state dir is `/home/op/.local/state/agentflow/some-repo`.
+
+#### Scenario: explicit state dir is unchanged
+
+GIVEN `AF_STATE_DIR=state-legacy` (a relative path)
+WHEN settings are loaded
+THEN the state dir is the relative path `state-legacy`, exactly as before this change.
+
+#### Scenario: AF_MAX_TOKENS parses with unlimited default
+
+WHEN `AF_MAX_TOKENS=500000` is set in the environment
+THEN the campaign token ceiling is 500000.
+WHEN `AF_MAX_TOKENS` is unset
+THEN the campaign token ceiling is `0` (unlimited).
 
 ### Requirement: Optional repos.json defines named repositories
 
@@ -240,6 +289,13 @@ above.
 WHEN a task declares `max_turns: 12`
 THEN it loads successfully.
 WHEN a task declares `max_turns: 0`
+THEN loading fails naming the task.
+
+#### Scenario: readonly parses and validates
+
+WHEN a task declares `readonly: true` and no `accept`
+THEN it loads without the usual no-gate warning.
+WHEN a task declares `readonly: true` and an `accept` command
 THEN loading fails naming the task.
 
 #### Scenario: per-task max_tokens parses
@@ -332,3 +388,27 @@ invalid (schema validation rejects it) and SHALL keep the last good config.
 - Then the reload fails schema validation, the loop keeps the last good
   config (and its pool) and warns once
 - And re-enabling at least one worker loads on the next round
+
+### Requirement: Campaign goal block
+
+`tasks.json` MAY declare a top-level `goal` object with `statement` (non-empty text), `done` (shell command that must exit `0` for the campaign to count as achieved), `done_prose` (optional human checklist), and `director` (optional object: `worker` naming an entry in `workers.json`, plus the limits `max_rounds`, `max_new_tasks`, `max_cost_usd`, `check_every_rounds`). A `goal` without `statement` or without `done` SHALL be rejected by `af validate` with an error naming the missing field. A `director.worker` that names no enabled worker SHALL be rejected by `af validate` with an error naming the worker. A limit that is present but not a positive number SHALL be rejected. An absent `goal` SHALL change nothing: the file loads, validates, and runs exactly as before.
+
+#### Scenario: absent goal is a no-op
+
+WHEN `tasks.json` has no `goal` key
+THEN it loads and validates exactly as before and the run's exit codes and prompts are unchanged.
+
+#### Scenario: goal without done gate is rejected
+
+WHEN `tasks.json` declares `goal` with `statement` but no `done`
+THEN `af validate` fails with an error naming `goal.done`.
+
+#### Scenario: director naming an unknown worker is rejected
+
+WHEN `goal.director.worker` names a worker that is absent or disabled in `workers.json`
+THEN `af validate` fails with an error naming that worker.
+
+#### Scenario: negative limit is rejected
+
+WHEN `goal.director.max_rounds` is `-1`
+THEN `af validate` fails with an error naming `goal.director.max_rounds`.

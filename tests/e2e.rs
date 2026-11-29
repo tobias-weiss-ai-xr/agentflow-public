@@ -427,6 +427,46 @@ fn cli_transport_abort_is_classified_infra_with_the_agents_last_line() {
     );
 }
 
+/// A CLI worker that fails for an ordinary, agent-side reason (a missing
+/// file it was told to edit) keeps `failure_class: "agent"` — only the
+/// transport vocabulary is infra. The diagnosis line still rides the
+/// receipt.
+// spec: state/failure-class-on-receipts#a-cli-failure-with-an-ordinary-error-is-the-agent-s
+#[test]
+fn cli_ordinary_error_stays_the_agents_verdict_with_its_last_line() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::set_var("FAKE_AGENT_EXIT", "1");
+    std::env::set_var("FAKE_AGENT_EXIT_SILENT", "1");
+    std::env::set_var("FAKE_AGENT_OUT", "Error: file not found: foo.rs");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"ordinary","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(1),
+    );
+    std::env::set_var(
+        "AF_AGENT_ENV_PASSTHROUGH",
+        "FAKE_AGENT_EXIT,FAKE_AGENT_EXIT_SILENT,FAKE_AGENT_OUT,FAKE_AGENT_TOUCH",
+    );
+    let _ = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    let r = receipts
+        .iter()
+        .find(|r| r.outcome == "failed")
+        .expect("a failed receipt");
+    assert_eq!(
+        r.error.as_deref(),
+        Some("agent exited NonZero (code 1); last output: Error: file not found: foo.rs"),
+        "the receipt carries the agent's own diagnosis"
+    );
+    assert_eq!(
+        r.failure_class.as_deref(),
+        Some("agent"),
+        "an ordinary error is a verdict on the worker, not on the infrastructure"
+    );
+}
+
 /// Non-zero exit, no commits, no output at all: the receipt names the
 /// silent death instead of a bare exit code.
 // spec: state/failure-class-on-receipts#a-silent-cli-death-is-named
@@ -1004,7 +1044,7 @@ fn parallel_multi_worker_dispatch_runs_concurrently_and_merges() {
 
 /// Task on a repo that exists on disk but is not a git repo: the attempt
 /// fails cleanly (worktree error arm), task goes Failed with the reason.
-// spec: lifecycle/dispatch-waits-for-a-clean-merge-target#an-unreadable-target-is-the-attempts-error-not-a-park
+// spec: lifecycle/dispatch-waits-for-a-clean-merge-target#an-unreadable-target-is-the-attempt-s-error-not-a-park
 #[test]
 fn task_on_broken_repo_fails_cleanly() {
     let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());

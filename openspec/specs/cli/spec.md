@@ -110,7 +110,7 @@ THEN it exits 2 naming the `<prefix>/<id>-rejected-<ts>` pattern searched
 
 ### Requirement: Run commands
 
-`af run` SHALL run the dispatch loop until all tasks are done or deadlock, honoring `--once` (one dispatch round), `--dry-run` (show plan, change nothing), `--worker <name>`, `--task <id>`, and `--poll <secs>`. Before dispatching a worker for a ready task, `af run` SHALL look for an archived rejected branch for that task and, when the branch's change is covered by the task's CURRENT `scope` and the task's CURRENT acceptance gate passes on it, merge it and mark the task `Done` WITHOUT invoking the agent (the pre-dispatch reuse required by `lifecycle`), printing a line naming the reused branch. A successful reuse SHALL additionally append the same NON-VERDICT `recovered` receipt `af recover` writes, naming the archived attempt. This reuse is ON by default; setting `AF_NO_REUSE=1` disables it for a clean re-run. Reuse never fires for a task with no archive, an out-of-scope archive, a gate-failing archive, or a task already `Done`; those cases fall through to the normal agent dispatch.
+`af run` SHALL run the dispatch loop until all tasks are done or deadlock, honoring `--once` (one dispatch round), `--dry-run` (show plan, change nothing), `--worker <name>`, `--task <id>`, and `--poll <secs>`. Before dispatching a worker for a ready task, `af run` SHALL look for an archived rejected branch for that task and, when the branch's change is covered by the task's CURRENT `scope` and the task's CURRENT acceptance gate passes on it, merge it and mark the task `Done` WITHOUT invoking the agent (the pre-dispatch reuse required by `lifecycle`), printing a line naming the reused branch. A successful reuse SHALL additionally append the same NON-VERDICT `recovered` receipt `af recover` writes, naming the archived attempt. This reuse is ON by default; setting `AF_NO_REUSE=1` disables it for a clean re-run. Reuse never fires for a task with no archive, an out-of-scope archive, a gate-failing archive, or a task already `Done`; those cases fall through to the normal agent dispatch. `af run` SHALL additionally accept `--no-director`, which disables every director consultation for that run while leaving the campaign goal's done gate and exit-code contract in force. When the campaign declares a `goal.done` gate, `af run` SHALL exit `0` only when that gate passes after all in-scope tasks are done, and SHALL exit `4` when the gate fails and no director action remains; the existing exit codes `2` (deadlock) and `3` (budget) keep their meaning, with `2` reported only after a declared director had its consultation. `af run --dry-run` on a campaign with a director SHALL print the decision points at which the director would be consulted and SHALL NOT contact the director worker.
 
 #### Scenario: dry run changes nothing
 
@@ -130,9 +130,21 @@ WHEN `af run` dispatches the task
 THEN it reuses the archive (merge, `done`, archived branch deleted) without
 invoking the agent, while `AF_NO_REUSE=1` disables that reuse.
 
+#### Scenario: no-director keeps the goal contract
+
+GIVEN a campaign declaring a goal and a director whose done gate fails
+WHEN `af run --no-director` runs
+THEN no director consultation occurs and the process exits 4.
+
+#### Scenario: dry run never contacts the director
+
+GIVEN a campaign declaring a director
+WHEN `af run --dry-run` runs
+THEN the output names the director and the decision points, and the director worker is not invoked.
+
 ### Requirement: Status and inspection commands
 
-`af status` SHALL print a human-readable status board; `af api status [--json]` SHALL output machine-readable status; `af api results --task <id>` SHALL show gate output and result; `af attach <id>` SHALL tail a running task's live log.
+`af status` SHALL print a human-readable status board whose first line is `state dir: <resolved path>`; `af api status [--json]` SHALL output machine-readable status; `af api results --task <id>` SHALL show gate output and result; `af attach <id>` SHALL tail a running task's live log. The resolved path SHALL be the XDG default when `AF_STATE_DIR` is unset. When the campaign declares a director, `af status` SHALL additionally print one director summary line (consultations used of max, tasks added of max, last consultation reason) and `af api status --json` SHALL carry a `director` object with `rounds_used`, `max_rounds`, `tasks_added`, `max_new_tasks`, `last_reason`, and `journal` (path of `director.jsonl`); without a declared director the JSON output SHALL be unchanged.
 
 #### Scenario: json status
 
@@ -143,6 +155,18 @@ THEN valid JSON with every task's state is printed to stdout.
 
 WHEN a task is running and `af attach <id>` runs
 THEN it streams that task's log lines until the task finishes.
+
+#### Scenario: status names the XDG state dir
+
+GIVEN `AF_STATE_DIR` unset and `XDG_STATE_HOME` set to a temp dir
+WHEN `af status` prints the human board
+THEN the first line is `state dir: <tmp>/agentflow/<repo-basename>`.
+
+#### Scenario: director summary appears only when declared
+
+GIVEN a campaign with a director that has been consulted twice
+WHEN `af api status --json` runs
+THEN the `director` object reports `rounds_used: 2` and the journal path, while a campaign without a director has no `director` key.
 
 ### Requirement: Cost report
 
@@ -334,3 +358,19 @@ THEN no `INFRA` column content and no infra footnote appear (the report matches 
 GIVEN a selected infra receipt naming a worker absent from `cfg.workers`
 WHEN `af cost` runs
 THEN the existing "absent from the config" footnote still names that worker, and the infra breakdown does not invent trust rows for it.
+
+### Requirement: Campaign commands
+
+`af` SHALL provide a `campaign` subcommand family: `af campaign new <name> [--repos <path>]`, `af campaign ls [--json]`, `af campaign rm <name> [--force]`, and `af campaign migrate <path> [--name <name>]`. Each SHALL exit `0` on success and non-zero with a single-line error naming the reason on failure, and SHALL perform no partial writes on failure (the campaign home is created atomically via a temp dir and rename).
+
+#### Scenario: new is atomic on failure
+
+GIVEN a campaign home `demo` already exists
+WHEN `af campaign new demo` runs
+THEN the command exits non-zero and no temp directory is left behind under the campaigns root.
+
+#### Scenario: ls human output
+
+GIVEN campaign homes `a` (2 tasks) and `b` (5 tasks)
+WHEN `af campaign ls` runs
+THEN two lines are printed, each naming the campaign, its task count, and a last-activity timestamp.

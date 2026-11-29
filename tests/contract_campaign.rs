@@ -414,6 +414,8 @@ impl Cli {
 }
 
 // spec: campaign/campaign-home-layout#new-creates-the-layout
+// spec: cli/campaign-commands
+// spec: cli/campaign-commands#ls-human-output
 #[test]
 fn cli_new_ls_rm_round_trip() {
     let c = Cli::new("roundtrip");
@@ -517,6 +519,7 @@ fn cli_rm_without_force_prompts_and_keeps_on_non_yes() {
 }
 
 // spec: campaign/campaign-home-layout#existing-name-is-refused
+// spec: cli/campaign-commands#new-is-atomic-on-failure
 #[test]
 fn cli_new_is_atomic_on_failure() {
     let c = Cli::new("atomic");
@@ -607,6 +610,7 @@ fn cli_no_hint_with_an_explicit_state_dir() {
 }
 
 // spec: campaign/generated-launcher-pins-the-campaign-environment#launcher-resolves-to-the-campaign-state-dir
+// spec: cli/status-and-inspection-commands#status-names-the-xdg-state-dir
 #[test]
 fn cli_status_first_line_names_the_xdg_state_dir() {
     let c = Cli::new("status-line");

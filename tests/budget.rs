@@ -361,6 +361,7 @@ fn dry_run_surfaces_an_exhausted_budget() {
 /// A campaign-level `AF_MAX_TOKENS` stops new dispatches once the ledger is
 /// at/above the cap, even when the wall-clock spend is tiny.
 // spec: scheduling/token-budget-ceiling#campaign-token-ceiling-stops-new-dispatches
+// spec: config/environment-overrides#af-max-tokens-parses-with-unlimited-default
 #[test]
 fn a_campaign_token_budget_stops_new_dispatches() {
     let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
@@ -417,6 +418,7 @@ fn a_campaign_below_the_token_budget_completes() {
 /// `AF_MAX_TOKENS = 0` means unlimited: identical to today's behaviour even
 /// when the ledger is huge.
 // spec: scheduling/token-budget-ceiling#zero-campaign-token-ceiling-is-unlimited
+// spec: config/environment-overrides#af-max-tokens-parses-with-unlimited-default
 #[test]
 fn zero_token_budget_is_unlimited() {
     let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
