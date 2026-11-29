@@ -138,6 +138,37 @@ fn check_receipts_order_by_timestamp<S: StateStore>(make: &impl Fn() -> S) {
     );
 }
 
+/// Receipts appended within one timestamp load in append order (state
+/// spec). The sub-second part of a receipt's identity must order as a
+/// NUMBER: the JSON store once compared unpadded nanos as text, so
+/// `…-123456789x.json` sorted before `…-50000000x.json` and every
+/// `last()` reader (cost report, status verdicts, director journal) saw
+/// the wrong receipt.
+fn check_same_timestamp_receipts_keep_append_order<S: StateStore>(make: &impl Fn() -> S) {
+    let store = make();
+    // Distinct tasks so the order is readable from the loaded sequence.
+    let names = ["S1", "S2", "S3", "S4"];
+    for (i, task) in names.iter().enumerate() {
+        let mut r = receipt(task, 1, 1_700_000_000);
+        r.model = format!("seq-{i}");
+        store.append_receipt(&r).expect("append receipt");
+    }
+    let loaded: Vec<String> = store
+        .load_receipts()
+        .iter()
+        .filter(|r| r.ts == 1_700_000_000)
+        .map(|r| r.model.clone())
+        .collect();
+    assert_eq!(
+        loaded,
+        ["seq-0", "seq-1", "seq-2", "seq-3"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>(),
+        "same-timestamp receipts must load in append order"
+    );
+}
+
 /// Saving then loading from a fresh handle must yield an equal map.
 fn check_save_roundtrips_across_reopen<S: StateStore>(make: &impl Fn() -> S) {
     let store = make();
@@ -160,6 +191,7 @@ pub fn conformance_suite<S: StateStore>(make: impl Fn() -> S) {
     check_torn_write_never_corrupts(&make);
     check_append_only_receipts_never_overwrite(&make);
     check_receipts_order_by_timestamp(&make);
+    check_same_timestamp_receipts_keep_append_order(&make);
     check_save_roundtrips_across_reopen(&make);
 }
 
@@ -183,6 +215,13 @@ fn conformance_append_only_receipts_never_overwrite() {
 // spec: state/storage-backend-conformance-suite#receipts-order-by-timestamp
 #[test]
 fn conformance_receipts_order_by_timestamp() {
+    let dir = tmpdir();
+    conformance_suite(move || Store::new(dir.clone()));
+}
+
+// spec: state/storage-backend-conformance-suite#same-timestamp-receipts-keep-append-order
+#[test]
+fn conformance_same_timestamp_receipts_keep_append_order() {
     let dir = tmpdir();
     conformance_suite(move || Store::new(dir.clone()));
 }

@@ -248,6 +248,27 @@ pub struct Store {
     pub dir: PathBuf,
 }
 
+/// Chronological sort key for a receipt file name: `(ts, name)` where the
+/// sub-second nanos segment of the name (`<task>-<attempt>-<ts>-<nanos>x.json`)
+/// is zero-padded first, so `50000000` sorts before `123456789` the way the
+/// numbers do. Older names were written without padding; names without a
+/// nanos segment (legacy `A-1-0.json`) sort unchanged, i.e. before padded
+/// ones by their plain text.
+fn receipt_order(ts: u64, name: &str) -> (u64, String) {
+    let normalized = match name
+        .strip_suffix("x.json")
+        .and_then(|stem| stem.rsplit('-').next())
+    {
+        Some(nanos) if !nanos.is_empty() && nanos.bytes().all(|b| b.is_ascii_digit()) => {
+            let n: u64 = nanos.parse().unwrap_or(0);
+            let prefix = &name[..name.len() - "x.json".len() - nanos.len()];
+            format!("{prefix}{n:09}x.json")
+        }
+        _ => name.to_string(),
+    };
+    (ts, normalized)
+}
+
 impl Store {
     pub fn new(dir: PathBuf) -> Store {
         Store { dir }
@@ -334,8 +355,10 @@ impl Store {
         // (task-attempt-ts would otherwise overwrite, losing receipts). The
         // `.json` suffix marks a COMPLETE receipt; `atomic_write` installs it
         // through a non-`.json` temp file while the bytes are in flight.
+        // Nanos zero-padded (9 digits) so the name sorts chronologically
+        // even as a plain string (see `receipt_order`).
         let name = format!(
-            "{}-{}-{}-{}x.json",
+            "{}-{}-{}-{:09}x.json",
             r.task,
             r.attempt,
             r.ts,
@@ -356,7 +379,8 @@ impl Store {
     }
 
     /// Read every `.json` receipt, returning the valid receipts (sorted by
-    /// `ts`) and one human-readable message per unreadable `.json` file.
+    /// `ts`, then file name with the nanos compared numerically) and one
+    /// human-readable message per unreadable `.json` file.
     ///
     /// Only `.json` files are considered at all: an interrupted atomic write
     /// leaves `<final-name>.tmp-<pid>-<counter>`, which is structurally
@@ -387,8 +411,10 @@ impl Store {
         // Deterministic order on every platform: ts first, then the file
         // name (`read_dir` order is unspecified; equal-ts receipts from one
         // campaign must not shuffle between OSes). `AF-1-0.json` before
-        // `AF-1-1.json` everywhere.
-        out.sort_by(|a, b| (a.1.ts, &a.0).cmp(&(b.1.ts, &b.0)));
+        // `AF-1-1.json` everywhere; the sub-second nanos compare NUMERICALLY
+        // (`receipt_order`), since `af cost` "latest", `af status --json`
+        // verdicts and the director journal all read `last()`.
+        out.sort_by_key(|(name, r)| receipt_order(r.ts, name));
         (out.into_iter().map(|(_, r)| r).collect(), problems)
     }
 
@@ -651,6 +677,38 @@ mod tests {
         assert_eq!(rs.len(), 2);
         assert_eq!(rs[0].cost_micros, None);
         assert_eq!(rs[1].cost_micros, Some(12_300));
+    }
+
+    /// Same-second receipts are ordered by the sub-second nanos in their
+    /// file names — NUMERICALLY. The nanos are not zero-padded on disk
+    /// (`T-1-100-50000000x.json` vs `T-1-100-123456789x.json`), so a plain
+    /// string compare of the names would put 123 456 789 before 50 000 000
+    /// and shuffle the ledger: `af cost` "latest", `af status --json`
+    /// verdicts and the director journal all read `last()`.
+    #[test]
+    fn same_second_receipts_order_by_numeric_nanos() {
+        let d = tmpdir();
+        let dir = d.join("receipts");
+        std::fs::create_dir_all(&dir).unwrap();
+        let body = |outcome: &str| {
+            format!(
+                r#"{{"task":"T","attempt":1,"worker":"w1","model":"m","wall_clock_s":1.0,"tokens":null,"ts":100,"outcome":"{outcome}"}}"#
+            )
+        };
+        // Written in this order: small nanos first (older), big nanos second.
+        std::fs::write(dir.join("T-1-100-50000000x.json"), body("first")).unwrap();
+        std::fs::write(dir.join("T-1-100-123456789x.json"), body("second")).unwrap();
+        // A padded name (new writers) and a legacy name without nanos sort
+        // in the same scheme: legacy first, then nanos ascending.
+        std::fs::write(dir.join("T-1-100-000000007x.json"), body("third")).unwrap();
+        std::fs::write(dir.join("T-1-100-legacy"), "not json").ok();
+        let rs = Store::new(d).load_receipts();
+        let outcomes: Vec<&str> = rs.iter().map(|r| r.outcome.as_str()).collect();
+        assert_eq!(
+            outcomes,
+            ["third", "first", "second"],
+            "7 < 50 000 000 < 123 456 789 nanos"
+        );
     }
 
     #[test]
