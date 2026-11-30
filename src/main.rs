@@ -15,6 +15,7 @@ USAGE:
   af api       status [--json] | results --task ID
   af attach    ID
   af cost      [--task ID] [--last] [--since DATE|UNIX_TS]
+  af decisions decision-layer report: per question bands, top answers, realized outcomes
   af clean     [--dry-run]
   af stop      signal the running orchestrator and request a drain
   af resume    resume an interrupted run (alias for `af run`)
@@ -585,6 +586,11 @@ fn main() -> ExitCode {
                 since: args.since,
             };
             println!("{}", run::cost(&cfg, &st, &filter));
+            0
+        }
+        // spec: cli/decision-report — the decision journal as a report.
+        "decisions" => {
+            println!("{}", agentflow::decision::report_text(&st.state_dir));
             0
         }
         "clean" => run::clean(&cfg, &st, args.dry_run),

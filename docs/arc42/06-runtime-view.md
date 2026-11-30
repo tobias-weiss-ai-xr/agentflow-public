@@ -204,7 +204,49 @@ The director worker never executes campaign tasks (`pick_worker` skips
 it); `--no-director` short-circuits `Control::new` before the journal is
 even read; `--dry-run` prints the decision points without a consultation.
 
-## 6.8 Concurrency model
+## 6.8 Decision layer (campaign with a `decisions` block — ADR-18)
+
+A campaign with `decisions` consults a decide worker — an ordinary
+`command` worker (`scripts/decide-shim.py` → decide-server, one forward
+pass over ≤ 5 options) — at exactly two kinds of moments:
+
+```mermaid
+sequenceDiagram
+  participant L as run::reap
+  participant R as deterministic rules
+  participant D as decision::Decider
+  participant X as decide worker (command)
+  participant J as decisions.jsonl
+  L->>R: Failed(err)
+  R-->>L: repeated gate defect → Failed (no consult)
+  R-->>L: attempt ceiling → Failed, point (b) (no consult)
+  R-->>L: infra class → backoff (no consult)
+  L->>D: triage (gate failure / non-infra, retries left)
+  D->>X: fault question (5 options)
+  X-->>D: distribution
+  D->>X: next question (4 options, informed by fault)
+  X-->>D: distribution → band
+  alt apply band
+    D-->>L: retry / escalate_cascade (cascade_top) / give_up (Failed, point b) / needs_revision (→ point f consult)
+  else escalate band
+    D-->>L: leaning queued for a point (f) consult (director only)
+  else defer band or any error
+    D-->>L: pre-existing policy, unchanged (fail open)
+  end
+  D->>J: one record per question (probabilities, band, action / why not applied)
+```
+
+In front of every ADR-17 director consult (after the skip conditions, so a
+skipped consult costs no round) the decide worker is pre-screened with one
+question; an apply-band `proceed`/`declare_done`/`give_up` removes the
+consultation — the pre-screen can only ever remove, never add. A
+`triage`-reason consult (point f) carries the model's leaning into the
+existing director machinery. Every decide-worker invocation leaves a
+zero-cost `__decide__` receipt so deciding time shows in `af cost`; the
+decide worker is excluded from all task routing. Absent `decisions`: byte-
+for-byte 6.1/6.7. `af decisions` reports the journal (§ 6.6 family).
+
+## 6.9 Concurrency model
 
 - One process; per-attempt threads via `std::thread::scope`; git/agent/gate run
   as subprocesses awaited with timeouts and kill-trees (no zombies).

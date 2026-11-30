@@ -161,6 +161,7 @@ mod tests {
             warnings: vec![],
             module_map: None,
             goal: None,
+            decisions: None,
         }
     }
 
@@ -203,6 +204,7 @@ mod tests {
             attempt_worker: None,
             hint: None,
             hint_budget: None,
+            cascade_top: false,
         }
     }
 
@@ -280,6 +282,7 @@ mod tests {
                 attempt_worker: None,
                 hint: None,
                 hint_budget: None,
+                cascade_top: false,
             },
         );
         status.insert(
@@ -293,6 +296,7 @@ mod tests {
                 attempt_worker: None,
                 hint: None,
                 hint_budget: None,
+                cascade_top: false,
             },
         );
         let board = board_of(&cfg, &status);
@@ -337,6 +341,7 @@ mod tests {
                 attempt_worker: None,
                 hint: None,
                 hint_budget: None,
+                cascade_top: false,
             },
         );
         Store::new(st.state_dir.clone()).save(&status).unwrap();
@@ -2130,7 +2135,7 @@ mod tests {
         let backoff = std::sync::Mutex::new(HashMap::new());
         assert_eq!(
             wname(pick_for_attempt(
-                &cfg, &t, 2, &idle, &backoff, &router, None
+                &cfg, &t, 2, &idle, &backoff, &router, None, false
             )),
             Some("pro".to_string())
         );
@@ -2142,7 +2147,8 @@ mod tests {
                 &idle,
                 &backoff,
                 &router,
-                None
+                None,
+                false
             )),
             Some("cheap".to_string()),
             "no cascade → first configured worker via UCB1"
@@ -2158,7 +2164,7 @@ mod tests {
         let idle = std::sync::Mutex::new(HashMap::<String, usize>::new());
         let backoff = std::sync::Mutex::new(HashMap::new());
         let router = Router::default();
-        let w = pick_for_attempt(&cfg, &t, 1, &idle, &backoff, &router, Some("pro"));
+        let w = pick_for_attempt(&cfg, &t, 1, &idle, &backoff, &router, Some("pro"), false);
         assert_eq!(
             w.unwrap().name,
             "pro",

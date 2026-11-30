@@ -48,6 +48,12 @@ pub struct TaskStatus {
     /// = no grant; a second grant on the same task is refused.
     #[serde(default)]
     pub hint_budget: Option<u32>,
+    /// Decision-layer escalation flag (spec: scheduling/cascade-escalation-
+    /// routing, ADR-18): the next attempt that runs an agent dispatches on
+    /// the task's LAST cascade entry regardless of the attempt number, then
+    /// the flag is cleared. Never consumed by a gate-only retry.
+    #[serde(default)]
+    pub cascade_top: bool,
 }
 
 impl TaskStatus {
@@ -71,6 +77,7 @@ impl Default for TaskStatus {
             attempt_worker: None,
             hint: None,
             hint_budget: None,
+            cascade_top: false,
         }
     }
 }
@@ -575,6 +582,7 @@ mod tests {
                 attempt_worker: None,
                 hint: None,
                 hint_budget: None,
+                cascade_top: false,
             },
         );
         store.save(&m).unwrap();
@@ -627,6 +635,7 @@ mod tests {
                 attempt_worker: None,
                 hint: None,
                 hint_budget: None,
+                cascade_top: false,
             },
         );
         store.save(&m).unwrap();

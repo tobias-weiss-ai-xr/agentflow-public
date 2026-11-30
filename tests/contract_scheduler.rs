@@ -70,6 +70,7 @@ fn cfg_of(tasks: Vec<Task>) -> Config {
         warnings: vec![],
         module_map: None,
         goal: None,
+        decisions: None,
     }
 }
 
@@ -89,6 +90,7 @@ fn status_with(pairs: &[(&str, TaskState, u32)]) -> HashMap<String, TaskStatus> 
                     attempt_worker: None,
                     hint: None,
                     hint_budget: None,
+                    cascade_top: false,
                 },
             )
         })

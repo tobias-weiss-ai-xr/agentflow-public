@@ -285,6 +285,7 @@ mod tests {
                         attempt_worker: None,
                         hint: None,
                         hint_budget: None,
+                        cascade_top: false,
                     },
                 )
             })
@@ -563,6 +564,7 @@ mod tests {
                         attempt_worker: None,
                         hint: None,
                         hint_budget: None,
+                        cascade_top: false,
                     },
                 );
             }

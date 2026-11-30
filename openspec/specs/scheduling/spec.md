@@ -174,7 +174,13 @@ cascade only changes WHO is dispatched, never whether work is accepted.
 When the attempt number is past the end of the cascade, the named worker is
 disabled, or the named worker is busy with another task, `af` SHALL fall
 back to UCB1 selection exactly as for a task without a cascade. A task
-without a `cascade` SHALL use UCB1 for every attempt (unchanged). Validation
+without a `cascade` SHALL use UCB1 for every attempt (unchanged).
+When the decision layer escalates a task (triage action `escalate_cascade`,
+persisted as the task's `cascade_top` flag; spec
+`decisions/triage-actions-ride-existing-rails`), the next attempt that actually
+runs an agent SHALL dispatch on the LAST cascade entry regardless of the attempt
+number; the flag SHALL be cleared once that attempt is dispatched and SHALL NOT
+be consumed by a gate-only retry. Validation
 SHALL reject, with a hard error naming the task: a cascade entry that names
 no worker in `workers.json`, a duplicated worker name within one cascade
 (escalation would repeat it), and an empty cascade array (treat as absent
@@ -216,6 +222,12 @@ THEN UCB1 selection applies for every attempt.
 GIVEN a task with a `cascade` and an explicit `--worker` filter on the run
 WHEN any attempt dispatches
 THEN the pinned worker is used (the operator's constraint wins over the task's escalation intent).
+
+#### Scenario: a decision-layer escalation jumps to the strongest cascade worker
+
+GIVEN a task with `cascade` `[cheap, strong]` whose second attempt failed and was triaged `escalate_cascade`
+WHEN the next attempt that runs an agent dispatches
+THEN it dispatches on `strong` regardless of the attempt number, and the flag is cleared afterwards.
 
 ### Requirement: Scope enforcement on agent edits
 

@@ -270,7 +270,7 @@ pub fn consult(
             error: out.error,
         };
     }
-    let out = crate::execute::consult_cli(st, store, worker, user, round, cwd, log);
+    let out = crate::execute::consult_cli(st, store, worker, "director", user, round, cwd, log);
     let mut text = out.stdout.clone();
     let (mut tokens, mut cost_micros) = (None, None);
     if worker.output == "json" {

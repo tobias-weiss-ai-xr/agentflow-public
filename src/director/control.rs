@@ -35,6 +35,9 @@ pub mod reason {
     pub const GOAL_UNMET: &str = "goal_unmet";
     pub const BUDGET: &str = "budget";
     pub const CHECK: &str = "check";
+    /// (f) a decision-layer triage asks for a revision or hands a leaning
+    /// (ADR-18): one consultation per reap naming every queued task.
+    pub const TRIAGE: &str = "triage";
 }
 
 /// What happened at a decision point.
@@ -265,6 +268,7 @@ impl Control {
         st: &Settings,
         store: &Store,
         cwd: &Path,
+        decider: Option<&mut crate::decision::Decider>,
         log: &dyn Fn(&str),
     ) -> Consulted {
         if !self.enabled {
@@ -283,6 +287,63 @@ impl Control {
             let _ = self.journal.append(&rec);
             log(&format!("director: not consulted ({why})"));
             return Consulted::skipped(why);
+        }
+        // Pre-screen (ADR-18; spec: decisions/director-consults-are-pre-
+        // screened): one bounded question in front of the consult, asked
+        // only now that the consult WOULD happen. The decide model can only
+        // REMOVE a consult — apply-band proceed / declare_done / give_up
+        // skip it without a round and without a director record — never add
+        // one and never choose the director's action. Everything else
+        // (escalate/defer band, any error) consults as today.
+        if let Some(d) = decider {
+            let b = &self.budget;
+            let board = crate::decision::board_summary(
+                status,
+                &format!(
+                    "director rounds used {} of {}, tasks added {} of {}, spent {:.2} USD{}",
+                    b.rounds_used,
+                    b.max_rounds,
+                    b.tasks_added,
+                    b.max_new_tasks,
+                    b.spent_usd,
+                    b.max_cost_usd
+                        .map(|c| format!(" of {c:.2}"))
+                        .unwrap_or_default()
+                ),
+            );
+            let question = crate::decision::prescreen_question(reason, &explanation, &board);
+            let mut rec = d.ask(
+                st,
+                store,
+                "prescreen",
+                reason,
+                None,
+                "intervene",
+                &question,
+                &crate::decision::PRESCREEN_OPTIONS,
+                log,
+            );
+            let skip = rec.band == crate::decision::Band::Apply.name() && rec.top != "intervene";
+            rec.action = Some(if skip { "skip_consult" } else { "consult" }.to_string());
+            rec.applied = skip || rec.band != crate::decision::Band::Defer.name();
+            rec.note = Some(if skip {
+                format!(
+                    "consult removed; {} taken as the run's no-work path",
+                    rec.top
+                )
+            } else if rec.error.is_some() {
+                "consulted: pre-screen could not decide".to_string()
+            } else {
+                format!("consulted ({} band)", rec.band)
+            });
+            let (top, p) = (rec.top.clone(), rec.p);
+            d.commit(&rec);
+            if skip {
+                log(&format!(
+                    "director: not consulted (decision model: {top} p={p:.2})"
+                ));
+                return Consulted::skipped(&format!("decision: {top} (p={p:.2})"));
+            }
         }
 
         // 1) Render + send.

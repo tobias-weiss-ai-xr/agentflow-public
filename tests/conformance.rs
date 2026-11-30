@@ -40,6 +40,7 @@ fn sample_map() -> HashMap<String, TaskStatus> {
             attempt_worker: None,
             hint: None,
             hint_budget: None,
+            cascade_top: false,
         },
     );
     m

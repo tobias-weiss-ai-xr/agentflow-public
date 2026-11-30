@@ -9,6 +9,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 _Nothing yet._
 
+## [0.5.0] - 2026-11-29
+
+### Added
+
+- **Decision layer (ADR-18).** A campaign may declare a `decisions` block
+  (`worker`, `apply_at` 0.9, `escalate_at` 0.45, `timeout_s` 10) in
+  `tasks.json`. The decide worker is an ordinary `command` worker (ADR-1
+  holds — `scripts/decide-shim.py` forwards one question + ≤5 options to a
+  decide-server and prints the probability distribution); it is excluded
+  from all task routing. It is consulted at two moments: **triage** of a
+  failed attempt the deterministic rules leave undetermined (two bounded
+  questions, `fault` and `next`; apply-band answers ride existing rails —
+  re-arm, `cascade_top` escalation to the strongest cascade worker,
+  immediate `give_up`, or a director consult with reason `triage`; an
+  `infra_config` fault prints one campaign-wide warning per task), and a
+  **pre-screen** in front of every director consult (an apply-band
+  `proceed`/`declare_done`/`give_up` removes the consult; it can only ever
+  remove, never add). Every answer falls in a confidence band; the defer
+  band and every error or timeout take the pre-existing path unchanged —
+  the decision layer fails open and never changes an exit code by itself.
+  Every question is journaled to `<state>/decisions.jsonl`, each invocation
+  leaves a zero-cost `__decide__` receipt (deciding time is visible in
+  `af cost`), and the new `af decisions` command reports band counts, top
+  answers, mean confidence, realized pass rates of applied triages, and
+  flags an uncalibrated decide worker. A campaign without the block is
+  byte-for-byte the previous behavior. New tests: `tests/e2e_decisions.rs`
+  (scripted decide stub, offline), unit tests for bands, the decision
+  table, journal and report; `tests/test_decide_shim.py` for the shim.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added

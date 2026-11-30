@@ -1518,3 +1518,154 @@ fn non_positive_director_limit_is_rejected() {
     let cfg = load(&tasks, &workers).expect("check_every_rounds 0 is legal");
     assert_eq!(cfg.goal.unwrap().director.unwrap().check_every(), 0);
 }
+
+// ---------------------------------------------------------------------------
+// Decision layer block (change 2026-11-29-decision-layer)
+// ---------------------------------------------------------------------------
+
+/// `decisions` names an ordinary `command` worker as the decide worker and
+/// carries the band edges; absent ⇒ feature off, nothing changes.
+// spec: config/decision-layer-block — the optional top-level `decisions` block
+#[test]
+fn decisions_block_parses_with_defaults() {
+    let d = fresh_dir("decisions-defaults");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "decisions": { "worker": "decide" }, "tasks": [] }"#,
+        r#"{ "workers": [
+              {"name":"w1","provider":"p","model":"m"},
+              {"name":"decide","provider":"local","model":"m","cli":"shim",
+               "command": "sh decide.sh {prompt}"}
+           ] }"#,
+    );
+    let cfg = load(&tasks, &workers).expect("a well-formed decisions block loads");
+    let decisions = cfg.decisions.as_ref().expect("block is parsed");
+    assert_eq!(decisions.worker, "decide");
+    assert_eq!(decisions.apply_at, 0.9);
+    assert_eq!(decisions.escalate_at, 0.45);
+    assert_eq!(decisions.timeout_s, 10);
+    assert_eq!(cfg.decider_worker(), Some("decide"));
+    // Explicit edges and timeout win over the defaults.
+    let d = fresh_dir("decisions-explicit");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "decisions": { "worker": "decide", "apply_at": 0.8, "escalate_at": 0.5, "timeout_s": 3 },
+            "tasks": [] }"#,
+        r#"{ "workers": [
+              {"name":"decide","provider":"local","model":"m","cli":"shim",
+               "command": "sh decide.sh {prompt}"}
+           ] }"#,
+    );
+    let cfg = load(&tasks, &workers).unwrap();
+    let decisions = cfg.decisions.unwrap();
+    assert_eq!(
+        (
+            decisions.apply_at,
+            decisions.escalate_at,
+            decisions.timeout_s
+        ),
+        (0.8, 0.5, 3)
+    );
+}
+
+// spec: config/decision-layer-block#absent-decisions-block-is-a-no-op
+#[test]
+fn absent_decisions_block_is_a_no_op() {
+    let d = fresh_dir("decisions-absent");
+    let (tasks, workers) = write_config(&d, r#"{ "tasks": [] }"#, ONE_WORKER);
+    let cfg = load(&tasks, &workers).expect("loads exactly as before");
+    assert!(cfg.decisions.is_none());
+    assert_eq!(cfg.decider_worker(), None);
+}
+
+// spec: config/decision-layer-block#decide-worker-naming-an-unknown-worker-is-rejected
+#[test]
+fn decide_worker_naming_an_unknown_worker_is_rejected() {
+    let d = fresh_dir("decisions-unknown-worker");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "decisions": { "worker": "ghost" }, "tasks": [] }"#,
+        ONE_WORKER,
+    );
+    let err = load(&tasks, &workers).unwrap_err();
+    assert!(
+        err.contains("ghost") && err.contains("decisions.worker"),
+        "names the worker AND the field: {err}"
+    );
+    // A DISABLED decide worker is unknown too.
+    let d = fresh_dir("decisions-disabled-worker");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "decisions": { "worker": "decide" }, "tasks": [] }"#,
+        r#"{ "workers": [{"name":"w1","provider":"p","model":"m"},
+                         {"name":"decide","provider":"p","model":"m","cli":"shim","enabled":false,
+                          "command":"sh decide.sh {prompt}"}] }"#,
+    );
+    let err = load(&tasks, &workers).unwrap_err();
+    assert!(err.contains("decisions.worker"), "{err}");
+}
+
+// spec: config/decision-layer-block#decide-worker-without-a-command-is-rejected
+#[test]
+fn decide_worker_without_a_command_is_rejected() {
+    let d = fresh_dir("decisions-no-command");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "decisions": { "worker": "decide" }, "tasks": [] }"#,
+        r#"{ "workers": [{"name":"decide","provider":"p","model":"m","cli":"pi"}] }"#,
+    );
+    let err = load(&tasks, &workers).unwrap_err();
+    assert!(
+        err.contains("decisions.worker") && err.contains("command"),
+        "names the field and the missing `command`: {err}"
+    );
+}
+
+// spec: config/decision-layer-block#inverted-or-out-of-range-band-edges-are-rejected
+#[test]
+fn inverted_or_out_of_range_band_edges_are_rejected() {
+    const DECIDE: &str = r#"{ "workers": [{"name":"decide","provider":"p","model":"m",
+        "command":"sh decide.sh {prompt}"}] }"#;
+    let cases = [
+        (
+            r#"{ "worker": "decide", "apply_at": 0.3, "escalate_at": 0.6 }"#,
+            "decisions.apply_at",
+        ),
+        (
+            r#"{ "worker": "decide", "apply_at": 1.0 }"#,
+            "decisions.apply_at",
+        ),
+        (
+            r#"{ "worker": "decide", "escalate_at": 0.0 }"#,
+            "decisions.escalate_at",
+        ),
+        (
+            r#"{ "worker": "decide", "apply_at": -0.1 }"#,
+            "decisions.apply_at",
+        ),
+    ];
+    for (i, (block, expected)) in cases.iter().enumerate() {
+        let d = fresh_dir(&format!("decisions-bad-edge-{i}"));
+        let body = format!(r#"{{ "decisions": {block}, "tasks": [] }}"#);
+        let (tasks, workers) = write_config(&d, &body, DECIDE);
+        let err = load(&tasks, &workers).unwrap_err();
+        assert!(
+            err.contains(expected),
+            "{block}: names the broken edge: {err}"
+        );
+    }
+}
+
+// spec: config/decision-layer-block#a-zero-timeout-is-rejected
+#[test]
+fn a_zero_timeout_is_rejected() {
+    let d = fresh_dir("decisions-zero-timeout");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "decisions": { "worker": "decide", "timeout_s": 0 }, "tasks": [] }"#,
+        r#"{ "workers": [{"name":"decide","provider":"p","model":"m",
+                          "command":"sh decide.sh {prompt}"}] }"#,
+    );
+    let err = load(&tasks, &workers).unwrap_err();
+    assert!(err.contains("decisions.timeout_s"), "{err}");
+}

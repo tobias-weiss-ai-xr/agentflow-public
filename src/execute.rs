@@ -1084,19 +1084,26 @@ fn materialize_worktree(
     id: &str,
     prefix: &str,
 ) -> Result<(worktree::Worktree, bool), String> {
+    if attempt_branch_is_durable(repo, prefix, id) {
+        return worktree::attach(repo, wt_root, id, prefix).map(|w| (w, true));
+    }
+    worktree::create(repo, wt_root, id, prefix).map(|w| (w, false))
+}
+
+/// Does the task's attempt branch carry committed work (exists and is ahead
+/// of the base)? Then the next attempt is a gate-only retry on that work
+/// (`materialize_worktree` attaches instead of creating) — and no agent
+/// runs, so decision-layer routing never applies to it (ADR-18).
+pub(crate) fn attempt_branch_is_durable(repo: &Path, prefix: &str, id: &str) -> bool {
     let branch = format!("{prefix}/{id}");
-    let durable = match worktree::current_branch(repo) {
+    match worktree::current_branch(repo) {
         Ok(base) => {
             worktree::branch_exists(repo, &branch)
                 && matches!(worktree::commits_ahead(repo, &base, &branch), Ok(n) if n > 0)
         }
         // Cannot even name the base branch → prove nothing, run the agent.
         Err(_) => false,
-    };
-    if durable {
-        return worktree::attach(repo, wt_root, id, prefix).map(|w| (w, true));
     }
-    worktree::create(repo, wt_root, id, prefix).map(|w| (w, false))
 }
 
 /// Paths changed on the attempt branch relative to the base branch's
@@ -1159,17 +1166,21 @@ pub(crate) fn scope_violations(changed: &[String], scope: &[String]) -> Vec<Stri
 /// model can only answer in text. Returns the raw `CmdOut`; lifting the
 /// answer out of a `--mode json` stream is the caller's job
 /// (`transcript::parse`).
+#[allow(clippy::too_many_arguments)] // same consult plumbing, one more label
 pub(crate) fn consult_cli(
     st: &Settings,
     store: &Store,
     worker: &Worker,
+    label: &str,
     prompt: &str,
     round: u32,
     cwd: &Path,
     log: &dyn Fn(&str),
 ) -> CmdOut {
-    // One prompt file per consultation (spec §3.2): `director-<round>.md`.
-    let name = format!("director-{round}.md");
+    // One prompt file per consultation (spec §3.2): `<label>-<n>.md` —
+    // `director-<round>.md` for the director, `decide-<n>.md` for the
+    // decision layer's decide worker (ADR-18).
+    let name = format!("{label}-{round}.md");
     let prompt_path = std::path::absolute(store.prompt_dir().join(&name))
         .unwrap_or_else(|_| store.prompt_dir().join(&name));
     if let Some(parent) = prompt_path.parent() {

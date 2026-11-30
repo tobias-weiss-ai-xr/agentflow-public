@@ -392,6 +392,10 @@ pub struct Config {
     /// by the unchanged legacy suite). `Some` adds the done gate + exit-code
     /// contract and, with a `director`, the advisory control loop.
     pub goal: Option<Goal>,
+    /// The decision layer (spec: config/decision-layer-block, ADR-18): a
+    /// decide worker that answers bounded questions with probabilities.
+    /// `None` = feature off — no triage, no pre-screen, nothing journaled.
+    pub decisions: Option<Decisions>,
     /// Named repositories (multi-repo mode, optional). Missing/empty map =
     /// single-repo mode: every task targets `AF_REPO_DIR`.
     pub repos: BTreeMap<String, PathBuf>,
@@ -417,6 +421,10 @@ pub struct TasksFile {
     /// feature off; present = validated by `validate_goal` below.
     #[serde(default)]
     pub goal: Option<Goal>,
+    /// Decision layer (spec: config/decision-layer-block). Absent = feature
+    /// off; present = validated by `validate_decisions` below.
+    #[serde(default)]
+    pub decisions: Option<Decisions>,
     /// ADR-16 (code-graph-assisted task scoping): optional path to a static
     /// JSON module map declared by the campaign at the TOP LEVEL of
     /// tasks.json (sibling of `_meta`/`tasks`). Consumed by `af validate`;
@@ -453,6 +461,13 @@ pub fn load(tasks_path: &Path, workers_path: &Path) -> Result<Config, String> {
     // paid. An absent block is a no-op.
     if let Some(goal) = &tf.goal {
         validate_goal(goal, &wf.workers)?;
+    }
+
+    // Decision layer (spec: config/decision-layer-block): hard errors so
+    // `af validate` exits 2 naming the broken field before any agent is
+    // paid. An absent block is a no-op.
+    if let Some(decisions) = &tf.decisions {
+        validate_decisions(decisions, &wf.workers)?;
     }
 
     // ADR-16: the module map is declared at the top level of tasks.json.
@@ -510,6 +525,7 @@ pub fn load(tasks_path: &Path, workers_path: &Path) -> Result<Config, String> {
         by_id,
         warnings,
         goal: tf.goal,
+        decisions: tf.decisions,
     })
 }
 
@@ -596,6 +612,81 @@ pub fn validate_goal(goal: &Goal, workers: &[Worker]) -> Result<(), String> {
                 d.worker
             ));
         }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Decision layer block (spec: config/decision-layer-block, ADR-18)
+// ---------------------------------------------------------------------------
+
+/// The decision layer: which worker answers decisions, and the two band
+/// edges that turn a top probability into act / escalate / defer. Defaults
+/// are the documented ones; every field is optional except `worker`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Decisions {
+    /// The decide worker (an ENABLED entry of `workers.json` that defines a
+    /// `command`). Never dispatched task work.
+    pub worker: String,
+    #[serde(default = "default_apply_at")]
+    pub apply_at: f64,
+    #[serde(default = "default_escalate_at")]
+    pub escalate_at: f64,
+    #[serde(default = "default_timeout_s")]
+    pub timeout_s: u64,
+}
+
+fn default_apply_at() -> f64 {
+    0.9
+}
+fn default_escalate_at() -> f64 {
+    0.45
+}
+fn default_timeout_s() -> u64 {
+    10
+}
+
+/// Hard validation of the decisions block. Every error names the broken
+/// field so `af validate`'s exit-2 message points at the line to fix.
+pub fn validate_decisions(decisions: &Decisions, workers: &[Worker]) -> Result<(), String> {
+    let Some(w) = workers
+        .iter()
+        .find(|w| w.name == decisions.worker && w.enabled)
+    else {
+        return Err(format!(
+            "decisions.worker '{}' names no enabled worker",
+            decisions.worker
+        ));
+    };
+    if w.command.is_none() {
+        return Err(format!(
+            "decisions.worker '{}' must define a `command` (the decide worker is a subprocess that answers one question per invocation)",
+            decisions.worker
+        ));
+    }
+    if !(decisions.apply_at.is_finite() && decisions.apply_at > 0.0 && decisions.apply_at < 1.0) {
+        return Err(format!(
+            "decisions.apply_at must be between 0 and 1 (got {})",
+            decisions.apply_at
+        ));
+    }
+    if !(decisions.escalate_at.is_finite() && decisions.escalate_at > 0.0) {
+        return Err(format!(
+            "decisions.escalate_at must be greater than 0 (got {})",
+            decisions.escalate_at
+        ));
+    }
+    if decisions.escalate_at >= decisions.apply_at {
+        return Err(format!(
+            "decisions.escalate_at ({}) must be below decisions.apply_at ({})",
+            decisions.escalate_at, decisions.apply_at
+        ));
+    }
+    if decisions.timeout_s < 1 {
+        return Err(format!(
+            "decisions.timeout_s must be at least 1 second (got {})",
+            decisions.timeout_s
+        ));
     }
     Ok(())
 }
@@ -1372,6 +1463,13 @@ fn normalize_path(p: PathBuf) -> PathBuf {
 }
 
 impl Config {
+    /// The decide worker's name (spec: decisions/decide-worker-is-never-
+    /// routed-task-work): excluded from every routing path exactly like the
+    /// director's worker. `None` = no decision layer.
+    pub fn decider_worker(&self) -> Option<&str> {
+        self.decisions.as_ref().map(|d| d.worker.as_str())
+    }
+
     /// Absolute repo dir for a task (multi-repo, ADR-11):
     /// `""` → default repo; `"main"` → repos["main"] if present, else default;
     /// other names → repos[name], falling back to the default repo (unknown
@@ -1420,6 +1518,7 @@ pub fn load_workers_str(json: &str) -> Result<Config, String> {
         module_map: None,
         warnings,
         goal: None,
+        decisions: None,
     })
 }
 
@@ -2410,6 +2509,7 @@ mod repo_tests {
             module_map: None,
             warnings: vec![],
             goal: None,
+            decisions: None,
         };
         let mk = |repo: &str| Task {
             id: "t".into(),
@@ -2466,6 +2566,7 @@ mod repo_tests {
             module_map: None,
             warnings: vec![],
             goal: None,
+            decisions: None,
         };
         cfg.by_id = cfg
             .tasks

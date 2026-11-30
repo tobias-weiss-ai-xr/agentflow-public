@@ -68,6 +68,7 @@ Tasks, workers, and repos are plain JSON — full references in the
 - [Versioning & releases](#versioning--releases)
 - [CLI](#cli)
 - [Goal-directed campaigns (director)](#goal-directed-campaigns-director)
+- [Decision layer (triage + pre-screen)](#decision-layer)
 - [Campaign monitoring](#campaign-monitoring)
 - [Task schema](#task-schema-configtasksjson)
 - [Worker schema](#worker-schema-configworkersjson)
@@ -226,11 +227,11 @@ nix build .#image -o result-image         # docker image         → result-imag
 docker load < result-image
 docker run --rm -v "$AF_REPO_DIR":/repo -v "$PWD/config":/config \
     -e AF_REPO_DIR=/repo -e AF_STATE_DIR=/state \
-    agentflow:0.4.0 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
+    agentflow:0.5.0 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
 ```
 
 With the entrypoint set, everything after the image name is af arguments
-(`docker run agentflow:0.4.0 --version`).
+(`docker run agentflow:0.5.0 --version`).
 
 ## Versioning & releases
 
@@ -297,6 +298,7 @@ af status [--json]
 af api status [--json] | results --task ID
 af attach ID
 af cost [--task ID] [--last] [--since DATE|UNIX_TS]
+af decisions
 af clean [--dry-run]
 af recover --task ID [--attempt N] [--dry-run]
 af validate [--worker NAME]
@@ -565,6 +567,84 @@ contract. `af run --dry-run` prints the worker and the decision points it
 would be consulted at, and never contacts it. `--once` never consults
 either — there is no loop to act on the answer — but a declared done gate
 still decides between `0` and `4` when the single round finishes the board.
+
+## Decision layer
+
+A campaign may declare a **decision layer** next to the goal: a small
+decide worker that judges only what the deterministic rules cannot decide
+(ADR-18). It never executes tasks and never talks to a model provider
+directly (ADR-1): it is an ordinary `command` worker whose command calls a
+decide-server — one HTTP round trip, one forward pass, a probability
+distribution over at most five options (`scripts/decide-shim.py` is the
+stdlib reference shim).
+
+```json
+{
+  "decisions": {
+    "worker": "judge",
+    "apply_at": 0.9,
+    "escalate_at": 0.45,
+    "timeout_s": 10
+  },
+  "tasks": [ … ]
+}
+```
+
+| Field | Description |
+|-------|-------------|
+| `worker` | Name of an **enabled** worker with a `command` — the decide worker. It is excluded from all task routing (UCB1 and cascade), even when a task's cascade names it |
+| `apply_at` | Top probability from which an answer is applied directly (default `0.9`) |
+| `escalate_at` | Top probability from which the answer's leaning is handed to the director (default `0.45`); below it, and on every error, the pre-existing policy applies (**fail open**) |
+| `timeout_s` | Wall-clock bound per question (default `10`) |
+
+**Triage.** When an attempt fails and the rules leave it undetermined —
+not a repeated identical gate failure, not the attempt ceiling, not an
+infra-class error — the decide worker gets two bounded questions: `fault`
+(whose fault: `agent` / `task_spec` / `infra_config` / `gate_flaky` /
+`scope_conflict`) and `next` (what to do: `retry` / `escalate_cascade` /
+`give_up` / `needs_revision`). In the apply band the answer takes effect
+on existing rails: re-arm as today, set the task's escalation flag (the
+next agent-running attempt dispatches on the cascade's strongest worker),
+fail the task now without burning the remaining attempts, or consult the
+director with reason `triage`. A `fault` of `infra_config` at the apply
+band prints one campaign-wide warning per task — the same fault will
+likely sink every sibling — and changes nothing else.
+
+The decide worker is declared like any other command worker; the shim
+takes the endpoint from the orchestrator's environment:
+
+```json
+{
+  "name": "judge",
+  "provider": "openai",
+  "model": "gemma-4",
+  "enabled": true,
+  "cli": "unused",
+  "command": "python3 scripts/decide-shim.py {prompt}"
+}
+```
+
+```sh
+export AF_DECIDE_URL=http://127.0.0.1:8787/decide   # decide-server (default)
+```
+
+**Pre-screen.** In front of every director consultation (after the skip
+conditions, so skipping costs no round) the decide worker answers one
+question: `proceed`, `intervene`, `declare_done` or `give_up`. An
+apply-band answer other than `intervene` removes the consultation — the
+pre-screen can only ever remove a consult, never add one, and never
+choose the director's action.
+
+**Audit.** Every question lands in `<state>/decisions.jsonl` (options,
+probabilities, raw probabilities, band, action taken — or why none was
+applied, `calibrated`, measured time), every invocation leaves a zero-cost
+`__decide__` receipt so deciding time shows in `af cost`, and
+`af decisions` renders the report: per question and checkpoint the band
+counts, the top answers, the mean confidence — and, for triaged re-arms,
+how many of the following attempts actually passed (`realized`). A
+response with `calibrated: false` is flagged: probabilities from an
+uncalibrated model may be sharper than they should be. A campaign without
+a `decisions` block behaves byte-for-byte as before.
 
 ## Campaign home
 

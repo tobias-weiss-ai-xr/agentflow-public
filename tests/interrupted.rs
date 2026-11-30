@@ -183,6 +183,7 @@ fn a_killed_attempt_is_recorded_as_interrupted_and_excluded_from_trust() {
             attempt_worker: None,
             hint: None,
             hint_budget: None,
+            cascade_top: false,
         },
     );
     store.save(&status).unwrap();
@@ -343,6 +344,7 @@ fn the_healed_receipt_names_the_worker_and_an_upper_bound_duration() {
             attempt_worker: Some("w1".to_string()),
             hint: None,
             hint_budget: None,
+            cascade_top: false,
         },
     );
     store.save(&status).unwrap();
@@ -421,6 +423,7 @@ fn a_state_without_attempt_identity_heals_as_before() {
             attempt_worker: None,
             hint: None,
             hint_budget: None,
+            cascade_top: false,
         },
     );
     store.save(&status).unwrap();

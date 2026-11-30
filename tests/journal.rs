@@ -307,6 +307,7 @@ fn phase_serializes_snake_case_in_persisted_state() {
             attempt_worker: None,
             hint: None,
             hint_budget: None,
+            cascade_top: false,
         },
     );
     store.save(&m).expect("save journaled state");

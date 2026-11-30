@@ -148,6 +148,30 @@ pub(crate) fn repeated_gate_defect(
 /// grouping them into a context struct would cost more indirection than
 /// the one extra argument saves.
 #[allow(clippy::too_many_arguments)] // flat bookkeeping bundle, see above
+/// What one `reap` pass produced for the director and the decision layer.
+#[derive(Debug, Default)]
+pub struct Reaped {
+    /// Task ids that became `Failed` this reap (attempt ceiling, repeated
+    /// gate defect, or a triage `give_up`): the director's
+    /// `retries_exhausted` decision point (b).
+    pub exhausted: Vec<String>,
+    /// Tasks whose triage asks for a director consultation — point (f),
+    /// reason `triage` — as `(task id, leaning)`. Only filled when a
+    /// director is declared (the decision table falls back otherwise).
+    pub revise: Vec<(String, String)>,
+}
+
+/// Everything the triage checkpoint (spec: decisions/failed-attempts-are-
+/// triaged-only-where-the-rules-cannot-decide) needs; `decider` is `None`
+/// without a `decisions` block, which turns the checkpoint off entirely.
+pub struct TriageCtx<'a> {
+    pub cfg: &'a Config,
+    pub st: &'a Settings,
+    pub decider: &'a mut Option<crate::decision::Decider>,
+    pub director: bool,
+}
+
+#[allow(clippy::too_many_arguments)] // the loop's whole bookkeeping state, in one place
 fn reap(
     rx: &mpsc::Receiver<(String, String, Outcome, f64)>,
     running: &Arc<Mutex<HashMap<String, ()>>>,
@@ -159,10 +183,13 @@ fn reap(
     max_attempts: u32,
     enabled_workers: usize,
     wait: Option<Duration>,
-) -> Vec<String> {
-    // Task ids that became `Failed` (attempts exhausted / design defect) in
-    // THIS reap: the director's `retries_exhausted` decision point (b).
-    let mut exhausted: Vec<String> = Vec::new();
+    triage: &mut TriageCtx,
+) -> Reaped {
+    // Task ids that became `Failed` (attempts exhausted / design defect /
+    // triage give_up) in THIS reap: the director's `retries_exhausted`
+    // decision point (b).
+    let mut reaped = Reaped::default();
+    let exhausted = &mut reaped.exhausted;
     let first = match wait {
         Some(d) => rx.recv_timeout(d).ok(),
         None => rx.try_recv().ok(),
@@ -268,13 +295,161 @@ fn reap(
                     } else {
                         s.state = TaskState::Ready;
                         println!("  ✗ {id} attempt {} failed, retrying: {}", s.attempts, err);
+                        // Triage (ADR-18): the rules left this failure
+                        // undetermined — a failed gate or a non-infra error
+                        // with retries left. Only here does the decide
+                        // worker get a say; the three rules above never
+                        // consult it (spec: decisions/failed-attempts-are-
+                        // triaged-only-where-the-rules-cannot-decide).
+                        if !infra {
+                            if let Some(decider) = triage.decider.as_mut() {
+                                triage_failure(
+                                    triage.cfg,
+                                    triage.st,
+                                    decider,
+                                    store,
+                                    s,
+                                    &id,
+                                    &err,
+                                    &prior_receipts,
+                                    triage.director,
+                                    &mut reaped.revise,
+                                    exhausted,
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
         let _ = store.save(status);
     }
-    exhausted
+    reaped
+}
+
+/// One triage of one failed attempt (spec: decisions/triage-asks-two-
+/// bounded-questions, …triage-actions-ride-existing-rails): ask `fault`,
+/// then `next`; apply the decision table. Every effect rides an existing
+/// rail — `Ready` as today, `cascade_top`, `Failed` + point (b), or a
+/// `triage` consult for the director — and the record is journaled once the
+/// effect is known. An `infra_config` fault at the apply band prints the
+/// campaign-wide warning (spec: decisions/campaign-wide-config-faults-are-
+/// surfaced).
+#[allow(clippy::too_many_arguments)]
+fn triage_failure(
+    cfg: &Config,
+    st: &Settings,
+    decider: &mut crate::decision::Decider,
+    store: &Store,
+    s: &mut TaskStatus,
+    id: &str,
+    err: &str,
+    receipts: &[crate::state::Receipt],
+    director: bool,
+    revise: &mut Vec<(String, String)>,
+    exhausted: &mut Vec<String>,
+) {
+    use crate::decision::triage::{self, FAULT_OPTIONS, NEXT_OPTIONS};
+    let Some(task) = cfg.by_id.get(id) else {
+        return;
+    };
+    let history: Vec<String> = receipts
+        .iter()
+        .filter(|r| r.task == id && r.task != crate::decision::DECIDE_TASK_ID)
+        .map(|r| {
+            let what = r
+                .error
+                .as_deref()
+                .map(|e| e.lines().next().unwrap_or("").to_string())
+                .unwrap_or_else(|| r.outcome.clone());
+            format!("attempt {} on {}: {}", r.attempt, r.worker, what)
+        })
+        .collect();
+    let accept = task.accept.clone().unwrap_or_default();
+    let f = triage::Failure {
+        id,
+        title: &task.title,
+        prose: task.acceptance_prose.as_deref().unwrap_or(""),
+        accept: &accept,
+        cascade: task.cascade.as_deref(),
+        attempt: s.attempts,
+        max_attempts: s.attempt_ceiling(cfg.defaults.max_attempts),
+        worker: s.attempt_worker.as_deref().unwrap_or("?"),
+        model: cfg
+            .workers
+            .iter()
+            .find(|w| Some(w.name.as_str()) == s.attempt_worker.as_deref())
+            .map(|w| w.model.as_str())
+            .unwrap_or("?"),
+        error: err,
+        history: &history.join("\n"),
+    };
+    let log: &dyn Fn(&str) = &|_| {};
+    let fault = decider.ask(
+        st,
+        store,
+        "triage",
+        "attempt_failed",
+        Some((id, s.attempts)),
+        "fault",
+        &triage::fault_question(&f),
+        &FAULT_OPTIONS,
+        log,
+    );
+    // The `fault` record is complete once its warning is out.
+    if fault.band == crate::decision::Band::Apply.name() && fault.top == "infra_config" {
+        println!(
+            "  ⚠ {id}: campaign-wide config fault suspected (p={:.2}, {}) — sibling tasks will likely fail the same way",
+            fault.p, err.lines().next().unwrap_or("")
+        );
+    }
+    let mut fault = fault;
+    fault.action = Some("assessed".to_string());
+    fault.applied = fault.band == crate::decision::Band::Apply.name();
+    fault.note = Some("why the attempt failed; `infra_config` warns campaign-wide".to_string());
+    decider.commit(&fault);
+    let next = decider.ask(
+        st,
+        store,
+        "triage",
+        "attempt_failed",
+        Some((id, s.attempts)),
+        "next",
+        &triage::next_question(&f, &fault.top, fault.p),
+        &NEXT_OPTIONS,
+        log,
+    );
+    let d = triage::decide(&next, task.cascade.is_some(), director);
+    let mut next = next;
+    next.action = Some(d.action.to_string());
+    next.applied = d.applied;
+    next.note = Some(d.note.clone());
+    match d.action {
+        "give_up" => {
+            s.state = TaskState::Failed;
+            s.last_error = Some(format!(
+                "decision: give_up (p={:.2}, fault={}) — {}",
+                next.p, fault.top, err
+            ));
+            exhausted.push(id.to_string());
+            println!(
+                "  ⛐ {id} gave up after attempt {} (decision model: p={:.2}, fault={})",
+                s.attempts, next.p, fault.top
+            );
+        }
+        "escalate_cascade" if d.applied => {
+            s.cascade_top = true;
+            println!(
+                "  ↗ {id} escalating to the strongest cascade worker (decision model: p={:.2})",
+                next.p
+            );
+        }
+        _ => {}
+    }
+    if let Some(leaning) = d.consult {
+        revise.push((id.to_string(), leaning));
+    }
+    decider.commit(&next);
 }
 
 /// UCB1 selection among the free, enabled, filter-matching workers.
@@ -291,17 +466,21 @@ pub fn pick_worker<'a>(
     // The director never executes campaign tasks: it advises (spec:
     // director/director-actions-are-validated-before-they-take-effect — "the
     // director SHALL NOT be able to ... mark a task done, merge anything"),
-    // and a worker that both judges and builds would blur that line.
+    // and a worker that both judges and builds would blur that line. The
+    // decide worker is an advisor too (spec: decisions/decide-worker-is-
+    // never-routed-task-work).
     let director_worker = cfg
         .goal
         .as_ref()
         .and_then(|g| g.director.as_ref())
         .map(|d| d.worker.as_str());
+    let decider_worker = cfg.decider_worker();
     let eligible: Vec<&crate::config::Worker> = cfg
         .workers
         .iter()
         .filter(|w| w.enabled)
         .filter(|w| Some(w.name.as_str()) != director_worker)
+        .filter(|w| Some(w.name.as_str()) != decider_worker)
         .filter(|w| match filter {
             Some(f) => w.name == f,
             None => true,
@@ -338,16 +517,44 @@ pub(crate) fn cascade_worker<'a>(
     }
     let idx = (attempt - 1) as usize;
     let name = cascade.get(idx)?;
+    // The decide worker advises and is never dispatched task work, not even
+    // when a cascade names it (spec: decisions/decide-worker-is-never-
+    // routed-task-work).
+    if Some(name.as_str()) == cfg.decider_worker() {
+        return None;
+    }
     let busy = busy.lock().unwrap();
     cfg.workers
         .iter()
         .find(|w| w.name == *name && w.enabled && busy.get(&w.name).copied().unwrap_or(0) == 0)
 }
 
-/// The worker for a task's next attempt: the cascade worker when one
-/// applies (task has a `cascade` and no explicit `--worker` filter), else
-/// the UCB1 pick. An explicit filter overrides the cascade — the operator's
-/// pin is a stronger constraint than the task's escalation intent.
+/// The LAST cascade entry when it is enabled and free (spec: scheduling/
+/// cascade-escalation-routing — a decision-layer escalation jumps to the
+/// strongest worker). `None` without a cascade, when the entry is missing
+/// or busy, or when it is the decide worker.
+pub(crate) fn top_cascade_worker<'a>(
+    cfg: &'a Config,
+    task: &crate::config::Task,
+    busy: &Mutex<HashMap<String, usize>>,
+) -> Option<&'a crate::config::Worker> {
+    let name = task.cascade.as_ref()?.last()?;
+    if Some(name.as_str()) == cfg.decider_worker() {
+        return None;
+    }
+    let busy = busy.lock().unwrap();
+    cfg.workers
+        .iter()
+        .find(|w| w.name == *name && w.enabled && busy.get(&w.name).copied().unwrap_or(0) == 0)
+}
+
+/// The worker for a task's next attempt: with an escalation flag set
+/// (`cascade_top`, ADR-18) the strongest cascade worker wins; otherwise the
+/// cascade worker when one applies (task has a `cascade` and no explicit
+/// `--worker` filter), else the UCB1 pick. An explicit filter overrides
+/// both — the operator's pin is a stronger constraint than the task's
+/// escalation intent.
+#[allow(clippy::too_many_arguments)] // every routing input, incl. the escalation flag (ADR-18)
 pub fn pick_for_attempt<'a>(
     cfg: &'a Config,
     task: &crate::config::Task,
@@ -356,8 +563,14 @@ pub fn pick_for_attempt<'a>(
     backoff: &Mutex<HashMap<String, BackoffState>>,
     router: &Router,
     filter: Option<&str>,
+    escalate_top: bool,
 ) -> Option<&'a crate::config::Worker> {
     if filter.is_none() {
+        if escalate_top {
+            if let Some(w) = top_cascade_worker(cfg, task, busy) {
+                return Some(w);
+            }
+        }
         if let Some(w) = cascade_worker(cfg, task, attempt, busy) {
             return Some(w);
         }
@@ -543,10 +756,24 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     if director.is_some() && opts.no_director {
         println!("director: disabled for this run (--no-director)");
     }
+    // Decision layer (ADR-18): `None` without a `decisions` block — then no
+    // triage, no pre-screen, nothing journaled (hard contract).
+    let mut decider = crate::decision::Decider::new(&cfg, st);
+    if let Some(d) = decider.as_ref() {
+        println!(
+            "decisions: decide worker `{}` (apply ≥ {}, escalate ≥ {})",
+            d.worker_name(),
+            cfg.decisions.as_ref().map(|x| x.apply_at).unwrap_or(0.0),
+            cfg.decisions.as_ref().map(|x| x.escalate_at).unwrap_or(0.0)
+        );
+    }
     // Tasks that exhausted their retries since the last consultation
     // (coalesced into ONE decision point per reap) and the dispatch-round /
     // periodic-check bookkeeping for decision points (b) and (e).
     let mut exhausted_since_last: Vec<String> = Vec::new();
+    // Triage outcomes that ask for a director consultation — point (f),
+    // reason `triage` (spec: decisions/triage-actions-ride-existing-rails).
+    let mut revise_since_last: Vec<(String, String)> = Vec::new();
     let mut dispatch_rounds: u32 = 0;
     let mut checked_at_round: u32 = 0;
 
@@ -671,7 +898,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
         // appended (receipt count changed). typically only 0-1 new receipts
         // per loop iteration, so this avoids full directory scans.
         let receipt_count_before = all_receipts_cache.len();
-        exhausted_since_last.extend(reap(
+        let reaped = reap(
             &rx,
             &running,
             &worker_busy,
@@ -682,7 +909,15 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
             max_attempts,
             enabled_workers,
             wait,
-        ));
+            &mut TriageCtx {
+                cfg: &cfg,
+                st,
+                decider: &mut decider,
+                director: director.as_ref().is_some_and(|d| d.enabled()) && !opts.once,
+            },
+        );
+        exhausted_since_last.extend(reaped.exhausted);
+        revise_since_last.extend(reaped.revise);
         // Check if new receipts were appended (reap or recover writes them).
         // If so, reload and update cache.
         let all_receipts_fresh = store.load_receipts();
@@ -716,6 +951,36 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
         // run is live — never in `--once`, never while draining.
         if director.is_some() && !opts.once && !draining {
             let mut created_work = false;
+            // (f) triage revision / leaning: one consultation per reap
+            // naming every queued task (ADR-18). Counts as a round.
+            if !revise_since_last.is_empty() {
+                let queued = std::mem::take(&mut revise_since_last);
+                let ids: Vec<String> = queued.iter().map(|(id, _)| id.clone()).collect();
+                let explanation = queued
+                    .iter()
+                    .map(|(id, leaning)| {
+                        let err = status
+                            .get(id)
+                            .and_then(|s| s.last_error.as_deref())
+                            .map(|e| e.lines().next().unwrap_or("").to_string())
+                            .unwrap_or_default();
+                        format!("{id}: {leaning}; last failure: {err}")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("; ");
+                created_work |= consult_director(
+                    &mut director,
+                    &mut decider,
+                    reason::TRIAGE,
+                    explanation,
+                    &ids,
+                    &cfg,
+                    &mut status,
+                    st,
+                    &store,
+                )
+                .creates_work;
+            }
             if !exhausted_since_last.is_empty() {
                 let ids = std::mem::take(&mut exhausted_since_last);
                 let errors: Vec<String> = ids
@@ -734,6 +999,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 );
                 created_work |= consult_director(
                     &mut director,
+                    &mut decider,
                     reason::RETRIES_EXHAUSTED,
                     explanation,
                     &ids,
@@ -751,6 +1017,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
             {
                 created_work |= consult_director(
                     &mut director,
+                    &mut decider,
                     reason::BUDGET,
                     why,
                     &[],
@@ -769,6 +1036,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 checked_at_round = dispatch_rounds;
                 created_work |= consult_director(
                     &mut director,
+                    &mut decider,
                     reason::CHECK,
                     format!("periodic check after {dispatch_rounds} dispatch round(s)"),
                     &[],
@@ -822,6 +1090,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     d.set_done_output(&text);
                     created_work = consult_director(
                         &mut director,
+                        &mut decider,
                         reason::GOAL_UNMET,
                         format!("done gate `{}` exited {code}", goal.done),
                         &[],
@@ -911,6 +1180,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 if director.is_some() && !opts.once {
                     let created_work = consult_director(
                         &mut director,
+                        &mut decider,
                         reason::DEADLOCK,
                         deadlock_explanation(&cfg, &status, &blocked),
                         &blocked,
@@ -1045,6 +1315,17 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 // from persisted status (next attempt = attempts + 1)
                 // BEFORE worker selection.
                 let next_attempt = status.get(&t.id).map(|s| s.attempts).unwrap_or(0) + 1;
+                // Decision-layer escalation (ADR-18): a `cascade_top` flag
+                // routes the next attempt that RUNS AN AGENT to the
+                // strongest cascade worker.
+                // Only an attempt that runs an agent consumes the flag:
+                // a durable attempt branch makes the next attempt a
+                // gate-only retry (`execute::materialize_worktree` uses
+                // the same predicate).
+                let gate_only_next =
+                    crate::execute::attempt_branch_is_durable(&target, &st.branch_prefix, &t.id);
+                let escalate_top =
+                    status.get(&t.id).map(|s| s.cascade_top).unwrap_or(false) && !gate_only_next;
                 let worker = match pick_for_attempt(
                     &cfg,
                     &t,
@@ -1053,6 +1334,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     &worker_backoff,
                     &router,
                     opts.worker_filter.as_deref(),
+                    escalate_top,
                 ) {
                     Some(w) => w.clone(),
                     None => break, // no free worker this round
@@ -1072,6 +1354,12 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     // upper-bound duration instead of a placeholder.
                     s.attempt_started_ts = Some(crate::state::now_ts());
                     s.attempt_worker = Some(worker.name.clone());
+                    // The escalation flag is spent only by an attempt
+                    // that RUNS AN AGENT: a gate-only retry (durable
+                    // branch) keeps it for the next dispatch (ADR-18).
+                    if !gate_only_next {
+                        s.cascade_top = false;
+                    }
                     s.attempts + 1
                 };
                 // Retry ceiling for the pacing decision below: the
@@ -1156,6 +1444,8 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
             }
             if opts.once {
                 // --once: dispatch no more after this round; wait for in-flight.
+                // No triage either — nothing is re-armed after this drain.
+                let mut no_decider: Option<crate::decision::Decider> = None;
                 while !running.lock().unwrap().is_empty() {
                     reap(
                         &rx,
@@ -1168,6 +1458,12 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                         max_attempts,
                         enabled_workers,
                         None,
+                        &mut TriageCtx {
+                            cfg: &cfg,
+                            st,
+                            decider: &mut no_decider,
+                            director: false,
+                        },
                     );
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -1213,6 +1509,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
 #[allow(clippy::too_many_arguments)]
 fn consult_director(
     director: &mut Option<Control>,
+    decider: &mut Option<crate::decision::Decider>,
     reason: &str,
     explanation: String,
     focus: &[String],
@@ -1236,6 +1533,7 @@ fn consult_director(
         st,
         store,
         &st.state_dir,
+        decider.as_mut(),
         &log,
     );
     if res.state_changed {
