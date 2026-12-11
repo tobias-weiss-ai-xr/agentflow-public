@@ -7,7 +7,78 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-_Nothing yet._
+### Added
+
+- **run-hygiene behaviors** keep campaigns healthy across failures and
+  leftover state:
+  - **Stale-run reconciliation**: `af run` startup and `af status` /
+    `af api status --json` probe the pid file; a dead orchestrator
+    reconciles tasks stuck in `running` (re-dispatched when budget allows,
+    else marked `failed` with `previous run interrupted (no pid <N>)`) and
+    `af status` warns with the pid and the stuck-task count.
+  - **`af clean --all`**: sweeps finished campaign state dirs (no live
+    pid, all tasks terminal) into `<campaign home>/trash/`, salvaging dirty
+    worktree files to `trash/salvage/<dir>/<relpath>`, and removes stale
+    `/tmp/<campaign>-launch.pid` files naming dead processes.
+  - **Launch preflight**: `af run` refuses to start when a configured
+    repo's merge target is dirty, a task references a repo missing from
+    `repos.json` (with no default to serve it), or
+    `AF_STATE_DIR`/`AF_REPO_DIR` are relative; `--allow-dirty-base`
+    downgrades the dirty-base check to a warning.
+  - **Turn-cap continuation**: a turn-capped attempt with committed,
+    healthy work gets at most one continuation attempt carrying the prior
+    transcript tail (`previous-attempt-context`, last ≤ 50 turns) — still
+    gated and still consuming a retry attempt; per-worker opt-out via
+    `"continuation": false`.
+  - **Merge-conflict auto-retry**: a conflicting merge of a gate-passing
+    attempt gets exactly one rebase-onto-target-head + gate re-run before
+    the attempt is judged failed; success retries the merge, and the
+    receipt journals a `merge_retry` phase.
+
+### Fixed
+
+- **`scripts/dist` builds no longer ship stale binaries**: `build-x64.sh` /
+  `build-arm64.sh` build from the local checkout (`git archive HEAD`), run
+  inner shells with `-euo pipefail`, and are version-gated — they abort
+  unless the binary reports the Cargo.toml version (checked on the aarch64
+  build host for arm64).
+
+## [0.5.2] - 2026-12-05
+
+### Fixed
+- All orchestrator git invocations pin `LC_ALL=C`. The worktree/merge
+  classifiers match English substrings, so a localized-de locale
+  orchestrator read git's localized status ("Bereite Arbeit …") as a fatal
+  failure and burned a task's full attempt budget.
+
+## [0.5.1] - 2026-12-05
+
+### Added
+- **Dispatch-preflight for worker credentials**: a worker with a declared
+  `api_key_env` that is unset (or empty) in the orchestrator environment now
+  fails the attempt instantly with `missing-env: worker '<x>' API key env
+  '<VAR>' is not set` (infra-classified, no spend burned). Previously the
+  missing header surfaced as an opaque provider 401 HTML page and whole
+  attempts died at full price. `af validate` WARNs about it before launch,
+  too.
+- **`af-run.meta`**: `af run` records the resolved tasks/workers/repo paths in
+  the state dir; `af status`/`af cost` read it back, so inspection works from
+  any cwd without re-exporting launcher env (the old
+  `read config/tasks.json: No such file` trap).
+- **systemd launcher**: the round launcher script prefers `systemd-run
+  --user` units (Linger=yes) over setsid, forwarding API keys via
+  `--setenv`; a sequencer script queues a campaign until all other
+  orchestrators have drained.
+
+### Changed
+- Task `deps` accepts a bare string as the one-element list (serde error
+  `invalid type: string, expected a sequence` forced JSON round-trips on
+  every hand-written campaign file).
+- Task `context` array accepts `{path,url,file|name, why}` objects and
+  flattens them to `"path — why"` lines; previously strings-only.
+
+### Tests
+- `deps_accepts_bare_string_and_array`, `context_accepts_object_entries_flattened`.
 
 ## [0.5.0] - 2026-11-29
 
@@ -232,7 +303,9 @@ _Nothing yet._
 
 - N/A — initial release.
 
-[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.4.0...HEAD
+[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.5.0...HEAD
+[0.5.2]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.5.2
+[0.5.1]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.5.1
 [0.4.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.4.0
 [0.3.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.3.0
 [0.2.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.2.0

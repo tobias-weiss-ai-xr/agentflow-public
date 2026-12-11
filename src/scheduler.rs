@@ -283,6 +283,7 @@ mod tests {
                         phase: None,
                         attempt_started_ts: None,
                         attempt_worker: None,
+                        dispatched_attempt: None,
                         hint: None,
                         hint_budget: None,
                         cascade_top: false,
@@ -428,14 +429,15 @@ mod tests {
         assert_eq!(blocked.label(), "blocked by A");
 
         let done_st = status_of(&[("A", TaskState::Done)]);
-        assert_eq!(readiness_of(&cfg.by_id["A"], &done_st, 3), Readiness::Done);
+        let done = readiness_of(&cfg.by_id["A"], &done_st, 3);
+        assert_eq!(done, Readiness::Done);
+        assert_eq!(done.label(), "done");
         assert_eq!(readiness_of(&cfg.by_id["B"], &done_st, 3), Readiness::Ready);
 
         let failed_st = status_of(&[("A", TaskState::Failed)]);
-        assert_eq!(
-            readiness_of(&cfg.by_id["A"], &failed_st, 3),
-            Readiness::Failed
-        );
+        let failed = readiness_of(&cfg.by_id["A"], &failed_st, 3);
+        assert_eq!(failed, Readiness::Failed);
+        assert_eq!(failed.label(), "failed");
         assert_eq!(
             readiness_of(&cfg.by_id["B"], &failed_st, 3),
             Readiness::Blocked(vec!["A".to_string()]),
@@ -469,10 +471,9 @@ mod tests {
         assert_eq!(r.label(), "exhausted 3/3");
 
         let stale = status_of(&[("A", TaskState::Running)]);
-        assert_eq!(
-            readiness_of(&cfg.by_id["A"], &stale, 3),
-            Readiness::StaleRunning
-        );
+        let sr = readiness_of(&cfg.by_id["A"], &stale, 3);
+        assert_eq!(sr, Readiness::StaleRunning);
+        assert_eq!(sr.label(), "running (stale)");
     }
 
     #[test]
@@ -562,6 +563,7 @@ mod tests {
                         phase: None,
                         attempt_started_ts: None,
                         attempt_worker: None,
+                        dispatched_attempt: None,
                         hint: None,
                         hint_budget: None,
                         cascade_top: false,

@@ -16,6 +16,7 @@ pub mod gate;
 pub mod harness;
 pub mod mcp;
 pub mod memory;
+pub mod remote;
 pub mod router;
 pub mod run;
 pub mod scheduler;

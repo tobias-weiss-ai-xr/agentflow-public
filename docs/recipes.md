@@ -337,3 +337,23 @@ Only an `agent` failure (gate miss, scope violation, zero commits) lowers
 trust. The escalation still costs you the retry: an `infra` failure burns one
 `max_attempts` attempt and its tokens still count in `af cost` — which is
 exactly why the prices above are worth declaring.
+
+## Gate strings that survive the shell (2026-12-05)
+
+`accept` runs through `sh -c "$accept"`. Anything `$`-typed inside a
+double-quoted gate fragment is expanded BEFORE your inner command parses it:
+``awk '{exit ($1>=4)?0:1}'`` became ``{exit (>=4)?0:1}`` and every attempt died
+on the operator's own gate, not on the work. Rule of thumb: keep gates free of
+`$` sigils (`test $(grep -c ^## f) -ge 4` is fine — `$(…)` expands once, at
+definition time, where you can SEE it; or wrap single quotes around the awk
+program), and run the exact accept string once in a shell before committing a
+campaign file.
+
+## systemd-run --user recipes for campaign daemons (2026-12-05)
+
+setsid/nohup orchestrators die with their launching session's cgroup on this
+machine class. Units instead: see `bin/af-round` (auto systemd-run branch) and
+`contrib/systemd-user/`. Checklist the launcher implements: `--setenv` EVERY
+worker key (units inherit no rc files), `WorkingDirectory=` (relative prompt
+template paths!), absolute `StandardOutput=append:` (relative paths are a hard
+refusal, not a warning), and note `--wait` blocks until the campaign drains.

@@ -91,6 +91,44 @@ pub fn run_with_stall(
     timeout: Duration,
     stall: Option<Duration>,
 ) -> CmdOut {
+    run_with_stall_input(cmd, args, cwd, env, env_mode, timeout, stall, None)
+}
+
+/// Like [`run_with_stall_input`], but `argv` is the COMPLETE argument vector and
+/// `cmd` is the binary to exec (no host-then-args convention). For commands whose
+/// argument shape `run_with_stall_input` cannot express — e.g. `ssh`, whose remote
+/// command must travel as a SINGLE argv string the remote shell parses.
+#[allow(clippy::too_many_arguments)] // flat spawn bundle: one label per Command knob
+pub fn run_with_stall_argv(
+    cmd: &str,
+    argv: &[String],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    env_mode: EnvMode,
+    timeout: Duration,
+    stall: Option<Duration>,
+    input: Option<&[u8]>,
+) -> CmdOut {
+    // argv[0..] ARE the args; the binary is `cmd`. Reuse the existing path by
+    // calling run_with_stall_input with an empty first-arg trick: it does
+    // Command::new(cmd).args(args) — exactly what we want when args=argv.
+    run_with_stall_input(cmd, argv, cwd, env, env_mode, timeout, stall, input)
+}
+
+/// Like [`run_with_stall`], but with an optional stdin payload: `input = Some(data)`
+/// pipes `data` into the child's stdin and closes it. `None` (and therefore every
+/// existing caller) inherits stdin, byte-identical to before.
+#[allow(clippy::too_many_arguments)] // flat spawn bundle: one label per Command knob
+pub fn run_with_stall_input(
+    cmd: &str,
+    args: &[String],
+    cwd: Option<&Path>,
+    env: &[(String, String)],
+    env_mode: EnvMode,
+    timeout: Duration,
+    stall: Option<Duration>,
+    input: Option<&[u8]>,
+) -> CmdOut {
     let mut c = Command::new(cmd);
     c.args(args);
     if let Some(d) = cwd {
@@ -114,6 +152,9 @@ pub fn run_with_stall(
             }
         }
     }
+    if input.is_some() {
+        c.stdin(Stdio::piped());
+    }
     c.stdout(Stdio::piped());
     c.stderr(Stdio::piped());
 
@@ -131,7 +172,17 @@ pub fn run_with_stall(
             }
         }
     };
-
+    // Feed the stdin payload from a dedicated writer so a large prompt can
+    // never block against a full pipe buffer while the readers run.
+    if let Some(data) = input {
+        let mut si = child.stdin.take().unwrap();
+        let data = data.to_vec();
+        std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = si.write_all(&data);
+            let _ = si.flush();
+        });
+    }
     let mut so = child.stdout.take().unwrap();
     let mut se = child.stderr.take().unwrap();
     let buf1 = Arc::new(Mutex::new(String::new()));
@@ -542,4 +593,54 @@ mod tests {
         assert_eq!(out, "\u{FFFD}(y");
         assert!(carry.is_empty());
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn run_with_stall_argv_feeds_stdin_and_maps_to_input() {
+    // The argv convenience wrapper must delegate identically, and a child
+    // reading stdin must see the piped payload (wired + flushed from the
+    // dedicated writer thread).
+    let out = run_with_stall_argv(
+        "cat",
+        &["-".into()],
+        None,
+        &[],
+        EnvMode::Inherit,
+        Duration::from_secs(5),
+        None,
+        Some(b"hello-stdin\n"),
+    );
+    assert!(out.passed(), "{:?}", out.combined());
+    assert_eq!(out.stdout, "hello-stdin\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn run_with_stall_input_wires_stdin_payload() {
+    let out = run_with_stall_input(
+        "sh",
+        &["-c".into(), "read x; printf 'got:%s' \"$x\"".into()],
+        None,
+        &[],
+        EnvMode::Inherit,
+        Duration::from_secs(5),
+        Some(Duration::from_secs(2)),
+        Some(b"payload\n"),
+    );
+    assert!(out.passed(), "{:?}", out.combined());
+    assert_eq!(out.stdout, "got:payload");
+    // Without input the child inherits stdin and sees EOF immediately.
+    let out = run_with_stall_input(
+        "sh",
+        &["-c".into(), "read x || echo eof".into()],
+        None,
+        &[],
+        EnvMode::Inherit,
+        Duration::from_secs(5),
+        Some(Duration::from_secs(2)),
+        None,
+    );
+    assert!(out.passed(), "{:?}", out.combined());
+    assert_eq!(out.stdout.trim(), "eof");
 }

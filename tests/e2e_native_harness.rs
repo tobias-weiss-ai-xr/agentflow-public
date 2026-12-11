@@ -82,8 +82,20 @@ impl StubLlm {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { break };
-                let next = queue.lock().unwrap().pop_front();
-                let (code, body) = next.unwrap_or((200, "{}".to_string()));
+                // Last entry REPEATS forever (a provider-blip campaign: in-attempt
+                // provider retry means a stub's single 500 answer was consumed
+                // by the first round-trip and the retry saw a 200/{}). The
+                // provider-error test relies on the 500 persisting through the
+                // retry window, so the stub must outlive it.
+                let next = {
+                    let mut q = queue.lock().unwrap();
+                    if q.len() == 1 {
+                        q[0].clone()
+                    } else {
+                        q.pop_front().unwrap_or((200, "{}".to_string()))
+                    }
+                };
+                let (code, body) = next;
                 let req_body = drain_request(&mut s);
                 sink.lock().unwrap().push(req_body);
                 let reason = if code == 200 {
@@ -235,6 +247,20 @@ fn task_json(gate: &str) -> String {
     )
 }
 
+/// Task whose scope covers several files (e.g. a deliverable plus a
+/// companion the continuation writes).
+fn task_json_scoped(gate: &str, scope: &[&str]) -> String {
+    let scope = scope
+        .iter()
+        .map(|s| format!("\"{s}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        r#"{{ "tasks": [ {{ "id": "A", "title": "touch a file", "scope": [{scope}],
+             "accept": "{gate}" }} ] }}"#
+    )
+}
+
 #[test]
 fn native_harness_happy_path_merges() {
     // The stub drives the whole attempt: turn 1 = bash that CREATES A.txt
@@ -379,6 +405,10 @@ fn native_harness_turn_cap_fails_and_archives() {
 fn native_harness_provider_error_fails_with_reason() {
     // The attempt's only LLM round-trip is a 500 → harness ProviderError →
     // Outcome::Failed with the precise reason on the receipt; no tokens.
+    // NOTE: 5xx is a TRANSIENT class (in-attempt retry)
+    // — the stub must stay down through the retry window, and the 429/502/500
+    // window is short (5s..60s) while the stub lives for the whole run, so
+    // the harness eventually exhausts and reports the SAME provider reason.
     // max_attempts=1 → task terminal-Failed → deadlock exit 2.
     let stub = StubLlm::spawn(vec![(500, r#"{"error":"boom"}"#.to_string())]);
     let f = fixture(
@@ -392,7 +422,13 @@ fn native_harness_provider_error_fails_with_reason() {
     let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
     let r = receipts.iter().find(|r| r.task == "A").expect("receipt");
     let err = r.error.as_deref().unwrap_or("");
-    assert!(err.contains("harness: provider http 500"), "{err}");
+    // After the in-attempt retry window the reason is
+    // the harness's own exhaustion verdict — the 500 still names the root cause
+    // via the receipt, and the exit code/state contract is unchanged.
+    assert!(
+        err.contains("provider exhausted") || err.contains("provider http 500"),
+        "{err}"
+    );
     assert_eq!(r.tokens, Some(0), "no paid round-trip succeeded");
 }
 
@@ -492,4 +528,73 @@ fn stop_flag_drains_without_new_dispatches() {
         "pid file removed on exit"
     );
     assert!(!f.repo.join("B.txt").exists(), "B never ran");
+}
+
+#[test]
+// spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-healthy-tree-gets-one-continuation
+fn native_harness_capped_healthy_attempt_gets_one_fresh_continuation() {
+    // Attempt 1 (max_turns=2): turn 1 commits healthy work — a branch commit
+    // over base with a non-empty diff — but does NOT satisfy the acceptance
+    // gate (it writes A.txt, the gate demands B.txt); turn 2 keeps the loop
+    // alive, so the cap fires on turn 3 with a HEALTHY (compiling/committed)
+    // tree. The scheduler arms a TurnCapContinuation phase. Pre-dispatch
+    // archive reuse re-runs the gate on the committed work: it FAILS (no
+    // B.txt) so reuse declines and the attempt dispatches as a FRESH agent
+    // run in a fresh worktree whose prompt carries attempt 1's transcript
+    // tail. The continuation completes the deliverable (B.txt) and stops
+    // normally → gate → merge → Done.
+    let stub = StubLlm::spawn(vec![
+        bash_turn("echo work > A.txt && git add A.txt && git commit -q -m partial"),
+        bash_turn("echo more"),
+        bash_turn("echo done > B.txt && git add B.txt && git commit -q -m finish"),
+        final_turn("done"),
+    ]);
+    let f = fixture(
+        &task_json_scoped(&gate_cmd("B.txt"), &["A.txt", "B.txt"]),
+        &native_worker_json(&stub.url, 2, 2),
+    );
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(code, 0, "continuation completes the run: exit 0");
+    let st = Store::new(f.st.state_dir.clone()).load();
+    assert_eq!(st["A"].state, TaskState::Done);
+    assert!(
+        f.repo.join("B.txt").exists(),
+        "continuation's work merged to main"
+    );
+    // Two agent runs happened (4 LLM round-trips, 2 per attempt) — the
+    // continuation is a FRESH dispatch of the agent, never a gate-only reuse
+    // (reuse declined: the partial work fails the gate).
+    let bodies = stub.bodies.lock().unwrap();
+    assert_eq!(
+        bodies.len(),
+        4,
+        "attempt 1 (2 turns) + continuation attempt (2 turns)"
+    );
+    // The receipt ledger shows the capped attempt failed and the
+    // continuation attempt merged.
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    let mut for_a: Vec<_> = receipts
+        .iter()
+        .filter(|r| r.task == "A")
+        .map(|r| (r.attempt, r.outcome.clone()))
+        .collect();
+    for_a.sort();
+    assert_eq!(
+        for_a,
+        vec![(1, "failed".to_string()), (2, "merged".to_string()),],
+        "capped attempt 1 failed, continuation attempt 2 merged: {for_a:?}"
+    );
+    let fails: Vec<_> = receipts
+        .iter()
+        .filter(|r| r.task == "A" && r.outcome == "failed")
+        .collect();
+    assert!(
+        fails[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("turn cap 2"),
+        "attempt 1's failure names the cap: {:?}",
+        fails[0].error
+    );
 }

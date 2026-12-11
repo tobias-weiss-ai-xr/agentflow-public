@@ -383,12 +383,56 @@ impl Verdict {
 /// The working set one response is evaluated against: the CURRENT config,
 /// the run-state, the `tasks.json` document (mutated in memory by applied
 /// actions) and the budget counters. No I/O happens here.
+/// The first scope entry that neither exists in `root` nor sits directly
+/// inside an existing directory of it, as a reason string. Pure over the
+/// filesystem so the rule is testable without a git repo.
+pub(crate) fn ungrounded_scope(root: &std::path::Path, scope: &[String]) -> Option<String> {
+    use std::path::Path;
+    for entry in scope {
+        let rel = entry.trim().trim_end_matches('/');
+        if rel.is_empty() {
+            continue;
+        }
+        if root.join(rel).exists() {
+            continue;
+        }
+        // A new file/dir directly inside an existing directory is fine (a new
+        // module, a new `src/plugins/`); a path whose own directory does not
+        // exist describes a layout the repo does not have.
+        let parent = Path::new(rel)
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if !root.join(&parent).is_dir() {
+            return Some(format!(
+                "scope `{entry}`: no such path, and `{parent}` is not a directory in the repo —  \
+                 scope entries must be existing paths, or new files/dirs directly inside an existing directory"
+            ));
+        }
+    }
+    None
+}
+
+/// Render the author's accept template for one task: `{{ID}}` and `{{SCOPE}}`
+/// (the scope entries, space-joined).
+fn render_accept(template: &str, id: &str, scope: &[String]) -> String {
+    template
+        .replace("{{ID}}", id)
+        .replace("{{SCOPE}}", &scope.join(" "))
+}
+
 pub struct Eval<'a> {
     cfg: &'a Config,
     status: &'a HashMap<String, TaskStatus>,
     doc: &'a mut TasksDoc,
     budget: &'a mut Budget,
     global_cost_cap: Option<f64>,
+    /// A triage consult: the worker's own verdict asked for the spec to be
+    /// revised, so a revise — gate included — rides the existing rails.
+    triage: bool,
+    /// The repo added tasks run in (the campaign's default repo): their scope
+    /// entries are checked against it. `None` = no check (tests, dry runs).
+    repo_root: Option<std::path::PathBuf>,
 }
 
 impl<'a> Eval<'a> {
@@ -404,7 +448,20 @@ impl<'a> Eval<'a> {
             doc,
             budget,
             global_cost_cap: None,
+            triage: false,
+            repo_root: None,
         }
+    }
+
+    /// Ground added tasks' scopes in this repo.
+    pub fn in_repo(mut self, root: std::path::PathBuf) -> Self {
+        self.repo_root = Some(root);
+        self
+    }
+
+    pub fn in_triage(mut self, triage: bool) -> Self {
+        self.triage = triage;
+        self
     }
 
     /// The campaign's global cost ceiling, if the environment declares one.
@@ -446,10 +503,97 @@ impl<'a> Eval<'a> {
         }
     }
 
-    fn eval_new_task(&mut self, kind: &str, n: NewTask) -> Verdict {
+    /// `goal.director.new_task_accept`, when the campaign has one.
+    fn accept_template(&self) -> Option<&'a str> {
+        self.cfg
+            .goal
+            .as_ref()?
+            .director
+            .as_ref()?
+            .new_task_accept
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+    }
+
+    /// A Running/Ready task whose scope overlaps `n`'s while `n` does not
+    /// (transitively) depend on it. Done/Failed tasks and tasks without a
+    /// status (never scheduled) own nothing — seeds scope whole directories.
+    fn live_scope_owner(&self, n: &NewTask) -> Option<(&str, String)> {
+        use crate::scheduler::scope_overlap;
+        let chain = self.dep_chain(n);
+        let ns: Vec<&str> = n.scope.iter().map(String::as_str).collect();
+        self.doc.tasks().find_map(|t| {
+            let id = t.get("id")?.as_str()?;
+            let state = match self.status.get(id) {
+                Some(TaskStatus {
+                    state: state @ (TaskState::Running | TaskState::Ready),
+                    ..
+                }) => {
+                    format!("{state:?}")
+                }
+                _ => return None,
+            };
+            if chain.iter().any(|c| c == id) {
+                return None;
+            }
+            let os: Vec<&str> = t
+                .get("scope")?
+                .as_array()?
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            // An empty scope means "any file" (config semantics).
+            let hit = os.is_empty() || ns.iter().any(|a| os.iter().any(|b| scope_overlap(a, b)));
+            hit.then_some((id, state))
+        })
+    }
+
+    /// `n`'s deps plus everything they (transitively) depend on.
+    fn dep_chain(&self, n: &NewTask) -> Vec<String> {
+        let mut chain: Vec<String> = n.deps.clone();
+        let mut i = 0;
+        while i < chain.len() {
+            let deps: Vec<String> = self
+                .doc
+                .tasks()
+                .find(|t| t.get("id").and_then(Value::as_str) == Some(chain[i].as_str()))
+                .and_then(|t| t.get("deps"))
+                .and_then(Value::as_array)
+                .map(|a| {
+                    a.iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_string)
+                        .collect()
+                })
+                .unwrap_or_default();
+            for d in deps {
+                if !chain.contains(&d) {
+                    chain.push(d);
+                }
+            }
+            i += 1;
+        }
+        chain
+    }
+
+    fn eval_new_task(&mut self, kind: &str, mut n: NewTask) -> Verdict {
         let id = n.id.trim();
         if id.is_empty() {
             return Verdict::ignored(kind, "empty id");
+        }
+        // The author's accept template, when the campaign has one, IS the gate
+        // of every task added here; the director's own `accept` is not consulted.
+        let template = self.accept_template();
+        if let Some(t) = template {
+            n.accept = Some(render_accept(t, id, &n.scope));
+        }
+        // A 2026-12-02 campaign: 24 added tasks with ids like "t hosts shapes
+        // float box" — every attempt died at `git worktree add`.
+        if !crate::config::valid_task_id(id) {
+            return Verdict::ignored(
+                kind,
+                "id must match [A-Za-z0-9][A-Za-z0-9._-]* (max 64) — it becomes a branch name",
+            );
         }
         if self.doc.has_task(id) {
             return Verdict::ignored(kind, "duplicate id");
@@ -457,7 +601,16 @@ impl<'a> Eval<'a> {
         if n.scope.iter().all(|s| s.trim().is_empty()) {
             return Verdict::ignored(kind, "empty scope");
         }
-        if n.accept.as_deref().map(str::trim).unwrap_or("").is_empty() {
+        // Campaign lesson: six added tasks scoped to invented layouts (`engine/
+        // src/model.rs` at the repo root) — nothing there is compiled. The
+        // director consults without tools and never sees the repo; this is
+        // where its guesses meet it.
+        if let Some(root) = &self.repo_root {
+            if let Some(bad) = ungrounded_scope(root, &n.scope) {
+                return Verdict::ignored(kind, bad);
+            }
+        }
+        if template.is_none() && n.accept.as_deref().map(str::trim).unwrap_or("").is_empty() {
             return Verdict::ignored(kind, "missing accept");
         }
         // A dep on an unknown task would be permanently blocked — a wasted
@@ -470,6 +623,15 @@ impl<'a> Eval<'a> {
             .find(|d| !self.doc.has_task(d))
         {
             return Verdict::ignored(kind, format!("unknown dep {d}"));
+        }
+        if let Some((other, live)) = self.live_scope_owner(&n) {
+            return Verdict::ignored(
+                kind,
+                format!(
+                    "scope overlaps live task {other} ({live}) and does not depend on it — the scheduler \
+                     would hold it, then it would re-do that task's work; add a dep, or scope it apart"
+                ),
+            );
         }
         if self.budget.tasks_added >= self.budget.max_new_tasks {
             return Verdict::ignored(kind, "new_task_budget");
@@ -485,14 +647,46 @@ impl<'a> Eval<'a> {
             return Verdict::ignored(kind, format!("protected field {field}"));
         }
         let patch = r.patch();
-        if patch.is_empty() {
-            return Verdict::ignored(kind, "nothing to change");
-        }
         let Some(s) = self.status.get(&r.id) else {
             return Verdict::ignored(kind, "unknown task");
         };
         if s.state == TaskState::Done {
             return Verdict::ignored(kind, "task done");
+        }
+        // The gate is the campaign author's contract. Only a triage consult —
+        // the worker's verdict asked for the spec to be revised — may replace
+        // it once the task has been attempted; otherwise the director plans
+        // around a gate, it does not replace one.
+        let frozen = !self.triage && s.attempts > 0 && patch.contains_key("accept");
+        let mut patch = patch;
+        if frozen {
+            patch.remove("accept");
+        }
+        // A task whose gate IS the author's template keeps it: a revise may
+        // move it (scope, title, deps …), never swap the gate. A new scope
+        // re-renders the template, so gate and scope cannot drift apart.
+        let mut templated = false;
+        if let (Some(t), Some(task)) = (self.accept_template(), self.cfg.by_id.get(&r.id)) {
+            if task.accept.as_deref() == Some(render_accept(t, &r.id, &task.scope).as_str()) {
+                templated = true;
+                let scope = r.scope.clone().unwrap_or_else(|| task.scope.clone());
+                patch.insert(
+                    "accept".into(),
+                    Value::String(render_accept(t, &r.id, &scope)),
+                );
+            }
+        }
+        if patch.is_empty() {
+            return Verdict::ignored(
+                kind,
+                if frozen {
+                    "accept frozen after the first attempt"
+                } else if templated {
+                    "gate is the author's template (new_task_accept)"
+                } else {
+                    "nothing to change"
+                },
+            );
         }
         if r.scope
             .as_ref()
@@ -510,7 +704,16 @@ impl<'a> Eval<'a> {
         self.doc.revise(&r.id, patch);
         Verdict::applied(
             kind,
-            format!("revised task {} ({})", r.id, fields.join(", ")),
+            format!(
+                "revised task {} ({}){}",
+                r.id,
+                fields.join(", "),
+                if frozen {
+                    " — accept kept: frozen after the first attempt"
+                } else {
+                    ""
+                }
+            ),
         )
     }
 
@@ -811,6 +1014,21 @@ mod tests {
         {"id":"t3","title":"three","deps":[],"scope":["docs/"],"readonly":true,"touch":["docs/"]}
     ] }"#;
 
+    fn eval_all_as(
+        cfg: &Config,
+        status: &HashMap<String, TaskStatus>,
+        doc: &mut TasksDoc,
+        budget: &mut Budget,
+        raw: &str,
+        triage: bool,
+    ) -> (Vec<Verdict>, Vec<StateChange>) {
+        let parsed = parse(raw);
+        let mut ev = Eval::new(cfg, status, doc, budget).in_triage(triage);
+        let verdicts: Vec<Verdict> = parsed.entries.into_iter().map(|e| ev.evaluate(e)).collect();
+        let changes: Vec<StateChange> = verdicts.iter().filter_map(|v| v.state.clone()).collect();
+        (verdicts, changes)
+    }
+
     fn eval_all(
         cfg: &Config,
         status: &HashMap<String, TaskStatus>,
@@ -818,11 +1036,7 @@ mod tests {
         budget: &mut Budget,
         raw: &str,
     ) -> (Vec<Verdict>, Vec<StateChange>) {
-        let parsed = parse(raw);
-        let mut ev = Eval::new(cfg, status, doc, budget);
-        let verdicts: Vec<Verdict> = parsed.entries.into_iter().map(|e| ev.evaluate(e)).collect();
-        let changes: Vec<StateChange> = verdicts.iter().filter_map(|v| v.state.clone()).collect();
-        (verdicts, changes)
+        eval_all_as(cfg, status, doc, budget, raw, false)
     }
 
     // spec: director/director-responses-are-typed-actions#malformed-response-is-ignored-not-fatal
@@ -908,6 +1122,102 @@ mod tests {
     }
 
     #[test]
+    fn add_task_overlapping_a_live_task_outside_its_dep_chain_is_ignored() {
+        // Campaign lesson rounds 4-7: the director added a second "shape tree"
+        // task while SHAPES-MODEL was running, and "-IMPL" twins of WRAP and
+        // CHART-MODEL. The scheduler holds overlapping scopes, so each would
+        // have waited and then re-done the predecessor's work. A follow-up
+        // that DECLARES the dep is the legitimate shape; Done/Failed tasks
+        // do not own their scope (seeds own whole directories).
+        let cfg = cfg_of(TASKS);
+        let status = status_of(&[("t1", TaskState::Running, 2)]);
+        let mut budget = Budget::from_director(&director(8, 20));
+        let raw = r#"[
+            {"kind":"add_task","id":"twin","title":"re-does t1","scope":["src/ops/new.rs"],"accept":"true"},
+            {"kind":"spawn_subtask","id":"twin2","title":"re-does t1 via subtask","scope":["src/"],"accept":"true"},
+            {"kind":"add_task","id":"followup","title":"after t1, declared","scope":["src/"],"accept":"true","deps":["t1"]},
+            {"kind":"add_task","id":"via-t2","title":"t2 depends on t1: transitive is fine","scope":["src/"],"accept":"true","deps":["t2"]},
+            {"kind":"add_task","id":"elsewhere","title":"docs","scope":["docs/other.md"],"accept":"true"}
+        ]"#;
+        let mut doc = TasksDoc::parse(TASKS).unwrap();
+        let (v, _) = eval_all(&cfg, &status, &mut doc, &mut budget, raw);
+        let reasons: Vec<Option<String>> = v.iter().map(|v| v.reason.clone()).collect();
+        for i in [0, 1] {
+            assert!(
+                reasons[i]
+                    .as_deref()
+                    .unwrap_or("")
+                    .starts_with("scope overlaps live task t1"),
+                "{reasons:?}"
+            );
+        }
+        assert_eq!(reasons[2], None, "{reasons:?}");
+        assert_eq!(reasons[3], None, "{reasons:?}");
+        assert_eq!(reasons[4], None, "{reasons:?}");
+        // Done and Failed predecessors do not own their scope.
+        for st in [TaskState::Done, TaskState::Failed] {
+            let status = status_of(&[("t1", st.clone(), 1)]);
+            let mut doc = TasksDoc::parse(TASKS).unwrap();
+            let (v, _) = eval_all(
+                &cfg,
+                &status,
+                &mut doc,
+                &mut budget,
+                r#"[{"kind":"add_task","id":"twin","title":"x","scope":["src/ops/new.rs"],"accept":"true"}]"#,
+            );
+            assert_eq!(v[0].reason, None, "{st:?}: {:?}", v[0].reason);
+        }
+    }
+
+    #[test]
+    // Campaign lesson (2026-12-02): six added tasks scoped to invented layouts —
+    // `apps/web/apps/ribbon-leptos/engine/ops/plugins.rs`, `engine/src/model.rs`
+    // at the repo root. Nothing there is compiled; a worker can only fail or
+    // fake it. A scope entry must exist, or be a new file/dir directly inside
+    // an existing directory — checked against the repo the task will run in.
+    fn add_task_scope_must_be_grounded_in_the_repo() {
+        let dir = std::env::temp_dir().join(format!("af-director-scope-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src/ops")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        let cfg = cfg_of(TASKS);
+        let status = status_of(&[]);
+        let mut budget = Budget::from_director(&director(8, 20));
+        let raw = r#"[
+            {"kind":"add_task","id":"t7","title":"new file in existing dir","scope":["src/ops/new.rs"],"accept":"true"},
+            {"kind":"add_task","id":"t8","title":"invented layout","scope":["engine/src/model.rs"],"accept":"true"},
+            {"kind":"add_task","id":"t9","title":"existing dir","scope":["src/"],"accept":"true"},
+            {"kind":"add_task","id":"t10","title":"new dir in existing dir","scope":["src/plugins/"],"accept":"true"},
+            {"kind":"add_task","id":"t11","title":"invented deep dir","scope":["apps/web/apps/ribbon-leptos/engine/ops/plugins.rs"],"accept":"true"}
+        ]"#;
+        let mut doc = TasksDoc::parse(TASKS).unwrap();
+        let mut ev = Eval::new(&cfg, &status, &mut doc, &mut budget).in_repo(dir.clone());
+        let verdicts: Vec<Verdict> = parse(raw)
+            .entries
+            .into_iter()
+            .map(|e| ev.evaluate(e))
+            .collect();
+        let reasons: Vec<Option<String>> = verdicts.iter().map(|v| v.reason.clone()).collect();
+        assert_eq!(reasons[0], None, "{reasons:?}");
+        assert_eq!(reasons[1].as_deref(), Some(
+            "scope `engine/src/model.rs`: no such path, and `engine/src` is not a directory in the repo —  \
+             scope entries must be existing paths, or new files/dirs directly inside an existing directory"));
+        assert_eq!(reasons[2], None, "{reasons:?}");
+        assert_eq!(reasons[3], None, "{reasons:?}");
+        assert!(
+            reasons[4].as_deref().unwrap_or("").starts_with(
+                "scope `apps/web/apps/ribbon-leptos/engine/ops/plugins.rs`: no such path"
+            ),
+            "{reasons:?}"
+        );
+        // without a repo the check is simply not available
+        let mut doc = TasksDoc::parse(TASKS).unwrap();
+        let (v, _) = eval_all(&cfg, &status, &mut doc, &mut budget, raw);
+        assert!(v[1].reason.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn add_task_validation_rules() {
         let cfg = cfg_of(TASKS);
         let status = status_of(&[]);
@@ -919,6 +1229,7 @@ mod tests {
             {"kind":"add_task","id":"t5","title":"nogate","scope":["src/"]},
             {"kind":"add_task","id":"t6","title":"baddep","scope":["src/"],"accept":"true","deps":["ghost"]},
             {"kind":"add_task","id":"  ","title":"noid","scope":["src/"],"accept":"true"},
+            {"kind":"add_task","id":"t hosts shapes","title":"badid","scope":["src/"],"accept":"true"},
             {"kind":"spawn_subtask","id":"t9","title":"ok","scope":["src/"],"accept":"test -f x","deps":["t2","t1"],"acceptance_prose":"x exists"}
         ]"#;
         let mut doc = TasksDoc::parse(TASKS).unwrap();
@@ -932,10 +1243,14 @@ mod tests {
                 Some("missing accept".into()),
                 Some("unknown dep ghost".into()),
                 Some("empty id".into()),
+                Some(
+                    "id must match [A-Za-z0-9][A-Za-z0-9._-]* (max 64) — it becomes a branch name"
+                        .into()
+                ),
                 None,
             ]
         );
-        assert!(v[5].applied && v[5].summary.contains("t9"), "{:?}", v[5]);
+        assert!(v[6].applied && v[6].summary.contains("t9"), "{:?}", v[6]);
         assert_eq!(budget.tasks_added, 1);
         assert!(doc.has_task("t9"));
         // The written entry is compact (no null/empty noise) and carries the prose.
@@ -943,6 +1258,147 @@ mod tests {
         assert!(text.contains(r#""id": "t9""#), "{text}");
         assert!(text.contains(r#""acceptance_prose": "x exists""#), "{text}");
         assert!(!text.contains("null"), "{text}");
+    }
+
+    // The gate is the campaign author's contract for NEW tasks too. A
+    // 2026-12-02 campaign: the director's added tasks carried scopes into three
+    // nonexistent directory layouts and gates like `make check || true` —
+    // vacuous, i.e. fake-merge material. `goal.director.new_task_accept`
+    // is the author's template: the director plans WHAT (title, scope, deps),
+    // the template defines what counts as done.
+    #[test]
+    fn director_added_tasks_take_the_authors_accept_template() {
+        let json = TASKS.replace(
+            "\"tasks\": [",
+            "\"goal\":{\"director\":{\"worker\":\"w1\",\"max_rounds\":8,\"max_new_tasks\":20,\
+             \"new_task_accept\":\"test -f {{ID}}.rs && touched {{SCOPE}}\"}},\"tasks\": [",
+        );
+        let tf: TasksFile = serde_json::from_str(&json).unwrap();
+        let mut cfg = cfg_of(TASKS);
+        cfg.goal = tf.goal.clone();
+        let status = status_of(&[]);
+        let mut budget =
+            Budget::from_director(cfg.goal.as_ref().unwrap().director.as_ref().unwrap());
+        let mut doc = TasksDoc::parse(TASKS).unwrap();
+        let raw = r#"[
+            {"kind":"add_task","id":"t7","title":"no gate of its own","scope":["src/x/"]},
+            {"kind":"add_task","id":"t8","title":"its gate is ignored","scope":["src/y/"],"accept":"true || true"},
+            {"kind":"spawn_subtask","id":"t9","title":"same for subtasks","scope":["src/z/"],"accept":"true"}
+        ]"#;
+        let (v, _) = eval_all(&cfg, &status, &mut doc, &mut budget, raw);
+        assert!(v.iter().all(|v| v.applied), "{:?}", v);
+        let text = doc.render();
+        for id in ["t7", "t8", "t9"] {
+            assert!(text.contains(&format!("\"id\": \"{id}\"")), "{text}");
+        }
+        assert!(text.contains("test -f t7.rs && touched src/x/"), "{text}");
+        assert!(text.contains("test -f t8.rs && touched src/y/"), "{text}");
+        assert!(text.contains("test -f t9.rs && touched src/z/"), "{text}");
+        assert!(!text.contains("|| true"), "{text}");
+        assert_eq!(budget.tasks_added, 3);
+        // A revise before the first attempt may move such a task (title, scope …)
+        // but never swap its gate; a scope change re-renders the template.
+        let tf: TasksFile = serde_json::from_str(&doc.render()).unwrap();
+        cfg.tasks = tf.tasks.clone();
+        cfg.by_id = cfg
+            .tasks
+            .iter()
+            .map(|t| (t.id.clone(), t.clone()))
+            .collect();
+        let mut budget =
+            Budget::from_director(cfg.goal.as_ref().unwrap().director.as_ref().unwrap());
+        let status = status_of(&[("t1", TaskState::Ready, 0), ("t7", TaskState::Ready, 0)]);
+        let (v, _) = eval_all_as(
+            &cfg,
+            &status,
+            &mut doc,
+            &mut budget,
+            r#"[{"kind":"revise_task","id":"t7","scope":["src/x2/"],"accept":"true || true"},
+                 {"kind":"revise_task","id":"t1","accept":"echo x"}]"#,
+            false,
+        );
+        assert!(v.iter().all(|v| v.applied), "{:?}", v);
+        let text = doc.render();
+        assert!(text.contains("test -f t7.rs && touched src/x2/"), "{text}");
+        assert!(!text.contains("|| true"), "{text}");
+        assert!(
+            text.contains(r#""id": "t1""#) && text.contains("echo x"),
+            "{text}"
+        ); // the author's own gate: unchanged rule
+           // Without a template nothing changes: the director's own gate is used.
+           // (Fresh status: a live t1 would own src/ and hold these additions.)
+        let status = status_of(&[]);
+        let mut doc = TasksDoc::parse(TASKS).unwrap();
+        let mut budget = Budget::from_director(&director(8, 20));
+        let (v, _) = eval_all(&cfg_of(TASKS), &status, &mut doc, &mut budget, raw);
+        assert!(
+            v[0].reason.as_deref() == Some("missing accept"),
+            "{:?}",
+            v[0]
+        );
+        assert!(v[1].applied && doc.render().contains("true || true"));
+    }
+
+    // The gate is the campaign author's contract. A revise may improve a task
+    // BEFORE its first attempt (spec: …-before-they-take-effect); afterwards
+    // the director plans around the gate, it does not replace it — one
+    // campaign lost a 900-character sweep gate to 20 deadlock revisions that
+    // installed a `cd` into a directory no worktree has.
+    #[test]
+    fn revise_keeps_the_gate_once_the_task_has_been_attempted() {
+        let cfg = cfg_of(TASKS);
+        let status = status_of(&[("t2", TaskState::Failed, 4), ("t1", TaskState::Ready, 0)]);
+        let mut budget = Budget::from_director(&director(8, 20));
+        let mut doc = TasksDoc::parse(TASKS).unwrap();
+        let raw = r#"[
+            {"kind":"revise_task","id":"t2","accept":"cargo test","title":"two revised"},
+            {"kind":"revise_task","id":"t1","accept":"false","title":"one revised"},
+            {"kind":"revise_task","id":"t2","accept":"false"}
+        ]"#;
+        let (v, _) = eval_all(&cfg, &status, &mut doc, &mut budget, raw);
+        // Attempted: the rest lands, the gate stays the author's.
+        assert!(v[0].applied, "{:?}", v);
+        assert_eq!(
+            v[0].summary,
+            "revised task t2 (title) — accept kept: frozen after the first attempt"
+        );
+        // Never attempted: the gate is still the director's to improve.
+        assert!(v[1].applied && v[1].summary.contains("accept"), "{:?}", v);
+        // A revise that only offers a gate has nothing left to apply.
+        assert!(!v[2].applied);
+        assert_eq!(
+            v[2].reason.as_deref(),
+            Some("accept frozen after the first attempt")
+        );
+        let text = doc.render();
+        let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let gate = |id: &str| {
+            file["tasks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|t| t["id"] == id)
+                .unwrap()["accept"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(gate("t2"), "true");
+        assert_eq!(gate("t1"), "false");
+
+        // Under triage the worker's own verdict asked for the spec to change:
+        // the gate rides the rails (e2e: needs_revision_consults_the_director).
+        let mut doc = TasksDoc::parse(TASKS).unwrap();
+        let mut budget = Budget::from_director(&director(8, 20));
+        let (v, _) = eval_all_as(&cfg, &status, &mut doc, &mut budget, raw, true);
+        assert!(v[0].applied && v[0].summary.contains("accept"), "{:?}", v);
+        // Both t2 revises apply, the last one wins — the gate was replaceable.
+        assert!(v[2].applied, "{:?}", v);
+        let text = doc.render();
+        assert!(
+            text.contains(r#""accept": "false""#) && !text.contains("cargo test"),
+            "{text}"
+        );
     }
 
     // spec: director/director-actions-are-validated-before-they-take-effect#illegal-revise-is-ignored
@@ -1266,5 +1722,59 @@ mod tests {
         assert_eq!(facts["t2"].last_error, None);
         assert_eq!(first_line(""), None);
         assert_eq!(first_line("  \nnext"), None);
+    }
+}
+
+#[cfg(test)]
+mod kind_tests {
+    use super::*;
+
+    #[test]
+    fn every_action_kind_has_its_wire_name() {
+        let nt = NewTask {
+            id: "n".into(),
+            title: "t".into(),
+            deps: vec![],
+            scope: vec!["src/".into()],
+            accept: None,
+            acceptance_prose: None,
+        };
+        let cases = [
+            (Action::AddTask(nt.clone()), "add_task"),
+            (
+                Action::ReviseTask(Box::new(Revise {
+                    id: "t".into(),
+                    scope: None,
+                    accept: None,
+                    acceptance_prose: None,
+                    context: None,
+                    title: None,
+                    priority: None,
+                    extra: Map::new(),
+                })),
+                "revise_task",
+            ),
+            (
+                Action::RetryWithHint {
+                    id: "t".into(),
+                    hint: "h".into(),
+                },
+                "retry_with_hint",
+            ),
+            (Action::SpawnSubtask(nt.clone()), "spawn_subtask"),
+            (
+                Action::RequestBudget {
+                    add_rounds: None,
+                    add_new_tasks: None,
+                    add_cost_usd: None,
+                },
+                "request_budget",
+            ),
+            (Action::DeclareDone, "declare_done"),
+            (Action::GiveUp { reason: None }, "give_up"),
+        ];
+        for (a, expected) in cases {
+            assert_eq!(a.kind(), expected, "kind of {a:?}");
+        }
     }
 }

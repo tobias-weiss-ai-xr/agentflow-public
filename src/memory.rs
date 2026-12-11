@@ -435,6 +435,27 @@ mod tests {
             .is_err(),
             "missing topic/content"
         );
+        // Empty id/timestamp/importance are filled with defaults so the
+        // store always carries complete records.
+        let filled = append(
+            &d,
+            Entry {
+                topic: "t".into(),
+                content: "c".into(),
+                category: "insight".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(!filled.id.is_empty(), "id filled");
+        assert!(!filled.timestamp.is_empty(), "timestamp filled");
+        assert_eq!(filled.importance, 3.0, "default importance");
+        // And the persisted copy carries the same defaults.
+        let reloaded = load(&store_file(&d));
+        assert!(
+            !reloaded.is_empty() && reloaded[0].id == filled.id,
+            "persisted"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 

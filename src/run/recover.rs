@@ -333,19 +333,25 @@ fn resume_merge_only(
 /// remaining effects, never re-invoking the agent.
 ///
 /// The interrupted attempt consumes the retry budget. `attempts` counts
-/// STARTED attempts, and exactly two writers keep that true: `reap`
-/// increments when an attempt reports its outcome, and this heal increments
-/// for an attempt that was started (dispatch persisted `running` with
-/// attempt number `attempts + 1`) but died before `reap` could run. Each
-/// started attempt is counted exactly once because a reaped attempt is no
-/// longer `running` — only one of the two writers can ever fire for it.
-/// Without this, healing rewound the task to Ready for free, so a crash
-/// loop (OOM kill, reboot, kill -9) could re-buy the agent forever without
-/// ever reaching `max_attempts`. Receipt numbering stays coherent: the
-/// dead attempt's receipts (if any) carry the number it was dispatched
-/// with, and the next dispatch computes `attempts + 1` on the incremented
-/// count — a strictly greater number — so `af cost` never double-counts
-/// one started attempt under two numbers.
+/// STARTED attempts, and the writer is the DISPATCH that started them: the
+/// same save that marks the task `running` increments the count and journals
+/// the number in `dispatched_attempt` (r17-attempt-counted-at-dispatch). A
+/// killed orchestrator therefore already burned the attempt in the ledger it
+/// left behind — the next run's heal does not count it again, it only clears
+/// the journal entry.
+///
+/// The heal still counts an attempt whose state carries no `dispatched_attempt`
+/// (a state file written before this change, or one whose crash landed before
+/// dispatch's save): without that fallback a crash loop (OOM kill, reboot,
+/// kill -9) would rewind the task to Ready for free and re-buy the agent
+/// forever without ever reaching `max_attempts`. Exactly one of the two can
+/// fire for a given attempt, because a counted attempt has its marker taken by
+/// whoever observes its end — `reap` or this heal.
+///
+/// Receipt numbering stays coherent: the dead attempt's receipts (if any)
+/// carry the number it was dispatched with, and the next dispatch computes
+/// `attempts + 1` on the counted number — a strictly greater number — so
+/// `af cost` never double-counts one started attempt under two numbers.
 pub(crate) fn heal_stale_attempt(
     cfg: &Config,
     st: &Settings,
@@ -356,9 +362,14 @@ pub(crate) fn heal_stale_attempt(
     // Count the interrupted attempt BEFORE any resume decision, so every
     // resume outcome — the reset below, and `mark_resumed_failure`'s
     // budget check inside the gate/merge resumes — sees the budget as
-    // already consumed by the interrupted attempt.
+    // already consumed by the interrupted attempt. The dispatch that started
+    // it had already counted it (r17-attempt-counted-at-dispatch): the marker
+    // is taken, not incremented. Only a state without a marker (an older
+    // state file, or a crash before dispatch's save) is counted here.
     if let Some(s) = status.get_mut(id) {
-        s.attempts += 1;
+        if s.dispatched_attempt.take().is_none() {
+            s.attempts += 1;
+        }
     }
     let action = resume_action(status.get(id).and_then(|s| s.phase));
     let handled = match action {
@@ -450,6 +461,51 @@ pub(crate) fn heal_stale_attempt(
             s.phase = None; // next attempt journals from Spawned again
         }
     }
+}
+
+/// Stale-run reconciliation (spec: state/stale-run-reconciliation). Probe the
+/// orchestrator pid file; when it names a DEAD process the previous run is
+/// dead and every task persisted as `running` is reconciled BEFORE dispatch —
+/// through the existing stale-attempt heal, which re-dispatches it (fresh
+/// attempt budget allowing) or marks it `failed` with the interrupted error,
+/// never leaving it `running`.
+///
+/// A LIVE pid reconciles nothing: another orchestrator owns the state dir.
+/// An ABSENT or unreadable/garbage pid file is a NO-OP too — today's
+/// behavior. `run_loop` already performs startup self-heal + archived-branch
+/// reuse on resume; healing from here in the absent case would clobber that
+/// path before `run_loop` can consume its archived branches.
+///
+/// Returns the number of running tasks reconciled (0 = nothing touched).
+pub fn reconcile_stale_run(cfg: &Config, st: &Settings, max_attempts: u32) -> usize {
+    use crate::state::OrchestratorProbe;
+    match crate::state::probe_orchestrator(&st.state_dir) {
+        // Live pid reconciles nothing; absent/garbage pid keeps today's
+        // behavior (run_loop's own self-heal + archived-branch reuse).
+        OrchestratorProbe::Alive(_) | OrchestratorProbe::Absent => return 0,
+        OrchestratorProbe::Dead(_) => {}
+    }
+    let store = Store::new(st.state_dir.clone());
+    let mut status = match store.load_checked() {
+        Ok(m) => m,
+        // A corrupt state file is run_loop's loud error, not a silent heal
+        // here — leave it untouched for the real startup to report.
+        Err(_) => return 0,
+    };
+    let running: Vec<String> = status
+        .iter()
+        .filter(|(_, s)| s.state == TaskState::Running)
+        .map(|(k, _)| k.clone())
+        .collect();
+    for id in &running {
+        heal_stale_attempt(cfg, st, &mut status, id, max_attempts);
+    }
+    if !running.is_empty() {
+        // Persist the healed state before the new run loads it, and journal
+        // the interrupted attempts exactly once (dead orchestrator `{pid}`).
+        let _ = store.save(&status);
+    }
+    running.len()
 }
 
 /// `af recover --task ID [--attempt N] [--dry-run]`: re-validate an archived

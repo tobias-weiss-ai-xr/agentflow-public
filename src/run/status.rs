@@ -1,8 +1,9 @@
 //! Status commands: human board, JSON status, and `af stop`.
 
-use crate::config::{Config, Settings};
-use crate::state::{Store, TaskStatus};
+use crate::config::{Config, Settings, TaskState};
+use crate::state::{OrchestratorProbe, Store, TaskStatus};
 use std::collections::HashMap;
+use std::path::Path;
 
 pub(crate) fn board_of(cfg: &Config, status: &HashMap<String, TaskStatus>) -> String {
     let mut rows = vec![format!(
@@ -44,6 +45,15 @@ pub fn status_board(cfg: &Config, st: &Settings) -> String {
         out.push_str(&format!("warning: {p}\n"));
     }
     out.push_str(&board_of(cfg, &status));
+    // A dead orchestrator with `running` tasks behind it is a warning, never
+    // an error (exit stays 0) and never a state mutation (spec:
+    // state/stale-run-reconciliation — status observes, `af run` reconciles).
+    if let Some(w) = stale_orchestrator_warning(&st.state_dir, &status) {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&format!("{w}\n"));
+    }
     // A declared director reports its live budget + last consultation
     // (spec: director-activity-is-journaled); absent without `goal.director`.
     if let Some(d) = crate::director::Control::new(cfg, st, true) {
@@ -53,6 +63,29 @@ pub fn status_board(cfg: &Config, st: &Settings) -> String {
         out.push_str(&format!("{}\n", d.status_line()));
     }
     out
+}
+
+/// The status warning for a dead orchestrator with stuck `running` tasks
+/// (spec: state/stale-run-reconciliation). `None` when the pid is alive, the
+/// pid file is absent/unreadable (today's behavior), or no task is `running`.
+fn stale_orchestrator_warning(
+    state_dir: &Path,
+    status: &HashMap<String, TaskStatus>,
+) -> Option<String> {
+    let pid = match crate::state::probe_orchestrator(state_dir) {
+        OrchestratorProbe::Dead(p) => p,
+        OrchestratorProbe::Alive(_) | OrchestratorProbe::Absent => return None,
+    };
+    let k = status
+        .values()
+        .filter(|s| s.state == TaskState::Running)
+        .count();
+    if k == 0 {
+        return None;
+    }
+    Some(format!(
+        "warning: orchestrator pid {pid} is dead; {k} task(s) stuck in running"
+    ))
 }
 
 /// `af stop` (feedback §6.4): create the stop flag (the running orchestrator
@@ -139,5 +172,18 @@ pub fn status_json(cfg: &Config, st: &Settings) -> String {
     if let Some(d) = crate::director::Control::new(cfg, st, true) {
         map.insert("director".into(), d.status_json());
     }
+    // Orchestrator liveness (spec: state/stale-run-reconciliation): the pid
+    // file's process and whether it is alive. `pid: null` when the pid file
+    // is absent or unreadable.
+    let probe = crate::state::probe_orchestrator(&st.state_dir);
+    let probe_alive = matches!(probe, OrchestratorProbe::Alive(_));
+    let probe_pid = match probe {
+        OrchestratorProbe::Alive(p) | OrchestratorProbe::Dead(p) => Some(p),
+        OrchestratorProbe::Absent => None,
+    };
+    map.insert(
+        "orchestrator".into(),
+        serde_json::json!({ "alive": probe_alive, "pid": probe_pid }),
+    );
     serde_json::to_string_pretty(&serde_json::Value::Object(map)).unwrap_or_default()
 }

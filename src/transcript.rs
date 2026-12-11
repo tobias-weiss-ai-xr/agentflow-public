@@ -325,6 +325,94 @@ fn content_text(msg: &Value) -> String {
     out
 }
 
+/// Hard bound on how much of a previous attempt's transcript a turn-cap
+/// continuation prompt may carry (spec: lifecycle/turn-cap-continuation-
+/// attempt): the last ≤ 50 turns. Bounded so the continuation prompt stays
+/// cheap to render and cannot balloon with an early-attempt's noise.
+pub const MAX_CONTINUATION_TURNS: usize = 50;
+
+/// Turn-cap continuation context (spec: lifecycle/turn-cap-continuation-
+/// attempt): the TAIL of a `--mode json` attempt transcript — the last
+/// `max_turns` turn boundaries' worth of rendered activity — as the
+/// `previous-attempt-context` block the continuation prompt carries, so the
+/// fresh agent sees exactly where the capped attempt stopped instead of
+/// starting blind. Reuses the same human-readable lines as [`parse`] (roles
+/// kept honest, one compact line per finished tool call, thinking collapsed
+/// to one bounded line, streaming chunks silent). A transcript with no
+/// `turn_end` boundary (a truncated or cap-killed stream) is treated as a
+/// single turn. Defensive like the rest of the module: non-JSON lines are
+/// skipped, no input can panic. `None` when the stream carries nothing
+/// renderable (`max_turns == 0` or an empty tail), so a caller can render
+/// a prompt without the block.
+pub fn previous_attempt_context(stdout: &str, max_turns: usize) -> Option<String> {
+    let mut turns: Vec<Vec<String>> = Vec::new();
+    let mut current: Vec<String> = Vec::new();
+    for raw in stdout.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let Some(kind) = v.get("type").and_then(Value::as_str) else {
+            continue;
+        };
+        match kind {
+            "message_end" => {
+                if let Some(msg) = v.get("message") {
+                    let text = content_text(msg);
+                    if !text.trim().is_empty() {
+                        let role = msg
+                            .get("role")
+                            .and_then(Value::as_str)
+                            .unwrap_or("assistant");
+                        match role {
+                            "assistant" | "user" => current.push(format!("{role}: {text}")),
+                            other => current.push(format!("[{other}]\n{text}")),
+                        }
+                    }
+                }
+            }
+            "message_update" => {
+                if let Some(ev) = v.get("assistantMessageEvent") {
+                    match ev.get("type").and_then(Value::as_str) {
+                        Some("thinking_end") => {
+                            if let Some(l) = thinking_line(ev) {
+                                current.push(l);
+                            }
+                        }
+                        Some("toolcall_end") => current.push(tool_call_line(ev)),
+                        _ => {}
+                    }
+                }
+            }
+            "turn_end" => {
+                let done = std::mem::take(&mut current);
+                turns.push(done);
+            }
+            _ => {}
+        }
+    }
+    if !current.is_empty() {
+        turns.push(current);
+    }
+    if max_turns == 0 || turns.is_empty() {
+        return None;
+    }
+    let start = turns.len().saturating_sub(max_turns);
+    let tail: Vec<String> = turns[start..].iter().flatten().cloned().collect();
+    if tail.is_empty() {
+        return None;
+    }
+    let shown_turns = turns.len() - start;
+    Some(format!(
+        "\n## previous-attempt-context\nThe previous attempt stopped at the turn cap. This is the tail of its transcript (last {shown_turns} of {} turn(s)); continue from where it left off.\n{}\n",
+        turns.len(),
+        tail.join("\n"),
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -721,5 +809,89 @@ mod tests {
         // either — `Some(0)` would read as a free run.
         let submicro = parse(&line("{\"total\":1e-9}"));
         assert_eq!(submicro.usage.and_then(|u| u.cost_micros), None);
+    }
+
+    // A one-turn fragment of `--mode json`, used to build multi-turn streams:
+    // one finished message_end plus the turn_end boundary, exactly as a real
+    // run emits per assistant turn.
+    fn one_turn(role: &str, text: &str) -> String {
+        format!(
+            "{{\"type\":\"message_end\",\"message\":{{\"role\":\"{role}\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}]}}}}\n{{\"type\":\"turn_end\"}}\n"
+        )
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-healthy-tree-gets-one-continuation
+    #[test]
+    fn continuation_context_carries_the_realistic_tail_and_label() {
+        let ctx = previous_attempt_context(REALISTIC, MAX_CONTINUATION_TURNS).unwrap();
+        assert!(
+            ctx.contains("previous-attempt-context"),
+            "block must be labelled for the prompt contract: {ctx}"
+        );
+        // The final assistant answer and the bounded tool line ride the tail.
+        assert!(ctx.contains("assistant: ok, done"), "{ctx}");
+        assert!(ctx.contains("[tool] bash:"), "{ctx}");
+        // The streamed thinking collapsed to one bounded line, not its chunks.
+        assert!(ctx.contains("[thinking]"), "{ctx}");
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-healthy-tree-gets-one-continuation
+    #[test]
+    fn continuation_context_keeps_only_the_last_max_turns() {
+        let stream = format!(
+            "{}{}{}",
+            one_turn("assistant", "first"),
+            one_turn("assistant", "second"),
+            one_turn("assistant", "third"),
+        );
+        let ctx = previous_attempt_context(&stream, 2).unwrap();
+        assert!(ctx.contains("assistant: second"), "{ctx}");
+        assert!(ctx.contains("assistant: third"), "{ctx}");
+        assert!(
+            !ctx.contains("assistant: first"),
+            "tail must drop old turns"
+        );
+        // The block says how many turns made the tail (2 of 3).
+        assert!(ctx.contains("last 2 of 3 turn(s)"), "{ctx}");
+
+        // A window larger than the stream keeps everything.
+        let all = previous_attempt_context(&stream, MAX_CONTINUATION_TURNS).unwrap();
+        assert!(all.contains("assistant: first"));
+        assert!(all.contains("assistant: third"));
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-healthy-tree-gets-one-continuation
+    #[test]
+    fn continuation_context_truncated_stream_without_turn_end_is_one_turn() {
+        // A cap-killed stream can die mid-message: no `turn_end`, but the
+        // last rendered text must still reach the continuation.
+        let stream = format!(
+            "{}{}",
+            one_turn("assistant", "first"),
+            "{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"dying mid-turn\"}]}}\n",
+        );
+        let ctx = previous_attempt_context(&stream, MAX_CONTINUATION_TURNS).unwrap();
+        assert!(ctx.contains("assistant: first"), "{ctx}");
+        assert!(ctx.contains("assistant: dying mid-turn"), "{ctx}");
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-healthy-tree-gets-one-continuation
+    #[test]
+    fn continuation_context_empty_garbage_and_zero_window_are_none() {
+        assert_eq!(previous_attempt_context("", MAX_CONTINUATION_TURNS), None);
+        assert_eq!(
+            previous_attempt_context("not json\n{{{still not\n", MAX_CONTINUATION_TURNS),
+            None
+        );
+        // Usage-only / session events render nothing → None, never an empty
+        // labelled block.
+        assert_eq!(
+            previous_attempt_context(
+                "{\"type\":\"session\",\"version\":3}\n{\"type\":\"agent_settled\"}\n",
+                MAX_CONTINUATION_TURNS
+            ),
+            None
+        );
+        assert_eq!(previous_attempt_context("assistant: x", 0), None);
     }
 }

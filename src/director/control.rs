@@ -57,6 +57,40 @@ pub struct Consulted {
     pub state_changed: bool,
     /// Transport or write failure (journaled; the loop keeps going).
     pub error: Option<String>,
+    /// `error` is a TRANSIENT provider failure (5xx, 429, timeout, transport
+    /// drop) that a retry may clear - not a config error (404 unknown model,
+    /// 401 bad key) that fails identically forever.
+    pub transient_error: bool,
+}
+
+/// Whether a director/harness error string names a TRANSIENT provider failure
+/// worth retrying (the seat died, not the config). 5xx, 429, transport drops,
+/// timeouts and empty responses are transient. 4xx config errors (404 model,
+/// 401/403 auth, "Invalid model name") are not: retrying cannot help.
+pub fn is_transient_provider_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    let transient = [
+        "provider http 500",
+        "provider http 502",
+        "provider http 503",
+        "provider http 504",
+        "provider http 429",
+        "provider transport",
+        "provider read",
+        "provider json",
+        "provider empty response",
+        "timed out",
+        "timeout",
+        "connection",
+        "refused",
+        "reset",
+        "unreachable",
+    ];
+    transient.iter().any(|t| e.contains(t))
+        && !e.contains("provider http 401")
+        && !e.contains("provider http 403")
+        && !e.contains("provider http 404")
+        && !e.contains("invalid model")
 }
 
 impl Consulted {
@@ -182,6 +216,11 @@ impl Control {
             "journal": self.journal.path(),
             "worker": self.worker.name,
         })
+    }
+
+    /// The director seat's model, for operator-facing messages.
+    pub fn model_name(&self) -> String {
+        self.worker.model.clone()
     }
 
     /// The `af status` line: consultations used of max, tasks added of max,
@@ -359,6 +398,12 @@ impl Control {
         } else {
             Vec::new()
         };
+        let scopes: Vec<String> = cfg
+            .tasks
+            .iter()
+            .flat_map(|t| t.scope.iter().cloned())
+            .collect();
+        let repo_map = prompt::repo_map(&st.repo_dir, &scopes);
         let req = Request {
             round,
             reason,
@@ -368,6 +413,7 @@ impl Control {
             facts: &facts,
             budget: &self.budget,
             prior: &self.prior,
+            repo_map: repo_map.as_deref(),
         };
         let history: Vec<Receipt> = receipts
             .iter()
@@ -489,7 +535,9 @@ impl Control {
             }
         };
         {
-            let mut ev = Eval::new(cfg, status, &mut doc, &mut self.budget);
+            let mut ev = Eval::new(cfg, status, &mut doc, &mut self.budget)
+                .in_triage(reason == reason::TRIAGE)
+                .in_repo(st.repo_dir.clone());
             verdicts = parsed.entries.into_iter().map(|e| ev.evaluate(e)).collect();
         }
         let file_bound = |v: &Verdict| {
@@ -547,14 +595,25 @@ impl Control {
         let line = Consulted {
             consulted: true,
             skipped: None,
-            creates_work: state_changed || verdicts.iter().any(|v| v.applied && file_bound(v)),
+            // Work = something dispatchable appeared: a re-armed task (state
+            // changed), a new one — or, under triage, the revise the worker's
+            // verdict asked for. Elsewhere a revise changes a task's text, not
+            // its schedulability — counting it re-consulted the same deadlock
+            // every poll until the rounds were gone.
+            creates_work: state_changed
+                || verdicts.iter().any(|v| {
+                    v.applied
+                        && (matches!(v.kind.as_str(), "add_task" | "spawn_subtask")
+                            || (v.kind == "revise_task" && reason == reason::TRIAGE))
+                }),
             gave_up: verdicts.iter().any(|v| v.applied && v.kind == "give_up"),
             declared_done: verdicts
                 .iter()
                 .any(|v| v.applied && v.kind == "declare_done"),
             verdicts,
             state_changed,
-            error,
+            error: error.clone(),
+            transient_error: error.as_deref().is_some_and(is_transient_provider_error),
         };
         log(&line.line());
         self.prior.extend(
@@ -598,14 +657,7 @@ impl Control {
     }
 }
 
-/// Campaign project name for memory entries (the repo dir's basename), the
-/// same rule `harness::project_name` uses.
-fn project_name(st: &Settings) -> String {
-    st.repo_dir
-        .file_name()
-        .map(|n| n.to_string_lossy().to_string())
-        .unwrap_or_else(|| st.repo_dir.to_string_lossy().to_string())
-}
+use crate::harness::project_name;
 
 /// The director's spend so far: `__director__` receipts folded through
 /// `cost::attempt_expense` (measured micros outrank the declared price ×
@@ -716,6 +768,37 @@ fn truncate(s: &str, max: usize) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn transient_provider_error_classification() {
+        // the 2026-12-06 litellm 500 that ended the parity campaign:
+        assert!(super::is_transient_provider_error(
+            "harness: provider http 500: litellm.InternalServerError: OpenAIException"
+        ));
+        assert!(super::is_transient_provider_error(
+            "harness: provider http 429: RateLimitError"
+        ));
+        assert!(super::is_transient_provider_error(
+            "harness: provider http 503: Service Unavailable"
+        ));
+        assert!(super::is_transient_provider_error(
+            "harness: provider transport: Connection refused"
+        ));
+        assert!(super::is_transient_provider_error(
+            "harness: request timed out after 300s"
+        ));
+        // config errors: retrying cannot help
+        assert!(!super::is_transient_provider_error(
+            "harness: provider http 404: model not found"
+        ));
+        assert!(!super::is_transient_provider_error(
+            "harness: provider http 401: invalid api key"
+        ));
+        assert!(!super::is_transient_provider_error(
+            "{'error': '/chat/completions: Invalid model name passed in request'}"
+        ));
+        assert!(!super::is_transient_provider_error(""));
+    }
+
     use super::*;
     use crate::config::TasksFile;
 
@@ -1008,6 +1091,82 @@ mod tests {
         assert_eq!(store.load_receipts().last().unwrap().outcome, "error");
         let j = Journal::new(&settings(&dir).state_dir).read_all();
         assert_eq!(j.last().unwrap().response_status, "error");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // A revised task is not a dispatchable one: only a state change or a new
+    // task is. Counting a revise as work made the loop re-consult the same
+    // deadlock every poll — one campaign burned 21 of 24 rounds in nine minutes,
+    // each "applying" a revise to a task that stayed failed.
+    #[test]
+    fn a_revise_alone_does_not_count_as_new_work() {
+        let dir = std::env::temp_dir().join(format!("af-ctl-revise-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("state")).unwrap();
+        let st = settings(&dir);
+        let store = Store::new(st.state_dir.clone());
+        std::fs::write(dir.join("tasks.json"), tasks_json(GOAL)).unwrap();
+        let cfg = cfg_with(GOAL);
+        let mut status = HashMap::from([(
+            "t1".to_string(),
+            TaskStatus {
+                state: crate::config::TaskState::Ready,
+                ..Default::default()
+            },
+        )]);
+        let mut c = Control::new(&cfg, &st, true).unwrap();
+        let revise = r#"[{"kind":"revise_task","id":"t1","title":"one revised"}]"#;
+        let out = c.apply_response(
+            &answered(revise, None),
+            1,
+            reason::DEADLOCK,
+            "because".into(),
+            prompt::facts_for(&cfg, &status),
+            &cfg,
+            &mut status,
+            &st,
+            &store,
+            &|_| {},
+        );
+        assert!(out.verdicts[0].applied, "{:?}", out.verdicts);
+        assert!(
+            !out.state_changed && !out.creates_work,
+            "the board is as it was"
+        );
+        // The revision still reaches tasks.json — the hot-reload is mtime-gated.
+        let doc = TasksDoc::load(&st.tasks_file).unwrap();
+        assert!(doc.render().contains("one revised"), "{}", doc.render());
+        // …while under triage the same revise IS the re-arm the worker asked for.
+        let out = c.apply_response(
+            &answered(revise, None),
+            2,
+            reason::TRIAGE,
+            "t1: needs_revision".into(),
+            prompt::facts_for(&cfg, &status),
+            &cfg,
+            &mut status,
+            &st,
+            &store,
+            &|_| {},
+        );
+        assert!(out.creates_work, "{:?}", out.verdicts);
+        // A new task IS work.
+        let add =
+            // scoped apart from the Ready t1 — an overlapping add without a dep is ignored
+            r#"[{"kind":"add_task","id":"t9","title":"gap","scope":["gap/"],"accept":"true"}]"#;
+        let out = c.apply_response(
+            &answered(add, None),
+            3,
+            reason::DEADLOCK,
+            "because".into(),
+            prompt::facts_for(&cfg, &status),
+            &cfg,
+            &mut status,
+            &st,
+            &store,
+            &|_| {},
+        );
+        assert!(out.creates_work, "{:?}", out.verdicts);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

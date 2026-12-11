@@ -314,6 +314,22 @@ mod tests {
         assert!(head(&long, 10).ends_with('…') && tail(&long, 10).starts_with('…'));
     }
 
+    #[test]
+    fn head_and_tail_cut_at_a_newline_when_one_lands_in_the_window() {
+        // A newline inside the truncation window ends the cut at the line
+        // boundary (… after the line) instead of mid-word.
+        let with_nl = "line one\nline two\nline three";
+        let h = head(with_nl, 20);
+        assert!(h.starts_with("line one"), "{h}");
+        assert!(h.ends_with('…'), "{h}");
+        // tail() skips the leading newline and cuts at the first newline in
+        // the window; a long single line gets the leading-ellipsis form.
+        let t = tail("\nline A\nline B\n", 40);
+        assert!(t.contains("line B"), "newline after trim: {t}");
+        let t = tail(&"y".repeat(200), 10);
+        assert!(t.starts_with('…'), "{t}");
+    }
+
     // spec: decisions/triage-actions-ride-existing-rails — decision table
     #[test]
     fn decision_table_rides_existing_rails() {

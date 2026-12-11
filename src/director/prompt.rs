@@ -44,6 +44,75 @@ pub struct Request<'a> {
     pub budget: &'a Budget,
     /// Applied-action summaries of the previous consultations, oldest first.
     pub prior: &'a [String],
+    /// The repo's source files, scope-ranked and bounded (`repo_map`); the
+    /// director consults without tools, so this is the only repo it sees.
+    pub repo_map: Option<&'a str>,
+}
+
+/// Maximum lines of the repo map (one file per line).
+pub const REPO_MAP_MAX_LINES: usize = 300;
+/// File extensions the repo map lists (source and build files; docs and
+/// fixtures are noise for scope-writing).
+const REPO_MAP_EXT: [&str; 10] = [
+    "rs", "ts", "tsx", "js", "jsx", "py", "go", "cjs", "sh", "toml",
+];
+/// Directory names never descended into.
+const REPO_MAP_SKIP: [&str; 6] = [".git", "target", "node_modules", "dist", ".trunk", "pkg"];
+
+/// The repo as the director may scope it: relative paths of source files,
+/// files under the existing tasks' scope prefixes first (they point at the
+/// areas the campaign is about), then the rest, bounded to REPO_MAP_MAX_LINES.
+/// `None` when the root is not a directory — the request then says so.
+pub fn repo_map(root: &std::path::Path, scopes: &[String]) -> Option<String> {
+    if !root.is_dir() {
+        return None;
+    }
+    let mut files: Vec<String> = Vec::new();
+    fn walk(root: &std::path::Path, dir: &std::path::Path, out: &mut Vec<String>) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut entries: Vec<_> = rd.filter_map(|e| e.ok()).collect();
+        entries.sort_by_key(|e| e.file_name());
+        for e in entries {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            if p.is_dir() {
+                if !REPO_MAP_SKIP.contains(&name.as_str()) {
+                    walk(root, &p, out);
+                }
+            } else if p
+                .extension()
+                .map(|x| REPO_MAP_EXT.contains(&x.to_string_lossy().as_ref()))
+                .unwrap_or(false)
+            {
+                if let Ok(rel) = p.strip_prefix(root) {
+                    out.push(rel.to_string_lossy().to_string());
+                }
+            }
+        }
+    }
+    walk(root, root, &mut files);
+    let under = |f: &String| {
+        scopes
+            .iter()
+            .any(|s| f.starts_with(s.trim_end_matches('/')))
+    };
+    files.sort_by_key(|f| (!under(f), f.clone()));
+    let total = files.len();
+    files.truncate(REPO_MAP_MAX_LINES);
+    let mut out = String::new();
+    for f in &files {
+        out.push_str(f);
+        out.push('\n');
+    }
+    if total > files.len() {
+        out.push_str(&format!(
+            "… {} more files not listed\n",
+            total - files.len()
+        ));
+    }
+    Some(out)
 }
 
 /// Maximum characters of done-gate output echoed into the request.
@@ -83,7 +152,20 @@ pub fn render(req: &Request, memory: &[Entry], history: &[crate::state::Receipt]
         None => out.push_str("Not run yet.\n"),
     }
     out.push('\n');
+    match req.repo_map {
+        Some(m) => {
+            out.push_str("## Repository\n");
+            out.push_str("Relative paths that exist (source files; the campaign's scope areas first). \
+A scope entry must be one of these paths, a directory among them, or a new file or \
+directory directly inside an existing one — anything else is rejected at add time.\n");
+            out.push_str(m);
+        }
+        None => out.push_str("## Repository\nNot available — scope entries must stay inside paths the tasks already name.\n"),
+    }
     out.push_str("## Tasks\n");
+    out.push_str(
+        "Done means merged into the base branch — its scope is delivered; never add a task that repeats one.\n",
+    );
     for f in req.facts.values() {
         out.push_str(&format!(
             "- {} \"{}\" — {}, attempts {}\n",
@@ -172,7 +254,7 @@ pub fn render(req: &Request, memory: &[Entry], history: &[crate::state::Receipt]
 /// `actions::Action` / `actions::Revise::ALLOWED`.
 pub const HOW_TO_ANSWER: &str = "## How to answer\n\
 Answer with ONLY a JSON array of action objects. Kinds:\n\
-- {\"kind\":\"add_task\",\"id\":\"t9\",\"title\":\"…\",\"scope\":[\"src/x/\"],\"accept\":\"<shell cmd>\",\"acceptance_prose\":\"…\",\"deps\":[\"t1\"]}\n\
+- {\"kind\":\"add_task\",\"id\":\"t9\",\"title\":\"…\",\"scope\":[\"src/x/\"],\"accept\":\"<shell cmd>\",\"acceptance_prose\":\"…\",\"deps\":[\"t1\"]}  (id: letters, digits, '-', '_' only — no spaces: it becomes the git branch name)\n\
 - {\"kind\":\"spawn_subtask\", …same fields as add_task…}\n\
 - {\"kind\":\"revise_task\",\"id\":\"t3\",\"scope\":[\"…\"],\"accept\":\"…\",\"acceptance_prose\":\"…\",\"context\":\"…\",\"title\":\"…\",\"priority\":\"HIGH\"}  (only these fields may change; never deps or readonly)\n\
 - {\"kind\":\"retry_with_hint\",\"id\":\"t1\",\"hint\":\"what to do differently\"}  (only for a failed task whose attempts are exhausted; granted once)\n\
@@ -387,6 +469,42 @@ mod tests {
 
     // spec: director/director-request-carries-the-campaign-state
     #[test]
+    // Campaign lesson: the director scoped six added tasks to invented layouts
+    // (`engine/src/model.rs` at the repo root). It consults without tools; the
+    // map is the repo it sees — scope areas first, bounded, noise skipped.
+    fn repo_map_is_scope_ranked_bounded_and_skips_build_dirs() {
+        let dir = std::env::temp_dir().join(format!("af-director-map-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        for f in [
+            "Cargo.toml",
+            "src/lib.rs",
+            "src/ops/mod.rs",
+            "docs/x.md",
+            "target/debug/x.rs",
+            "apps/web/src/ribbon/ops/ai.rs",
+            ".git/config.rs",
+        ] {
+            let p = dir.join(f);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "").unwrap();
+        }
+        let m = repo_map(&dir, &["apps/web/".into()]).unwrap();
+        assert_eq!(
+            m,
+            "apps/web/src/ribbon/ops/ai.rs\nCargo.toml\nsrc/lib.rs\nsrc/ops/mod.rs\n"
+        );
+        assert_eq!(repo_map(&dir.join("nope"), &[]), None);
+        // bounded
+        for i in 0..(REPO_MAP_MAX_LINES + 5) {
+            std::fs::write(dir.join(format!("src/f{i}.rs")), "").unwrap();
+        }
+        let m = repo_map(&dir, &[]).unwrap();
+        assert!(m.ends_with("… 9 more files not listed\n"), "{m}");
+        assert!(m.lines().count() <= REPO_MAP_MAX_LINES + 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn render_carries_goal_done_output_tasks_budgets_prior_and_memory() {
         let g = goal();
         let mut b = Budget::from_director(g.director.as_ref().unwrap());
@@ -409,8 +527,20 @@ mod tests {
             facts: &facts(),
             budget: &b,
             prior: &prior,
+            repo_map: Some("src/lib.rs\n"),
         };
         let text = render(&req, &[mem], &[]);
+        assert!(
+            text.contains("## Repository\nRelative paths that exist"),
+            "{text}"
+        );
+        assert!(text.contains("src/lib.rs\n## Tasks\n"), "{text}");
+        // Campaign lesson: the director re-added tasks whose scope a Done task had
+        // already delivered — "Done" needs its meaning next to the list.
+        assert!(
+            text.contains("## Tasks\nDone means merged into the base branch — its scope is delivered; never add a task that repeats one."),
+            "{text}"
+        );
         assert!(text.starts_with("# Director consultation — round 3\n\nREASON: goal_unmet\ndone gate failed: README.md missing\n"), "{text}");
         assert!(text.contains("Ship the README quickstart.\nDone when this command exits 0: `test -f README.md`\nDone means:\nA reader can install af in one line.\n"), "{text}");
         assert!(text.contains("Last output (exit non-zero):\n```\ntest -f README.md\nREADME.md: No such file\n```"), "{text}");
@@ -438,6 +568,7 @@ mod tests {
             done_output: Some("  "),
             facts: &facts(),
             budget: &b,
+            repo_map: None,
             prior: &[],
         };
         let text = render(&req, &[], &[]);
@@ -459,6 +590,7 @@ mod tests {
             done_output: None,
             facts: &f2,
             budget: &b2,
+            repo_map: None,
             prior: &[],
         };
         let text = render(&req, &[], &[]);
@@ -484,6 +616,7 @@ mod tests {
             done_output: None,
             facts: &long,
             budget: &b2,
+            repo_map: None,
             prior: &[],
         };
         let text = render(&req, &[superseded], &[]);

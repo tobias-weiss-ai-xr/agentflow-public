@@ -557,6 +557,41 @@ mod tests {
     }
 
     #[test]
+    // spec: sandbox/mcp-and-memory-server-child-environment#unset-expansion-is-empty-not-an-error
+    fn parse_config_expansion_handles_unclosed_and_bare_dollar() {
+        let lk = lookup(&[]);
+        // An unclosed `${...` keeps the `$` literally; a bare `$` before a
+        // non-name is left as-is — neither may panic or loop.
+        let cfg = parse_config(
+            r#"{"mcpServers": {"s": {"command": "x", "env": {"A": "${UNCLOSED", "B": "literal$", "C": "$x"}}}}"#,
+            &lk,
+            &|_| {},
+        )
+        .unwrap();
+        let env = &cfg.servers[0].env;
+        assert!(env.contains(&("A".to_string(), "${UNCLOSED".to_string())));
+        assert!(env.contains(&("B".to_string(), "literal$".to_string())));
+        assert!(env.contains(&("C".to_string(), String::new())));
+    }
+
+    #[test]
+    fn parse_config_skips_non_string_env_values() {
+        let cfg = parse_config(
+            r#"{"mcpServers":{"s":{"command":"c","env":{"OK":"x","NUM":42,"OBJ":{}}}}}"#,
+            &lookup(&[]),
+            &|_: &str| {},
+        )
+        .unwrap();
+        assert_eq!(cfg.servers.len(), 1);
+        let env = &cfg.servers[0].env;
+        assert!(env.contains(&("OK".to_string(), "x".to_string())));
+        assert!(
+            env.iter().all(|(k, _)| k != "NUM" && k != "OBJ"),
+            "non-string env values dropped: {env:?}"
+        );
+    }
+
+    #[test]
     // spec: lifecycle/mcp-tool-access-for-builtin-workers#config-discovery-order
     fn discover_prefers_af_mcp_json_then_home_then_repo() {
         let dir = std::env::temp_dir().join(format!("af-mcp-disc-{}", std::process::id()));
@@ -596,6 +631,28 @@ mod tests {
         assert_eq!(cfg.servers.len(), 1);
         assert_eq!(cfg.servers[0].name, "over-s");
 
+        // AF_MCP_JSON naming a MALFORMED file: warning + empty config.
+        let warned: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
+        let bad = dir.join("bad.json");
+        std::fs::write(&bad, "{not json").unwrap();
+        let cfg = discover(
+            &repo,
+            &lookup(&[
+                ("HOME", home.to_str().unwrap()),
+                ("AF_MCP_JSON", bad.to_str().unwrap()),
+            ]),
+            &|w: &str| warned.borrow_mut().push(w.to_string()),
+        );
+        assert!(
+            cfg.servers.is_empty(),
+            "malformed override degrades: {cfg:?}"
+        );
+        assert!(
+            warned.borrow().iter().any(|w| w.contains("bad.json")),
+            "parse failure is warned: {:?}",
+            warned.borrow()
+        );
+
         // Missing chain: empty config, no error.
         let cfg = discover(
             &dir.join("nope"),
@@ -609,12 +666,18 @@ mod tests {
     #[test]
     // spec: lifecycle/mcp-tool-access-for-builtin-workers#dead-server-degrades-gracefully
     fn registry_degrades_on_dead_server() {
+        let cwd = std::env::temp_dir().join(format!("af-mcp-cwd-{}", std::process::id()));
+        std::fs::create_dir_all(&cwd).unwrap();
         let cfg = parse_config(
-            r#"{"mcpServers": {"dead": {"command": "false"}}}"#,
+            &format!(
+                r#"{{"mcpServers": {{"dead": {{"command": "false", "cwd": "{}"}}}}}}"#,
+                cwd.to_string_lossy()
+            ),
             &lookup(&[]),
             &|_| {},
         )
         .unwrap();
+        assert_eq!(cfg.servers[0].cwd.as_deref(), Some(cwd.as_path()));
         let mut reg = Registry::start(&cfg, &|_| {});
         assert!(reg.schemas().is_empty(), "dead server contributes no tools");
         let err = reg

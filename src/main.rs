@@ -10,17 +10,19 @@ const USAGE: &str = "\
 af — parallel LLM task execution on isolated git worktrees
 
 USAGE:
-  af run       [--once] [--dry-run] [--worker NAME] [--task ID] [--poll SECS] [--tasks FILE] [--workers FILE]
+  af run       [--once] [--dry-run] [--allow-dirty-base] [--worker NAME] [--task ID] [--poll SECS] [--tasks FILE] [--workers FILE]
   af status    [--json]
   af api       status [--json] | results --task ID
   af attach    ID
   af cost      [--task ID] [--last] [--since DATE|UNIX_TS]
   af decisions decision-layer report: per question bands, top answers, realized outcomes
-  af clean     [--dry-run]
+  af clean     [--dry-run] [--all]
   af stop      signal the running orchestrator and request a drain
   af resume    resume an interrupted run (alias for `af run`)
   af recover   --task ID [--attempt N] [--dry-run]
   af validate  [--worker NAME] [--tasks FILE] [--workers FILE]
+  af remote-work  (host side of a `host` worker - runs the agent loop here, prompt
+                 on stdin, pushes the attempt branch to the exchange remote)
   af campaign  new <name> [--repos FILE] | ls [--json] | rm <name> [--force]
                | migrate <state-dir> [--name <name>]
                (campaign home: $XDG_DATA_HOME/agentflow/campaigns/<name>/,
@@ -54,6 +56,9 @@ struct Args {
     cmd: String,
     once: bool,
     dry_run: bool,
+    /// `af clean --all`: sweep finished campaign state dirs + stale
+    /// `/tmp/<campaign>-launch.pid` files on top of the orphan sweep.
+    all: bool,
     detach: bool,
     worker: Option<String>,
     task: Option<String>,
@@ -66,6 +71,10 @@ struct Args {
     repos_file: Option<PathBuf>,
     last: bool,
     since: Option<u64>,
+    /// `--allow-dirty-base`: relax the launch preflight's dirty-merge-target
+    /// hard error to a warning (dispatch parks on merge, as it did before the
+    /// preflight existed).
+    allow_dirty_base: bool,
     attempt: Option<u32>,
     /// `af campaign rm --force`: skip the confirmation prompt.
     force: bool,
@@ -78,6 +87,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         cmd: String::new(),
         once: false,
         dry_run: false,
+        all: false,
         detach: false,
         worker: None,
         task: None,
@@ -89,6 +99,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         repos_file: None,
         last: false,
         since: None,
+        allow_dirty_base: false,
         attempt: None,
         force: false,
         name: None,
@@ -124,6 +135,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         match arg.as_str() {
             "--once" => a.once = true,
             "--dry-run" => a.dry_run = true,
+            "--all" => a.all = true,
             "--no-director" => a.no_director = true,
             "--detach" => a.detach = true,
             "--json" => a.json = true,
@@ -147,6 +159,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 a.repos_file = Some(PathBuf::from(it.next().ok_or("--repos needs a value")?))
             }
             "--last" => a.last = true,
+            "--allow-dirty-base" => a.allow_dirty_base = true,
             "--force" => a.force = true,
             "--name" => a.name = Some(it.next().ok_or("--name needs a value")?.clone()),
             "--attempt" => {
@@ -408,6 +421,13 @@ fn main() -> ExitCode {
         );
         return ExitCode::SUCCESS;
     }
+    // `af remote-work ...` runs the agent loop on THIS box (the second dev host)
+    // and parses its own flags (--task/--branch/--base/...) that the generic
+    // Args parser does not know. Intercepted before parse() so it is not
+    // rejected as an unknown flag; the prompt arrives on stdin.
+    if argv[0] == "remote-work" {
+        return agentflow::remote::run();
+    }
     let args = match parse(&argv) {
         Ok(a) => a,
         Err(e) => {
@@ -475,6 +495,16 @@ fn main() -> ExitCode {
 
     let code = match args.cmd.as_str() {
         "run" => {
+            // Launch preflight (spec: config/launch-preflight): validate the
+            // launch environment BEFORE the campaign lock is taken and refuse
+            // to start on hard errors — a dirty merge target (unless
+            // --allow-dirty-base), a task referencing a repo absent from
+            // repos.json, a relative AF_STATE_DIR/AF_REPO_DIR. Runs before
+            // any state mutation (no lock file, no dir creation).
+            if let Err(e) = run::preflight(&cfg, &st, args.allow_dirty_base) {
+                eprintln!("preflight error: {e}");
+                return ExitCode::from(2);
+            }
             if args.detach {
                 // Spawn a detached child process running `af run` (without
                 // --detach) with output redirected to a log file in the state
@@ -487,6 +517,16 @@ fn main() -> ExitCode {
                 );
                 // Re-run without --detach, inheriting all other args/env.
                 cmd.args(std::env::args().skip(1).filter(|a| a != "--detach"));
+                // Own process group: a caller that kills its group (an editor's
+                // or agent tool shell timing out) must not take the daemon down
+                // mid-dispatch — that burns a task's attempt (campaign lesson, 2026-12-02).
+                // ponytail: same session still — a session-wide kill reaches it;
+                // setsid() via libc only if that ever bites.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::process::CommandExt;
+                    cmd.process_group(0);
+                }
                 if let Some(f) = log_file {
                     use std::process::Stdio;
                     cmd.stdout(Stdio::from(f.try_clone().unwrap()));
@@ -518,6 +558,15 @@ fn main() -> ExitCode {
                     poll_secs: args.poll,
                     no_director: args.no_director,
                 };
+                if !args.dry_run {
+                    // Stale-run reconciliation (spec:
+                    // state/stale-run-reconciliation): when the previous
+                    // orchestrator's pid is dead, reconcile its `running`
+                    // tasks BEFORE the new run takes over (live/absent pid
+                    // → no-op; run_loop's own startup self-heal + archived-
+                    // branch reuse still run untouched).
+                    run::reconcile_stale_run(&cfg, &st, cfg.defaults.max_attempts);
+                }
                 run::run_loop(&cfg, &st, &opts)
             }
         }
@@ -593,7 +642,7 @@ fn main() -> ExitCode {
             println!("{}", agentflow::decision::report_text(&st.state_dir));
             0
         }
-        "clean" => run::clean(&cfg, &st, args.dry_run),
+        "clean" => run::clean(&cfg, &st, args.dry_run, args.all),
         "stop" => run::stop_cmd(&st),
         "recover" => match &args.task {
             Some(id) => run::recover(&cfg, &st, id, args.attempt, args.dry_run),
@@ -827,8 +876,96 @@ mod tests {
         );
         assert!(out.contains("campaigns/renamed"), "{out}");
         assert!(!out.contains("delegates to"), "{out}");
+        // An ABSOLUTE state-dir positional is used as-is (no cwd join).
+        let abs = d.join("state-abs").join("receipts");
+        std::fs::create_dir_all(&abs).unwrap();
+        let out = run(
+            &["campaign", "migrate", d.join("state-abs").to_str().unwrap()],
+            &l,
+            &cwd,
+            false,
+        );
+        assert!(
+            out.contains("migrated") && out.contains("state-abs"),
+            "{out}"
+        );
+        assert!(
+            d.join("data/agentflow/campaigns/abs/launch.sh").is_file(),
+            "home launch script exists: {out}"
+        );
         let e = run_res(&["campaign", "migrate", "nowhere"], &l, &cwd, false).unwrap_err();
         assert!(e.contains("not a state dir"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn campaign_cmd_ls_json_and_rm_confirm_branches() {
+        let (d, l) = xdg("lsjson");
+        let cwd = d.clone();
+        let out = run(&["campaign", "new", "demo"], &l, &cwd, false);
+        assert!(out.contains("demo"), "{out}");
+        // `ls --json` emits the machine table, not the human board.
+        let out = run(&["campaign", "ls", "--json"], &l, &cwd, false);
+        let v: serde_json::Value = serde_json::from_str(&out).expect("ls --json is JSON");
+        let rows = v.as_array().expect("array");
+        assert!(rows
+            .iter()
+            .any(|r| r.get("name").and_then(|x| x.as_str()) == Some("demo")));
+        // `af campaign rm <name>` with a declining confirm keeps it.
+        let out = run(&["campaign", "rm", "demo"], &l, &cwd, false);
+        assert!(
+            out.contains("kept demo"),
+            "declined confirm keeps it: {out}"
+        );
+        assert!(d.join("data/agentflow/campaigns/demo").is_dir());
+        // `rm --force` skips the prompt.
+        let out = run(&["campaign", "rm", "demo", "--force"], &l, &cwd, false);
+        assert!(out.contains("removed demo"), "{out}");
+        // An empty ls falls into the `no campaigns` branch naming the root.
+        let out = run(&["campaign", "ls"], &l, &cwd, false);
+        assert!(out.contains("no campaigns"), "{out}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn module_map_call_edges_and_contentions() {
+        let (d, _l) = xdg("mm");
+        // Two tasks whose scopes are call-connected through the module map's
+        // `calls` — the ADR-16 semantic-contention check must warn.
+        std::fs::write(
+            d.join("map.json"),
+            r#"{ "files": ["a.rs", "b.rs"], "functions": [],
+                 "calls": [ {"from": "a.rs", "to": "b.rs"} ] }"#,
+        )
+        .unwrap();
+        let tasks = d.join("tasks.json");
+        std::fs::write(
+            &tasks,
+            r#"{ "module_map": "map.json", "tasks": [
+                {"id":"T1","title":"x","scope":["a.rs"],"accept":"true"},
+                {"id":"T2","title":"y","scope":["b.rs"],"accept":"true"}
+            ] }"#,
+        )
+        .unwrap();
+        let workers = d.join("workers.json");
+        std::fs::write(
+            &workers,
+            r#"{ "defaults": {}, "workers": [{"name":"w","provider":"x","model":"x","enabled":true,"cli":"builtin","api_base":"http://localhost"}] }"#,
+        )
+        .unwrap();
+        let cfg = config::load(&tasks, &workers).expect("loads");
+        let warns = module_map_contention_warnings(&cfg);
+        assert_eq!(warns.len(), 1, "one (pair, edge) warning: {warns:?}");
+        assert!(
+            warns[0].contains("T1") && warns[0].contains("T2") && warns[0].contains("a.rs"),
+            "names both tasks and the edge: {}",
+            warns[0]
+        );
+        // An unreadable map degrades to no warning (best-effort pre-flight).
+        std::fs::remove_file(d.join("map.json")).unwrap();
+        let mut cfg2 = cfg;
+        cfg2.module_map = Some(d.join("map.json"));
+        assert_eq!(module_map_contention_warnings(&cfg2), Vec::<String>::new());
         let _ = std::fs::remove_dir_all(&d);
     }
 
@@ -862,6 +999,99 @@ mod tests {
             a.no_director,
             "--no-director parsed (spec: director/director-can-be-disabled-per-run)"
         );
+    }
+
+    #[test]
+    fn parse_resume_is_a_run_alias() {
+        // `resume` collapses onto `run` (P1.8 “explicit continue”).
+        let a = parse(&["resume".to_string(), "--once".to_string()]).unwrap();
+        assert_eq!(a.cmd, "run", "resume is an alias for run");
+        assert!(a.once);
+        // The plain `run` flag set also parses through the alias.
+        let a = parse(&["resume".to_string()]).unwrap();
+        assert_eq!(a.cmd, "run");
+    }
+
+    #[test]
+    fn parse_campaign_subcommands_collapse_and_reject_unknown() {
+        let a = parse(&["campaign".to_string(), "ls".to_string()]).unwrap();
+        assert_eq!(a.cmd, "campaign-ls");
+        let a = parse(&[
+            "campaign".to_string(),
+            "rm".to_string(),
+            "demo".to_string(),
+            "--force".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(a.cmd, "campaign-rm");
+        assert_eq!(a.task.as_deref(), Some("demo"));
+        assert!(a.force);
+        // An unknown subcommand is a parse error (exit 2 by main()).
+        let err = parse(&["campaign".to_string(), "bogus".to_string()]).unwrap_err();
+        assert!(err.contains("unknown af campaign subcommand"), "{err}");
+        // A missing subcommand is an error too.
+        assert!(parse(&["campaign".to_string()]).is_err());
+    }
+
+    #[test]
+    fn parse_tasks_workers_attempt_and_positional() {
+        let a = parse(&[
+            "run".to_string(),
+            "--tasks".to_string(),
+            "t.json".to_string(),
+            "--workers".to_string(),
+            "w.json".to_string(),
+            "--attempt".to_string(),
+            "2".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(
+            a.tasks_file.as_deref(),
+            Some(std::path::Path::new("t.json"))
+        );
+        assert_eq!(
+            a.workers_file.as_deref(),
+            Some(std::path::Path::new("w.json"))
+        );
+        assert_eq!(a.attempt, Some(2));
+        // Missing values name the flag.
+        assert_eq!(
+            parse(&["run".to_string(), "--tasks".to_string()]).unwrap_err(),
+            "--tasks needs a value"
+        );
+        assert_eq!(
+            parse(&["run".to_string(), "--workers".to_string()]).unwrap_err(),
+            "--workers needs a value"
+        );
+        assert_eq!(
+            parse(&[
+                "campaign".to_string(),
+                "new".to_string(),
+                "n".to_string(),
+                "--repos".to_string()
+            ])
+            .unwrap_err(),
+            "--repos needs a value"
+        );
+        // A second bare positional is an error.
+        let err = parse(&["attach".to_string(), "A".to_string(), "B".to_string()]).unwrap_err();
+        assert!(err.contains("unexpected argument"), "{err}");
+    }
+
+    #[test]
+    fn parse_wait_poll_and_stop_flags() {
+        let a = parse(&[
+            "wait".to_string(),
+            "--poll".to_string(),
+            "7".to_string(),
+            "--tasks".to_string(),
+            "x.json".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(a.cmd, "wait");
+        assert_eq!(a.poll, Some(7));
+        let a = parse(&["clean".to_string(), "--all".to_string()]).unwrap();
+        assert!(a.all);
     }
 
     #[test]

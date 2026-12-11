@@ -321,7 +321,7 @@ fn agent_failure_fails_task() {
 /// e.g. vllm "Duplicate tool call id", a network blip after completion). The
 /// exit code is transport noise, not a work verdict: the committed change
 /// must still be judged by the gate and merged. This is the regression the
-/// a long-running campaign kept hitting (each lost attempt cost a manual
+/// long-running campaigns kept hitting (each lost attempt cost a manual
 /// rejected-branch rescue); before the fix it reported "agent exited
 /// NonZero (code 1)" and archived the work instead of merging it.
 // spec: lifecycle/execute-pipeline#agent-failure
@@ -504,7 +504,7 @@ fn cli_silent_death_is_named_on_the_receipt() {
 /// A gate-passing attempt must never be lost to the operator's dirty
 /// checkout. Before: `git merge` ran, hit "local changes would be
 /// overwritten", and the 30-minute run was archived as a rejection (6
-/// receipts in the campaign). Now: dispatch parks until the
+/// receipts in a long-running campaign). Now: dispatch parks until the
 /// checkout is clean, then the attempt runs and merges — and the
 /// operator's edit is untouched throughout.
 // spec: worktree/merge-serialization#dirty-merge-target-never-loses-the-attempt
@@ -2683,6 +2683,18 @@ fn native_bash_turn(command: &str) -> (u16, String) {
     )
 }
 
+/// One canned final assistant turn (text, no tool calls — normal stop).
+fn native_final_turn(text: &str) -> (u16, String) {
+    (
+        200,
+        serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": text}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        })
+        .to_string(),
+    )
+}
+
 fn native_worker_json(url: &str, max_attempts: u32, max_turns: u32) -> String {
     format!(
         r#"{{ "defaults": {{ "max_attempts": {max_attempts}, "accept_timeout_s": 10, "agent_timeout_s": 60 }},
@@ -2693,6 +2705,7 @@ fn native_worker_json(url: &str, max_attempts: u32, max_turns: u32) -> String {
 }
 
 // spec: lifecycle/execute-pipeline#native-failure-keeps-the-attempt-branch-durable
+// spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-healthy-tree-gets-one-continuation
 #[test]
 fn native_failure_keeps_durable_branch_for_gate_only_retry() {
     let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
@@ -2700,10 +2713,16 @@ fn native_failure_keeps_durable_branch_for_gate_only_retry() {
     std::env::remove_var("FAKE_AGENT_TOUCH");
     // Turn 1 commits the in-scope deliverable; turn 2 just proves the agent
     // kept going. With max_turns=2 the harness hits the TURN CAP after turn
-    // 2 — a native failure whose committed work must survive for the retry.
+    // 2 — a native failure whose committed work must survive. NEW
+    // (run-hygiene): the healthy capped branch triggers a fresh CONTINUATION
+    // agent run (spec: lifecycle/turn-cap-continuation-attempt), so attempt 2
+    // is a fresh agent that recreates the deliverable and merges — NOT a
+    // gate-only retry of the durable branch.
     let stub = NativeStub::spawn(vec![
         native_bash_turn("echo work > A.txt && git add A.txt && git commit -m w"),
         native_bash_turn("echo more"),
+        native_bash_turn("echo work > A.txt && git add A.txt && git commit -m w2"),
+        native_final_turn("done"),
     ]);
     let f = fixture(
         &format!(
@@ -2713,39 +2732,42 @@ fn native_failure_keeps_durable_branch_for_gate_only_retry() {
         &native_worker_json(&stub.url, 2, 2),
     );
     // TF_NO_REUSE=1: the pre-dispatch archive-reuse twin is off, so attempt 2
-    // either attaches to the durable `tf/A` branch (a gate-only retry) or
-    // starts a fresh agent — the log tells which. Set around run_loop only;
-    // e2e tests share the process-global env.
+    // must be the fresh continuation rather than an archive reuse. Set around
+    // run_loop only; e2e tests share the process-global env.
     std::env::set_var("TF_NO_REUSE", "1");
     let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
     std::env::remove_var("TF_NO_REUSE");
-    assert_eq!(code, 0, "gate-only retry on the durable branch completes");
+    assert_eq!(code, 0, "continuation completes the run");
 
-    // The retried work merged; the work was NOT started from zero.
+    // The retried work merged; the continuation restarted from a fresh tree.
     assert!(f.repo.join("A.txt").exists(), "retried work merged to main");
     let st = Store::new(f.st.state_dir.clone()).load();
     assert_eq!(st["A"].state, TaskState::Done);
     assert_eq!(
         st["A"].attempts, 2,
-        "attempt 1 native fail + attempt 2 retry"
+        "attempt 1 native fail + attempt 2 continuation"
     );
 
-    // The attempt log proves the retry was gate-only: the marker is present
-    // and the agent ran exactly once (attempt 1), never again.
+    // The attempt log proves attempt 2 was a FRESH continuation: no gate-only
+    // marker, and the agent ran twice (attempt 1 + the continuation).
     let log =
         std::fs::read_to_string(f.st.state_dir.join("logs").join("A.log")).unwrap_or_default();
     assert!(
-        log.contains("-- gate-only retry on committed agent work --"),
-        "attempt 2 must attach as a gate-only retry:\n{log}"
+        !log.contains("-- gate-only retry on committed agent work --"),
+        "a healthy capped attempt must continue with a fresh agent, not a gate-only retry:\n{log}"
     );
     assert_eq!(
         log.matches("-- agent --").count(),
-        1,
-        "the agent ran ONCE (attempt 1); the retry must not re-invoke it:\n{log}"
+        2,
+        "the agent ran twice (attempt 1 + continuation):\n{log}"
+    );
+    assert!(
+        log.contains("harness: stop=TurnCap"),
+        "attempt 1 died at the turn cap:\n{log}"
     );
 
     // Attempt 1's receipt names the archived copy (archiving still happens),
-    // and the archived `-rejected-` copy survives the durable attach + merge
+    // and the archived `-rejected-` copy survives the continuation + merge
     // (the success path cleans only the attempt branch).
     let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
     let mut sorted: Vec<_> = receipts.into_iter().filter(|r| r.task == "A").collect();
@@ -2861,9 +2883,15 @@ fn native_receipt_records_turns_and_token_split() {
     std::env::remove_var("FAKE_AGENT_TOUCH");
     // Two stub turns, each reporting usage 10/5/15 — the receipt must carry
     // the ACCUMULATED split (20/10/30) plus the turn count, not just totals.
+    // Attempt 1 caps at turn 3 (max_turns=2) with healthy committed work →
+    // the run-hygiene continuation arms; give attempt 2 two turns (recreate
+    // the deliverable + final answer) so it merges. The FIRST A receipt stays
+    // the capped attempt's (turns=2, 30 tokens, 20/10 split).
     let stub = NativeStub::spawn(vec![
         native_bash_turn("echo work > A.txt && git add A.txt && git commit -m w"),
         native_bash_turn("echo done"),
+        native_bash_turn("echo work > A.txt && git add A.txt && git commit -m w2"),
+        native_final_turn("done"),
     ]);
     let f = fixture(
         &format!(

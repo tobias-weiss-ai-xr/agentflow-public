@@ -181,6 +181,7 @@ fn a_killed_attempt_is_recorded_as_interrupted_and_excluded_from_trust() {
             phase: Some(AttemptPhase::Spawned),
             attempt_started_ts: None,
             attempt_worker: None,
+            dispatched_attempt: None,
             hint: None,
             hint_budget: None,
             cascade_top: false,
@@ -342,6 +343,7 @@ fn the_healed_receipt_names_the_worker_and_an_upper_bound_duration() {
             phase: Some(AttemptPhase::Spawned),
             attempt_started_ts: Some(agentflow::state::now_ts() - OFFSET_S),
             attempt_worker: Some("w1".to_string()),
+            dispatched_attempt: None,
             hint: None,
             hint_budget: None,
             cascade_top: false,
@@ -421,6 +423,7 @@ fn a_state_without_attempt_identity_heals_as_before() {
             phase: Some(AttemptPhase::Spawned),
             attempt_started_ts: None,
             attempt_worker: None,
+            dispatched_attempt: None,
             hint: None,
             hint_budget: None,
             cascade_top: false,
@@ -458,5 +461,177 @@ fn a_state_without_attempt_identity_heals_as_before() {
         interrupted[0].error.as_deref(),
         Some("orchestrator exited mid-attempt; attempt duration unknown"),
         "the original error text, exactly"
+    );
+}
+
+// --- r17-attempt-counted-at-dispatch -------------------------------------
+//
+// The bluespice-r17 finding `interrupted:BS-VENDOR`: af died mid-attempt, six
+// times in a row, and every one of those attempts was only counted by the NEXT
+// run — the crashed run left behind a ledger that looked unspent. Fix: the run
+// that STARTS an attempt counts it, in the same save that marks the task
+// `running` (before the agent spawns), and journals the number in
+// `dispatched_attempt`; reap and the startup heal count an attempt only when
+// that marker is absent (a state file from before the change).
+
+/// A worker whose agent blocks until the test lifts it by creating `release`
+/// — so the attempt is observably IN FLIGHT, with nothing reaped yet. The
+/// `command` template path runs through the platform shell with the inherited
+/// environment (see `execute::command_argv`), so no stub knobs have to ride
+/// the sandbox allowlist. `exit 3` keeps the attempt a plain agent failure.
+fn blocking_worker_json(max_attempts: u32, release: &Path) -> String {
+    let p = release.to_string_lossy().replace('\\', "\\\\");
+    format!(
+        r#"{{ "defaults": {{ "max_attempts": {max_attempts}, "accept_timeout_s": 10 }},
+            "workers": [ {{ "name": "w1", "provider": "openai", "model": "gpt-4o",
+                            "enabled": true, "cli": "sh",
+                            "command": "test -f {{prompt}}; while [ ! -e '{p}' ]; do sleep 0.05; done; exit 3" }} ] }}"#
+    )
+}
+
+/// The finding, reproduced on the live path: WHILE the attempt is in flight —
+/// no verdict reported, nothing reaped — the persisted ledger already burned
+/// it. Before this fix the running entry sat at `attempts: 0`, so a process
+/// that died there looked like it had spent nothing and the retry budget was
+/// only debited by whoever came next.
+#[test]
+fn the_run_that_starts_an_attempt_is_the_run_that_counts_it() {
+    let mut f = fixture(
+        &tasks_json(),
+        &blocking_worker_json(1, Path::new("/never/exists")),
+    );
+    // The agent is deliberately slow; do not let the orchestrator time it out
+    // while the test inspects the state it just persisted.
+    f.st.agent_timeout_s = 120;
+    let release = f.dir.join("release");
+    f.cfg = {
+        let workers = blocking_worker_json(1, &release);
+        std::fs::write(f.st.workers_file.clone(), &workers).unwrap();
+        config::load(&f.st.tasks_file, &f.st.workers_file).expect("blocking worker config loads")
+    };
+
+    let store = Store::new(f.st.state_dir.clone());
+    let cfg = f.cfg.clone();
+    let st = f.st.clone();
+    let (tx, rx) = std::sync::mpsc::channel::<i32>();
+    std::thread::spawn(move || {
+        let code = run::run_loop(&cfg, &st, &RunOptions::default());
+        let _ = tx.send(code);
+    });
+
+    // Catch the attempt in flight: persisted `running`, agent still blocked.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut in_flight = None;
+    while std::time::Instant::now() < deadline {
+        let m = store.load();
+        if let Some(s) = m.get("A") {
+            if s.state == TaskState::Running {
+                in_flight = Some(s.clone());
+                break;
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    let s = in_flight.expect("the attempt is observable in the running state");
+    assert_eq!(
+        s.attempts, 1,
+        "the started attempt is ALREADY counted while it is in flight — the \
+         crashed run must not leave the burn to the next one: {s:?}"
+    );
+    assert_eq!(
+        s.dispatched_attempt,
+        Some(1),
+        "the count names the attempt dispatch started"
+    );
+    assert!(
+        store.load_receipts().is_empty(),
+        "no verdict yet — the attempt has not finished"
+    );
+
+    // Lift the block and let the run finish: the attempt is counted EXACTLY
+    // once — reap does not debit the same started attempt a second time.
+    std::fs::write(&release, b"go").unwrap();
+    let code = rx
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("run completed");
+    assert_eq!(
+        code, 2,
+        "max_attempts=1 and one failed attempt → no budget left"
+    );
+
+    let after = store.load();
+    let s = &after["A"];
+    assert_eq!(s.state, TaskState::Failed, "the budget is spent");
+    assert_eq!(
+        s.attempts, 1,
+        "one started attempt, counted once (dispatch counted it, reap only \
+         observed its end): {s:?}"
+    );
+    assert_eq!(
+        s.dispatched_attempt, None,
+        "the journal entry is consumed with the attempt"
+    );
+    let receipts = store.load_receipts();
+    let mine: Vec<&Receipt> = receipts.iter().filter(|r| r.task == "A").collect();
+    assert_eq!(mine.len(), 1, "exactly one receipt for the one attempt");
+    assert_eq!(mine[0].attempt, 1, "under the number dispatch started");
+    assert_eq!(mine[0].outcome, "failed", "its verdict is its own");
+    assert!(
+        !receipts.iter().any(|r| r.outcome == "interrupted"),
+        "a run that saw its attempt's end records no lost attempt: {receipts:?}"
+    );
+}
+
+/// The next run's side of the same coin: a state file as the FIXED dispatch
+/// persists it — attempt 1 counted, marker present — heals to the lost
+/// attempt's receipt WITHOUT counting it again, and the attempt numbers stay
+/// monotonic into the retry (1 interrupted, 2 merged). Under the old
+/// bookkeeping the heal incremented first, so the ledger showed the lost
+/// attempt as 2 and the retry as 3: the same started attempt paid for twice.
+///
+/// The state is seeded as raw JSON, because that is what a killed orchestrator
+/// leaves on disk.
+#[test]
+fn the_next_run_does_not_count_an_already_counted_attempt_again() {
+    let f = fixture(&tasks_json(), &worker_json(3));
+    let store = Store::new(f.st.state_dir.clone());
+    std::fs::create_dir_all(&f.st.state_dir).unwrap();
+    std::fs::write(
+        f.st.state_dir.join("run-state.json"),
+        r#"{ "A": { "state": "running", "attempts": 1, "last_error": null,
+                  "phase": "spawned", "attempt_worker": "w1",
+                  "dispatched_attempt": 1 } }"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        run::run_loop(&f.cfg, &f.st, &RunOptions::default()),
+        0,
+        "the healed task is retried and merges (budget 1/3 spent)"
+    );
+
+    let receipts = store.load_receipts();
+    let interrupted: Vec<&Receipt> = receipts
+        .iter()
+        .filter(|r| r.outcome == "interrupted")
+        .collect();
+    assert_eq!(interrupted.len(), 1, "exactly one lost attempt");
+    assert_eq!(
+        interrupted[0].attempt, 1,
+        "the lost attempt keeps the number its dispatch counted — not the \
+         heal's bump on top of it"
+    );
+    let merged: Vec<&Receipt> = receipts.iter().filter(|r| r.outcome == "merged").collect();
+    assert_eq!(merged.len(), 1, "the retry merged");
+    assert_eq!(
+        merged[0].attempt, 2,
+        "the retry is the NEXT attempt, not the third"
+    );
+
+    let st = store.load();
+    assert_eq!(st["A"].state, TaskState::Done);
+    assert_eq!(
+        st["A"].attempts, 2,
+        "exactly two started attempts: the interrupted one and the merged one"
     );
 }

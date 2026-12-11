@@ -36,6 +36,20 @@ pub struct TaskStatus {
     /// place a killed orchestrator's choice survives.
     #[serde(default)]
     pub attempt_worker: Option<String>,
+    /// The attempt number DISPATCH counted in `attempts` when it started the
+    /// current attempt. Dispatch writes it in the same save that marks the
+    /// task `running` — BEFORE the agent spawns — so the started attempt is
+    /// already on disk when the orchestrator dies: the run that STARTED an
+    /// attempt owns its count, and neither `reap` nor the startup heal counts
+    /// it a second time (r17-attempt-counted-at-dispatch). Whoever observes
+    /// the attempt's end (`reap`, the heal) clears it.
+    ///
+    /// `None` means "this running attempt has not been counted yet": a state
+    /// file written before this change, or before dispatch's first save. `reap`
+    /// and the heal then count it themselves, exactly once, so an upgrade
+    /// never hands a crashed attempt a free retry.
+    #[serde(default)]
+    pub dispatched_attempt: Option<u32>,
     /// Director hint (spec: director/director-actions-are-validated-before-they-take-effect):
     /// a `retry_with_hint` re-arms an exhausted task with this text, which
     /// the next attempts render into the prompt's `{{#CONTEXT}}` section.
@@ -75,6 +89,7 @@ impl Default for TaskStatus {
             phase: None,
             attempt_started_ts: None,
             attempt_worker: None,
+            dispatched_attempt: None,
             hint: None,
             hint_budget: None,
             cascade_top: false,
@@ -98,6 +113,16 @@ pub enum AttemptPhase {
     AgentDone,
     /// The acceptance gate passed. Only the (idempotent) merge remains.
     GatePassed,
+    /// The attempt exhausted the turn cap and was judged continuation-
+    /// eligible; a fresh continuation attempt is being prepared. Nothing
+    /// durable proves the continuation ran, so a crash resumes as a fresh
+    /// agent attempt (spec: lifecycle/turn-cap-continuation-attempt).
+    TurnCapContinuation,
+    /// The attempt's merge hit a conflict and the one-shot auto-retry
+    /// (rebase → gate re-run → re-merge, spec: worktree/merge-conflict-
+    /// auto-retry) is in flight. A crash inside it resumes at the gate on
+    /// the rebased branch — the agent is never re-invoked.
+    MergeRetry,
 }
 
 /// How a stale `running` attempt resumes after a crash, derived from its
@@ -117,9 +142,16 @@ pub enum ResumeAction {
 /// never committed" → the always-safe `RerunAgent`.
 pub fn resume_action(phase: Option<AttemptPhase>) -> ResumeAction {
     match phase {
-        None | Some(AttemptPhase::Spawned) => ResumeAction::RerunAgent,
+        None | Some(AttemptPhase::Spawned) | Some(AttemptPhase::TurnCapContinuation) => {
+            ResumeAction::RerunAgent
+        }
         Some(AttemptPhase::AgentDone) => ResumeAction::RerunGate,
         Some(AttemptPhase::GatePassed) => ResumeAction::MergeOnly,
+        // A conflict retry may already have rebased the branch; re-running
+        // the gate on it (then merging) is always safe and never re-invokes
+        // the agent. RerunGate over MergeOnly because the spec REQUIRES the
+        // gate to be re-run after a rebase.
+        Some(AttemptPhase::MergeRetry) => ResumeAction::RerunGate,
     }
 }
 
@@ -553,6 +585,38 @@ pub fn now_ts() -> u64 {
         .unwrap_or(0)
 }
 
+/// Liveness of the orchestrator the pid file names (spec:
+/// state/stale-run-reconciliation). `af.pid` is written by `af run` at
+/// startup as bare pid text and removed on any normal exit; a `kill -9`
+/// leaves it behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OrchestratorProbe {
+    /// `af.pid` names a process that still exists → the previous run is
+    /// LIVE and reconciles nothing.
+    Alive(i32),
+    /// `af.pid` names a process that no longer exists → the previous run is
+    /// dead and its `running` tasks must be reconciled.
+    Dead(i32),
+    /// No readable `af.pid` (absent, unreadable, or garbage content) →
+    /// today's behavior: startup self-heal only, no status warning.
+    Absent,
+}
+
+/// Read `<state_dir>/af.pid` and probe whether the named orchestrator is
+/// still alive. Liveness is the same `kill -0` check `af run`'s state-dir
+/// lock uses (reused [`pid_alive`]). A missing/unreadable/non-numeric pid
+/// file yields [`OrchestratorProbe::Absent`].
+pub fn probe_orchestrator(state_dir: &Path) -> OrchestratorProbe {
+    let pid = std::fs::read_to_string(state_dir.join("af.pid"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok());
+    match pid {
+        Some(p) if pid_alive(p) => OrchestratorProbe::Alive(p as i32),
+        Some(p) => OrchestratorProbe::Dead(p as i32),
+        None => OrchestratorProbe::Absent,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,6 +628,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn probe_orchestrator_classifies_dead_live_absent_and_garbage_pid_files() {
+        // Dead: a pid that cannot exist on any real host.
+        let dir = tmpdir();
+        std::fs::write(dir.join("af.pid"), format!("{}\n", i32::MAX)).unwrap();
+        assert_eq!(
+            probe_orchestrator(&dir),
+            OrchestratorProbe::Dead(i32::MAX),
+            "a non-existent pid is a dead orchestrator"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Live: this test process's own pid exists.
+        let dir = tmpdir();
+        std::fs::write(dir.join("af.pid"), format!("{}\n", std::process::id())).unwrap();
+        assert_eq!(
+            probe_orchestrator(&dir),
+            OrchestratorProbe::Alive(std::process::id() as i32),
+            "our own pid is a live orchestrator"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Absent: no pid file at all → today's behavior.
+        let dir = tmpdir();
+        assert_eq!(probe_orchestrator(&dir), OrchestratorProbe::Absent);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Absent: garbage content (not a number) → today's behavior.
+        let dir = tmpdir();
+        std::fs::write(dir.join("af.pid"), "not-a-pid\n").unwrap();
+        assert_eq!(probe_orchestrator(&dir), OrchestratorProbe::Absent);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -580,6 +678,7 @@ mod tests {
                 phase: None,
                 attempt_started_ts: None,
                 attempt_worker: None,
+                dispatched_attempt: None,
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
@@ -617,6 +716,57 @@ mod tests {
             resume_action(Some(AttemptPhase::GatePassed)),
             ResumeAction::MergeOnly
         );
+        // A continuation is prepared but has produced no durable outcome —
+        // a crash in that window resumes as a fresh agent attempt.
+        assert_eq!(
+            resume_action(Some(AttemptPhase::TurnCapContinuation)),
+            ResumeAction::RerunAgent
+        );
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt
+    #[test]
+    fn turn_cap_continuation_phase_persists_snake_case() {
+        let dir = tmpdir();
+        let store = Store::new(dir.clone());
+        let mut m = HashMap::new();
+        m.insert(
+            "A".to_string(),
+            TaskStatus {
+                state: TaskState::Ready,
+                attempts: 1,
+                last_error: Some("harness: turn cap 16 reached".into()),
+                phase: Some(AttemptPhase::TurnCapContinuation),
+                attempt_started_ts: None,
+                attempt_worker: Some("w1".into()),
+                dispatched_attempt: None,
+                hint: None,
+                hint_budget: None,
+                cascade_top: false,
+            },
+        );
+        store.save(&m).unwrap();
+        let raw = std::fs::read_to_string(store.status_file()).unwrap();
+        assert!(
+            raw.contains("\"turn_cap_continuation\""),
+            "phase must serialize as snake_case: {raw}"
+        );
+        assert_eq!(
+            store.load()["A"].phase,
+            Some(AttemptPhase::TurnCapContinuation)
+        );
+        assert_eq!(
+            resume_action(store.load()["A"].phase),
+            ResumeAction::RerunAgent
+        );
+        // Merge-conflict auto-retry (spec: worktree/merge-conflict-auto-
+        // retry): a crash inside the retry resumes at the gate on the
+        // rebased branch — the agent is never re-invoked.
+        assert_eq!(
+            resume_action(Some(AttemptPhase::MergeRetry)),
+            ResumeAction::RerunGate
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -633,6 +783,7 @@ mod tests {
                 phase: Some(AttemptPhase::AgentDone),
                 attempt_started_ts: None,
                 attempt_worker: None,
+                dispatched_attempt: None,
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
@@ -645,6 +796,33 @@ mod tests {
             "phase must serialize as snake_case: {raw}"
         );
         assert_eq!(store.load()["A"].phase, Some(AttemptPhase::AgentDone));
+
+        // The merge-retry phase (spec: worktree/merge-conflict-auto-retry)
+        // serializes to the exact `merge_retry` string the spec's receipt
+        // contract names.
+        let mut m = HashMap::new();
+        m.insert(
+            "B".to_string(),
+            TaskStatus {
+                state: TaskState::Running,
+                attempts: 1,
+                last_error: None,
+                phase: Some(AttemptPhase::MergeRetry),
+                attempt_started_ts: None,
+                attempt_worker: None,
+                dispatched_attempt: None,
+                hint: None,
+                hint_budget: None,
+                cascade_top: false,
+            },
+        );
+        store.save(&m).unwrap();
+        let raw = std::fs::read_to_string(store.status_file()).unwrap();
+        assert!(
+            raw.contains("\"merge_retry\""),
+            "merge_retry phase must serialize as snake_case: {raw}"
+        );
+        assert_eq!(store.load()["B"].phase, Some(AttemptPhase::MergeRetry));
 
         // Legacy state file (written before the journal existed) has no
         // `phase` key — it must still load, as None (= RerunAgent).

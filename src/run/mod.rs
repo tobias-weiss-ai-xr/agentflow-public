@@ -1,6 +1,11 @@
 //! Run: the dispatch loop (poll → reap → dispatch) and query commands used
 //! by the CLI (spec: cli, scheduling, state).
 
+use std::path::Path;
+
+use crate::config::{Config, Settings};
+use crate::worktree;
+
 /// The `worker` recorded on a receipt when the worker genuinely is not
 /// knowable. The startup heal writes it for an attempt that a killed
 /// orchestrator left `running`: the task state does not persist which worker
@@ -23,11 +28,122 @@ pub use self::dry_run::{clean, dry_run};
 pub use self::r#loop::{
     pick_for_attempt, pick_worker, pool_capacity, run_loop, BackoffState, RunOptions,
 };
+pub use self::recover::reconcile_stale_run;
 pub use self::recover::recover;
 pub use self::results::{attach, results};
 pub use self::status::{status_board, status_json, stop_cmd};
 
 pub(crate) use self::recover::branch_merged_into_head;
+
+// ---------------------------------------------------------------------------
+// Launch preflight (spec: config/launch-preflight)
+// ---------------------------------------------------------------------------
+
+/// Validate the launch environment at `af run` startup, before the campaign
+/// lock is taken, refusing to start on hard errors:
+///
+/// (a) a configured repo's merge target has uncommitted changes (dirty base)
+///     — every repo in `repos.json` plus the default repo. Relaxable per run
+///     with `--allow-dirty-base`: the condition then logs a warning and
+///     dispatch parks on merge as today (the loop's existing parking guards
+///     the merge);
+/// (b) a task references a repo name absent from `repos.json` while no
+///     default repo can serve it (multi-repo mode: the fallback to the
+///     default repo would silently run the task inside the wrong repository);
+/// (c) `AF_STATE_DIR` / `AF_REPO_DIR` resolved to a relative path.
+///
+/// Runs before the campaign lock and SHALL NOT mutate state (no lock file,
+/// no directory creation, no writes of any kind). Returns `Err(reason)` on
+/// the first hard error; the reason names the offending repo/path/task.
+pub fn preflight(cfg: &Config, st: &Settings, allow_dirty: bool) -> Result<(), String> {
+    // (c) A relative state dir breaks receipts/worktrees once `af` changes
+    // working directory. Every default resolution yields an absolute path, so
+    // a relative `st.state_dir` here means the operator pinned AF_STATE_DIR
+    // to a relative path.
+    if !st.state_dir.is_absolute() {
+        return Err(format!(
+            "AF_STATE_DIR must be an absolute path (got '{}'); a relative state \
+             dir breaks state lookup once af changes directory",
+            st.state_dir.display()
+        ));
+    }
+    // AF_REPO_DIR defaults to `.` (unset = the cwd), which is a legitimate
+    // relative default; any OTHER relative value is an explicit override to a
+    // path that breaks worktree creation once af changes directory.
+    if !st.repo_dir.is_absolute() && st.repo_dir != Path::new(".") {
+        return Err(format!(
+            "AF_REPO_DIR must be an absolute path (got '{}'); a relative repo \
+             dir breaks worktree creation once af changes directory",
+            st.repo_dir.display()
+        ));
+    }
+
+    // (b) Missing repo mapping — refuse BEFORE any worktree is created. In
+    // multi-repo mode (repos.json present) a task naming a repo absent from
+    // the map would silently fall back to the default repo and run the task
+    // inside the wrong repository (the incident that once created six
+    // worktrees inside the agentflow repo itself). Single-repo mode (no
+    // repos.json) keeps the ADR-4 warning-and-fall-back behavior, because the
+    // default repo is by definition the one repo that serves every task.
+    if !cfg.repos.is_empty() {
+        for t in &cfg.tasks {
+            // `""` and `"main"` are the canonical default-repo names and are
+            // always served by the default repo (same rule as
+            // `Config::repo_warnings`).
+            if !t.repo.is_empty() && t.repo != "main" && !cfg.repos.contains_key(&t.repo) {
+                let known = cfg.repos.keys().cloned().collect::<Vec<_>>().join(", ");
+                return Err(format!(
+                    "task '{}' references repo '{}' which is absent from repos.json \
+                     (known repos: {}); add it to repos.json or fix the task's repo field",
+                    t.id,
+                    t.repo,
+                    if known.is_empty() { "(none)" } else { &known }
+                ));
+            }
+        }
+    }
+
+    // (a) Dirty merge targets: every repo in repos.json plus the default repo.
+    // Deduplicate by path so a repos.json entry that equals the default repo
+    // is checked once. An UNREADABLE status (repo dir missing, or not a git
+    // repo) is NOT a launch blocker: the dispatch loop already fails those
+    // attempts cleanly, and `af run` in a dir that is not yet a worktree must
+    // keep working — only a genuinely dirty checkout blocks launch.
+    let mut checked: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for (name, path) in &cfg.repos {
+        checked.push((format!("repo '{name}'"), path.clone()));
+    }
+    checked.push(("default repo".to_string(), st.repo_dir.clone()));
+    let mut seen: Vec<std::path::PathBuf> = Vec::new();
+    for (label, dir) in checked {
+        if seen.iter().any(|s| s == &dir) {
+            continue;
+        }
+        seen.push(dir.clone());
+        match worktree::first_dirty_path(&dir) {
+            Ok(Some(p)) => {
+                if allow_dirty {
+                    eprintln!(
+                        "warning: {label} {} has uncommitted changes ({p}); \
+                         --allow-dirty-base: dispatch will park until it is clean",
+                        dir.display()
+                    );
+                } else {
+                    return Err(format!(
+                        "{label} {} has uncommitted changes ({p}); \
+                         commit or stash them (or pass --allow-dirty-base)",
+                        dir.display()
+                    ));
+                }
+            }
+            Ok(None) => {}
+            // Unreadable status: not a launch blocker (see function doc).
+            Err(_) => {}
+        }
+    }
+
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {
@@ -36,12 +152,14 @@ mod tests {
         basis_line, basis_of, cost, mean_duration_cell, measured_task_cell, measured_worker_cell,
         parse_since, task_cost_cell, waste_cause, worker_cost_cell, CostFilter,
     };
+    use super::preflight;
     use super::r#loop::{
         backoff_secs, cascade_worker, gate_fingerprint, hot_reload, pick_for_attempt,
         pool_capacity, repeated_gate_defect, PidFile,
     };
     use super::recover::{
         branch_exists, heal_stale_attempt, mark_resumed_failure, merge_commit_in_base,
+        reconcile_stale_run,
     };
     use super::status::{board_of, status_board, status_json, stop_cmd};
     use crate::config::{Config, Settings, Task, TaskState, WorkerDefaults};
@@ -202,6 +320,7 @@ mod tests {
             phase,
             attempt_started_ts: None,
             attempt_worker: None,
+            dispatched_attempt: None,
             hint: None,
             hint_budget: None,
             cascade_top: false,
@@ -280,6 +399,7 @@ mod tests {
                 phase: None,
                 attempt_started_ts: None,
                 attempt_worker: None,
+                dispatched_attempt: None,
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
@@ -294,6 +414,7 @@ mod tests {
                 phase: None,
                 attempt_started_ts: None,
                 attempt_worker: None,
+                dispatched_attempt: None,
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
@@ -339,6 +460,7 @@ mod tests {
                 phase: None,
                 attempt_started_ts: None,
                 attempt_worker: None,
+                dispatched_attempt: None,
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
@@ -436,6 +558,236 @@ mod tests {
             "no failed receipt for B → null"
         );
 
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // --- stale-run reconciliation (spec: state/stale-run-reconciliation) ---
+
+    /// A pid that no process on any real host can own → a DEAD orchestrator.
+    const DEAD_PID: i32 = i32::MAX;
+
+    /// Seed a state dir with one `running` task plus the given `af.pid`
+    /// contents (written as-is; `None` writes no pid file).
+    fn seed_running_with_pid(state_dir: &Path, pid: Option<&str>) -> HashMap<String, TaskStatus> {
+        let mut status = HashMap::new();
+        status.insert(
+            "T".into(),
+            TaskStatus {
+                state: TaskState::Running,
+                attempts: 1,
+                // The interrupted attempt was already counted at dispatch
+                // (r17-attempt-counted-at-dispatch): the heal must take the
+                // marker, not re-count the attempt.
+                dispatched_attempt: Some(1),
+                ..running(1, None)
+            },
+        );
+        Store::new(state_dir.to_path_buf()).save(&status).unwrap();
+        if let Some(p) = pid {
+            std::fs::write(state_dir.join("af.pid"), p).unwrap();
+        }
+        status
+    }
+
+    // spec: state/stale-run-reconciliation#dead-pid-reconciles-running-tasks
+    #[test]
+    fn reconcile_stale_run_heals_running_tasks_when_pid_is_dead() {
+        let base = unique_base("reconcile-dead");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        let _ = seed_running_with_pid(&st.state_dir, Some(&format!("{DEAD_PID}\n")));
+
+        let reconciled = reconcile_stale_run(&cfg, &st, 4);
+        assert_eq!(reconciled, 1, "one running task reconciled");
+
+        // The task is re-dispatched (Ready, budget allowing), never `running`.
+        let persisted = Store::new(st.state_dir.clone()).load();
+        assert_eq!(
+            persisted["T"].state,
+            TaskState::Ready,
+            "dead-pid running task rewound to Ready for a fresh attempt"
+        );
+        assert_eq!(persisted["T"].phase, None);
+        assert_eq!(
+            persisted["T"].attempts, 1,
+            "the already-counted interrupted attempt is not re-counted"
+        );
+        assert!(
+            st.state_dir.join("af.pid").is_file(),
+            "reconciliation must not delete the pid file itself"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: state/stale-run-reconciliation#dead-pid-reconciles-running-tasks
+    #[test]
+    fn reconcile_stale_run_marks_failed_when_budget_is_exhausted() {
+        let base = unique_base("reconcile-dead-budget");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        let mut status = HashMap::new();
+        status.insert(
+            "T".into(),
+            TaskStatus {
+                state: TaskState::Running,
+                attempts: 3,
+                dispatched_attempt: Some(3),
+                ..running(3, None)
+            },
+        );
+        Store::new(st.state_dir.clone()).save(&status).unwrap();
+        std::fs::write(st.state_dir.join("af.pid"), format!("{DEAD_PID}\n")).unwrap();
+
+        // max_attempts 3, already 3 counted started attempts → exhausted.
+        let reconciled = reconcile_stale_run(&cfg, &st, 3);
+        assert_eq!(reconciled, 1, "one running task reconciled");
+        let persisted = Store::new(st.state_dir.clone()).load();
+        assert_eq!(
+            persisted["T"].state,
+            TaskState::Failed,
+            "budget-exhausted dead-pid task is marked failed, never left running"
+        );
+        assert!(
+            persisted["T"]
+                .last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("interrupted"),
+            "failed task carries the interrupted error: {:?}",
+            persisted["T"].last_error
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: state/stale-run-reconciliation#live-pid-reconciles-nothing
+    #[test]
+    fn reconcile_stale_run_reconciles_nothing_when_pid_is_live() {
+        let base = unique_base("reconcile-live");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        // Our own pid is alive: another orchestrator owns the state.
+        let _ = seed_running_with_pid(&st.state_dir, Some(&format!("{}\n", std::process::id())));
+
+        let reconciled = reconcile_stale_run(&cfg, &st, 4);
+        assert_eq!(reconciled, 0, "a live pid reconciles nothing");
+        let persisted = Store::new(st.state_dir.clone()).load();
+        assert_eq!(
+            persisted["T"].state,
+            TaskState::Running,
+            "a live orchestrator's running task is left untouched"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: state/stale-run-reconciliation#absent-or-unreadable-pid-file-keeps-todays-behavior
+    #[test]
+    fn reconcile_stale_run_is_a_noop_when_pid_file_is_absent_or_garbage() {
+        // Absent: today's behavior = run_loop's own startup self-heal runs,
+        // this reconciliation must NOT touch a running task first (it would
+        // clobber run_loop's archived-branch reuse on resume).
+        let base = unique_base("reconcile-absent");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        let _ = seed_running_with_pid(&st.state_dir, None);
+        let reconciled = reconcile_stale_run(&cfg, &st, 4);
+        assert_eq!(reconciled, 0, "absent pid file reconciles nothing");
+        let persisted = Store::new(st.state_dir.clone()).load();
+        assert_eq!(
+            persisted["T"].state,
+            TaskState::Running,
+            "absent pid: running task left for run_loop's own self-heal"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Garbage pid content is equally today's behavior.
+        let base = unique_base("reconcile-garbage");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        let _ = seed_running_with_pid(&st.state_dir, Some("not-a-pid\n"));
+        let reconciled = reconcile_stale_run(&cfg, &st, 4);
+        assert_eq!(reconciled, 0, "garbage pid file reconciles nothing");
+        let persisted = Store::new(st.state_dir.clone()).load();
+        assert_eq!(persisted["T"].state, TaskState::Running);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: state/stale-run-reconciliation#status-warns-on-dead-orchestrator
+    #[test]
+    fn status_board_warns_on_a_dead_orchestrator_with_running_tasks() {
+        let base = unique_base("status-warn");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T"), task("U")]);
+        let _ = seed_running_with_pid(&st.state_dir, Some(&format!("{DEAD_PID}\n")));
+
+        let out = status_board(&cfg, &st);
+        assert!(
+            out.contains(&format!(
+                "warning: orchestrator pid {DEAD_PID} is dead; 1 task(s) stuck in running"
+            )),
+            "status warns on a dead orchestrator: {out}"
+        );
+        // The board is still rendered and exit stays 0 (status_board prints).
+        assert!(out.contains("T"), "board still shown: {out}");
+        // Status only observes: the running task is NOT mutated by `af status`.
+        let persisted = Store::new(st.state_dir.clone()).load();
+        assert_eq!(persisted["T"].state, TaskState::Running);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: state/stale-run-reconciliation#status-warns-on-dead-orchestrator
+    // spec: state/stale-run-reconciliation#live-pid-reconciles-nothing
+    #[test]
+    fn status_board_does_not_warn_for_live_or_absent_pid() {
+        // Live pid + running task → no warning.
+        let base = unique_base("status-no-warn-live");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        let _ = seed_running_with_pid(&st.state_dir, Some(&format!("{}\n", std::process::id())));
+        let out = status_board(&cfg, &st);
+        assert!(!out.contains("is dead"), "live pid must not warn: {out}");
+        let _ = std::fs::remove_dir_all(&base);
+
+        // Absent pid + running task → no warning (today's behavior).
+        let base = unique_base("status-no-warn-absent");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        let _ = seed_running_with_pid(&st.state_dir, None);
+        let out = status_board(&cfg, &st);
+        assert!(!out.contains("is dead"), "absent pid must not warn: {out}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: state/stale-run-reconciliation#status-warns-on-dead-orchestrator
+    #[test]
+    fn status_json_reports_orchestrator_liveness() {
+        let base = unique_base("status-json-live");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        let _ = seed_running_with_pid(&st.state_dir, Some(&format!("{}\n", std::process::id())));
+        let v: serde_json::Value =
+            serde_json::from_str(&status_json(&cfg, &st)).expect("valid JSON");
+        assert_eq!(v["orchestrator"]["alive"], true, "our pid is alive");
+        assert_eq!(v["orchestrator"]["pid"], std::process::id() as i64);
+        let _ = std::fs::remove_dir_all(&base);
+
+        let base = unique_base("status-json-dead");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        let _ = seed_running_with_pid(&st.state_dir, Some(&format!("{DEAD_PID}\n")));
+        let v: serde_json::Value =
+            serde_json::from_str(&status_json(&cfg, &st)).expect("valid JSON");
+        assert_eq!(v["orchestrator"]["alive"], false, "dead pid is not alive");
+        assert_eq!(v["orchestrator"]["pid"], DEAD_PID as i64);
+        let _ = std::fs::remove_dir_all(&base);
+
+        let base = unique_base("status-json-absent");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("T")]);
+        let _ = seed_running_with_pid(&st.state_dir, None);
+        let v: serde_json::Value =
+            serde_json::from_str(&status_json(&cfg, &st)).expect("valid JSON");
+        assert_eq!(v["orchestrator"]["alive"], false);
+        assert!(v["orchestrator"]["pid"].is_null());
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -539,6 +891,80 @@ mod tests {
             status["B"].state,
             TaskState::Failed,
             "converges to Failed at the budget, not an infinite re-buy"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// r17-attempt-counted-at-dispatch: dispatch is the writer of the count
+    /// for the attempt it started — a running entry carries the number in
+    /// `dispatched_attempt`. The heal then only consumes the marker; the
+    /// fallback increment stays for a state that predates the bookkeeping (or
+    /// crashed before dispatch's save), so an upgrade never hands a crashed
+    /// attempt a free retry.
+    #[test]
+    fn the_heal_counts_only_an_attempt_its_dispatch_did_not() {
+        let base = unique_base("heal-dispatch-counted");
+        let st = settings(base.clone());
+        let cfg = cfg_with(vec![task("A"), task("B")]);
+
+        // A: running exactly as dispatch persists it now — attempt 2 counted,
+        // marker present. Budget 3: one slot remains, so it rewinds to Ready
+        // at 2 (not 3), and the marker is consumed with the dead attempt.
+        let mut status = HashMap::new();
+        let mut counted = running(2, Some(AttemptPhase::Spawned));
+        counted.dispatched_attempt = Some(2);
+        status.insert("A".into(), counted);
+        // B: the same position in a state that never carried the marker.
+        status.insert("B".into(), running(1, Some(AttemptPhase::Spawned)));
+
+        heal_stale_attempt(&cfg, &st, &mut status, "A", 3);
+        heal_stale_attempt(&cfg, &st, &mut status, "B", 3);
+
+        assert_eq!(
+            status["A"].attempts, 2,
+            "the dispatch-counted attempt is not counted a second time"
+        );
+        assert_eq!(status["A"].state, TaskState::Ready, "budget remains");
+        assert_eq!(
+            status["A"].dispatched_attempt, None,
+            "the heal consumed the journal entry"
+        );
+        assert_eq!(
+            status["B"].attempts, 2,
+            "an unmarked running attempt is still counted here"
+        );
+
+        // Convergence with dispatch-time counting: every started attempt is
+        // counted by its dispatch, so repeated crashes walk the budget up one
+        // per attempt and land on Failed at the ceiling — a crash loop still
+        // cannot re-buy the agent forever.
+        let mut status = HashMap::new();
+        for expected in [1u32, 2] {
+            let mut s = running(expected, Some(AttemptPhase::Spawned));
+            s.dispatched_attempt = Some(expected);
+            status.insert("A".into(), s);
+            heal_stale_attempt(&cfg, &st, &mut status, "A", 3);
+            assert_eq!(
+                status["A"].attempts, expected,
+                "one counted attempt per started attempt"
+            );
+            assert_eq!(status["A"].state, TaskState::Ready, "budget remains");
+        }
+        let mut s = running(3, Some(AttemptPhase::Spawned));
+        s.dispatched_attempt = Some(3);
+        status.insert("A".into(), s);
+        heal_stale_attempt(&cfg, &st, &mut status, "A", 3);
+        assert_eq!(status["A"].attempts, 3);
+        assert_eq!(
+            status["A"].state,
+            TaskState::Failed,
+            "the crash loop converges at the budget"
+        );
+        let err = status["A"].last_error.as_deref().unwrap_or_default();
+        assert!(
+            err.contains("interrupted") && err.contains("exhausted"),
+            "the error names the interrupted budget: {err}"
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -2195,5 +2621,186 @@ mod tests {
             wname(cascade_worker(&cfg2, &t, 2, &busy)),
             Some("pro".to_string())
         );
+    }
+
+    // --- launch preflight (spec: config/launch-preflight) -------------------
+
+    fn preflight_settings(repo_dir: PathBuf) -> Settings {
+        let mut st = settings(repo_dir.join("state"));
+        st.repo_dir = repo_dir;
+        st
+    }
+
+    fn preflight_task(id: &str, repo: &str) -> Task {
+        Task {
+            id: id.to_string(),
+            repo: repo.to_string(),
+            ..Default::default()
+        }
+    }
+
+    // spec: config/launch-preflight
+    #[test]
+    fn preflight_clean_launch_passes() {
+        let repo = scratch_repo();
+        let st = preflight_settings(repo.clone());
+        assert!(preflight(&Config::default(), &st, false).is_ok());
+        cleanup(&repo);
+    }
+
+    // spec: config/launch-preflight#dirty-base-blocks-launch
+    #[test]
+    fn preflight_dirty_default_repo_blocks_launch_naming_repo_and_path() {
+        let repo = scratch_repo();
+        std::fs::write(repo.join("notes.txt"), "operator wip\n").unwrap();
+        let st = preflight_settings(repo.clone());
+        let err = preflight(&Config::default(), &st, false).unwrap_err();
+        assert!(
+            err.contains("uncommitted changes"),
+            "names the condition: {err}"
+        );
+        assert!(err.contains("notes.txt"), "names the dirty path: {err}");
+        cleanup(&repo);
+    }
+
+    // spec: config/launch-preflight#dirty-base-blocks-launch
+    #[test]
+    fn preflight_dirty_repos_json_entry_blocks_launch() {
+        let main_repo = scratch_repo();
+        let aux = scratch_repo();
+        std::fs::write(aux.join("wip.txt"), "dirty\n").unwrap();
+        let mut cfg = Config::default();
+        cfg.repos.insert("main".to_string(), main_repo.clone());
+        cfg.repos.insert("aux".to_string(), aux.clone());
+        let st = preflight_settings(main_repo.clone());
+        let err = preflight(&cfg, &st, false).unwrap_err();
+        assert!(
+            err.contains("repo 'aux'"),
+            "names the configured repo: {err}"
+        );
+        assert!(err.contains("wip.txt"), "names the dirty path: {err}");
+        cleanup(&main_repo);
+        cleanup(&aux);
+    }
+
+    // spec: config/launch-preflight#allow-dirty-base-downgrades-to-warning
+    #[test]
+    fn preflight_allow_dirty_base_downgrades_to_warning_and_proceeds() {
+        let repo = scratch_repo();
+        std::fs::write(repo.join("notes.txt"), "operator wip\n").unwrap();
+        let st = preflight_settings(repo.clone());
+        // With --allow-dirty-base the preflight proceeds (the loop's parking
+        // guards the merge as today) — and still mutates nothing.
+        assert!(preflight(&Config::default(), &st, true).is_ok());
+        cleanup(&repo);
+    }
+
+    // spec: config/launch-preflight#missing-repos-mapping-blocks-launch
+    #[test]
+    fn preflight_missing_repos_mapping_blocks_launch_naming_task_and_repo() {
+        let repo = scratch_repo();
+        let mut cfg = Config::default();
+        // repos.json is present (multi-repo mode) but has no "article" entry.
+        cfg.repos.insert("main".to_string(), repo.clone());
+        cfg.tasks.push(preflight_task("A", "article"));
+        let st = preflight_settings(repo.clone());
+        let err = preflight(&cfg, &st, false).unwrap_err();
+        assert!(err.contains("task 'A'"), "names the task: {err}");
+        assert!(err.contains("article"), "names the missing repo: {err}");
+        cleanup(&repo);
+    }
+
+    // spec: config/launch-preflight
+    #[test]
+    fn preflight_single_repo_mode_unknown_repo_still_allowed() {
+        // No repos.json (empty map) = single-repo mode: the default repo
+        // serves every task, so an unknown name warns and falls back instead
+        // of blocking launch (ADR-4 corpus compatibility).
+        let repo = scratch_repo();
+        let mut cfg = Config::default();
+        cfg.tasks.push(preflight_task("A", "article"));
+        let st = preflight_settings(repo.clone());
+        assert!(preflight(&cfg, &st, false).is_ok());
+        cleanup(&repo);
+    }
+
+    // spec: config/launch-preflight#relative-state-dir-blocks-launch
+    #[test]
+    fn preflight_relative_state_dir_blocks_launch() {
+        let repo = scratch_repo();
+        let st = Settings {
+            repo_dir: repo.clone(),
+            state_dir: PathBuf::from("state-rel"),
+            ..Settings::default()
+        };
+        let err = preflight(&Config::default(), &st, false).unwrap_err();
+        assert!(
+            err.contains("AF_STATE_DIR") && err.contains("absolute"),
+            "explains the AF_STATE_DIR requirement: {err}"
+        );
+        cleanup(&repo);
+    }
+
+    // spec: config/launch-preflight
+    #[test]
+    fn preflight_relative_repo_dir_blocks_launch() {
+        let base = unique_base("preflight-relrepo");
+        let st = Settings {
+            repo_dir: PathBuf::from("repo-rel"),
+            state_dir: base.join("state"),
+            ..Settings::default()
+        };
+        let err = preflight(&Config::default(), &st, false).unwrap_err();
+        assert!(
+            err.contains("AF_REPO_DIR") && err.contains("absolute"),
+            "explains the AF_REPO_DIR requirement: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: config/launch-preflight
+    #[test]
+    fn preflight_failed_preflight_leaves_state_dir_untouched() {
+        let repo = scratch_repo();
+        let base = repo.parent().unwrap().to_path_buf();
+        let state_dir = base.join("state");
+        // The state dir must not even EXIST yet — and must not be created.
+        assert!(!state_dir.exists());
+        std::fs::write(repo.join("notes.txt"), "operator wip\n").unwrap();
+        let mut st = settings(state_dir.clone());
+        st.repo_dir = repo.clone();
+        let err = preflight(&Config::default(), &st, false).unwrap_err();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert!(
+            !state_dir.exists(),
+            "a failed preflight must not create or touch the state dir"
+        );
+        // No pid/lock files anywhere in the parent either.
+        let entries = std::fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries,
+            vec![std::ffi::OsString::from("repo")],
+            "only the scratch repo exists; preflight created nothing: {entries:?}"
+        );
+        cleanup(&repo);
+    }
+
+    // spec: config/launch-preflight
+    #[test]
+    fn preflight_missing_repo_dir_does_not_block_launch() {
+        // A default repo that is not (yet) a git repo is the attempt's error
+        // to report, not a launch blocker — preflight only blocks on a
+        // genuinely dirty checkout.
+        let base = unique_base("preflight-notrepo");
+        let st = Settings {
+            repo_dir: base.join("repo"),
+            state_dir: base.join("state"),
+            ..Settings::default()
+        };
+        assert!(preflight(&Config::default(), &st, false).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

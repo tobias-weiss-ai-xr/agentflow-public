@@ -305,6 +305,7 @@ fn phase_serializes_snake_case_in_persisted_state() {
             phase: Some(AttemptPhase::AgentDone),
             attempt_started_ts: None,
             attempt_worker: None,
+            dispatched_attempt: None,
             hint: None,
             hint_budget: None,
             cascade_top: false,

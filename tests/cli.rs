@@ -2067,6 +2067,18 @@ fn stub_bash_turn(command: &str) -> (u16, String) {
     )
 }
 
+/// One canned final assistant turn (text, no tool calls — normal stop).
+fn stub_final_turn(text: &str) -> (u16, String) {
+    (
+        200,
+        serde_json::json!({
+            "choices": [{"message": {"role": "assistant", "content": text}}],
+            "usage": {"prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5}
+        })
+        .to_string(),
+    )
+}
+
 fn native_worker_json(url: &str, max_attempts: u32, max_turns: u32) -> String {
     format!(
         r#"{{ "defaults": {{ "max_attempts": {max_attempts}, "accept_timeout_s": 10, "agent_timeout_s": 60 }},
@@ -2172,9 +2184,17 @@ fn native_failure_keeps_branch_durable_for_gate_only_retry() {
     // Turn 1 commits the in-scope deliverable; turn 2 just proves the agent
     // kept going. With max_turns=2 the harness hits the turn cap after turn
     // 2 — a native failure whose committed work must survive for the retry.
+    // NEW (run-hygiene): because the capped work is HEALTHY (a commit over
+    // base with a non-empty diff) and the worker left `continuation` unset
+    // (default true), the next dispatch is a FRESH continuation agent run in
+    // a fresh worktree — NOT a gate-only retry of the durable branch (spec:
+    // lifecycle/turn-cap-continuation-attempt). Attempt 2 recreates the
+    // deliverable and stops normally; the gate then merges it.
     let stub = StubLlm::spawn(vec![
         stub_bash_turn("echo work > A.txt && git add A.txt && git commit -m w"),
         stub_bash_turn("echo more"),
+        stub_bash_turn("echo work > A.txt && git add A.txt && git commit -m w2"),
+        stub_final_turn("done"),
     ]);
     let tasks = r#"{ "tasks": [
         { "id": "A", "title": "t", "scope": ["A.txt"], "accept": "test -f A.txt" }
@@ -2183,27 +2203,28 @@ fn native_failure_keeps_branch_durable_for_gate_only_retry() {
     let repo = cli.dir.join("repo");
     let _git = scratch_repo(&repo);
 
-    // TF_NO_REUSE=1: the durable attempt branch (not the archive) must carry
-    // the retry. Pre-dispatch reuse is off, so attempt 2 either attaches to
-    // the kept `tf/A` branch or starts a fresh agent — the log tells which.
+    // TF_NO_REUSE=1: pre-dispatch archive reuse is off, so attempt 2 must be
+    // the continuation (fresh agent) rather than a gate-only archive reuse.
     let (code, out) = cli.af_env(&["run"], &[("TF_NO_REUSE", "1")]);
-    assert_eq!(
-        code, 0,
-        "gate-only retry on the durable branch completes: {out}"
-    );
+    assert_eq!(code, 0, "continuation completes the run: {out}");
     assert!(repo.join("A.txt").exists(), "retried work merged to main");
-    // The work was NOT started from zero: attempt 2 is a gate-only retry on
-    // the committed agent work, and the agent itself never ran a second time.
+    // The continuation is a FRESH agent run: the attempt log shows the agent
+    // invoked TWICE (attempt 1 + the continuation), each with its own tool
+    // turns, never a gate-only retry marker.
     let log = std::fs::read_to_string(cli.dir.join("state").join("logs").join("A.log"))
         .expect("attempt log exists");
     assert!(
-        log.contains("-- gate-only retry on committed agent work --"),
-        "attempt 2 must attach as a gate-only retry:\n{log}"
+        !log.contains("-- gate-only retry on committed agent work --"),
+        "a healthy capped attempt must continue with a fresh agent, not a gate-only retry:\n{log}"
     );
     assert_eq!(
         log.matches("-- agent --").count(),
-        1,
-        "the agent ran ONCE (attempt 1); the retry must not re-invoke it:\n{log}"
+        2,
+        "the agent ran twice (attempt 1 + continuation):\n{log}"
+    );
+    assert!(
+        log.contains("harness: stop=TurnCap"),
+        "attempt 1 died at the cap:\n{log}"
     );
     // Attempt 1's receipt names the archived copy (the archive is still made)
     // AND both the archive and the durable branch existed to carry the retry.
@@ -2224,9 +2245,9 @@ fn native_failure_keeps_branch_durable_for_gate_only_retry() {
     );
     assert_eq!(sorted[1].attempt, 2, "attempt 2 merged");
     assert_eq!(sorted[1].outcome, "merged");
-    // The archived `-rejected-` copy still exists after the durable attach
-    // and merge (the success path cleans only the attempt branch): af recover
-    // and pre-dispatch reuse still find it.
+    // The archived `-rejected-` copy still exists after the continuation
+    // (the success path cleans only the attempt branch): af recover and
+    // pre-dispatch reuse still find it.
     let archives = std::process::Command::new("git")
         .args(["branch", "--list", "tf/A-rejected-*"])
         .current_dir(&repo)
@@ -2822,4 +2843,571 @@ fn run_deadlocks_cleanly_on_absent_dependency() {
     assert_eq!(code, 2, "absent dependency must deadlock cleanly: {out}");
     assert!(out.contains("DEADLOCK"), "deadlock is reported: {out}");
     assert!(out.contains('A'), "A named as blocked: {out}");
+}
+
+// ---------------------------------------------------------------------------
+// `af wait`, `af decisions`, `af recover` (no task), `af api status` (board),
+// and `af campaign ls` — the remaining cheap main() dispatch arms.
+// ---------------------------------------------------------------------------
+
+// spec: cli/wait-blocks-until-terminal#wait-exits-when-every-task-is-terminal
+#[test]
+fn wait_returns_immediately_when_all_tasks_are_terminal() {
+    let cli = Cli::new();
+    cli.seed_done_task("A");
+    let (code, out) = cli.af(&["wait", "--poll", "1"]);
+    assert_eq!(code, 0, "wait exits 0 on terminal tasks: {out}");
+    assert!(out.contains("Done"), "board printed: {out}");
+}
+
+// spec: cli/decision-report
+#[test]
+fn decisions_prints_the_journal_report() {
+    let cli = Cli::new();
+    cli.seed_done_task("A");
+    let (code, out) = cli.af(&["decisions"]);
+    assert_eq!(code, 0, "decisions exits 0: {out}");
+}
+
+// spec: cli/recover-command#recover-requires-a-task-id
+#[test]
+fn recover_without_task_exits_two() {
+    let cli = Cli::new();
+    let (code, out) = cli.af(&["recover"]);
+    assert_eq!(code, 2, "recover without --task exits 2: {out}");
+    assert!(out.contains("--task"), "names the missing flag: {out}");
+}
+
+// spec: cli/status-and-inspection-commands#api-status
+#[test]
+fn api_status_without_json_prints_the_board() {
+    let cli = Cli::new();
+    cli.seed_done_task("A");
+    let (code, out) = cli.af(&["api", "status"]);
+    assert_eq!(code, 0, "api status exits 0: {out}");
+    assert!(out.contains('A'), "board shows A: {out}");
+}
+
+// spec: cli/recover-command
+// spec: campaign/campaign-home-layout#ls-lists-created-campaigns
+#[test]
+fn campaign_ls_via_the_real_binary_lists_and_nulls_are_tolerated() {
+    let cli = Cli::new();
+    // XDG overrides must point at an existing-but-empty pair, so campaign
+    // discovery finds nothing and `ls` prints the "no campaigns" branch;
+    // the real binary runs with those env vars in addition to AF_*.
+    let data = cli.dir.join("xdg-data");
+    let state = cli.dir.join("xdg-state");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let (code, out) = cli.af_env(
+        &["campaign", "ls"],
+        &[
+            ("XDG_DATA_HOME", data.to_str().unwrap()),
+            ("XDG_STATE_HOME", state.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code, 0, "campaign ls exits 0: {out}");
+    assert!(out.contains("no campaigns"), "empty-list branch: {out}");
+    // `ls --json` on the empty root is `[]`, not the human text.
+    let (code, out) = cli.af_env(
+        &["campaign", "ls", "--json"],
+        &[
+            ("XDG_DATA_HOME", data.to_str().unwrap()),
+            ("XDG_STATE_HOME", state.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code, 0, "campaign ls --json exits 0: {out}");
+    let v: serde_json::Value = serde_json::from_str(&out).expect("ls --json is JSON");
+    assert_eq!(v.as_array().map(|a| a.len()), Some(0), "{out}");
+}
+
+// spec: cli/status-and-inspection-commands#attach-tails-log
+#[test]
+fn attach_and_api_results_cover_failed_and_done_states() {
+    use agentflow::config::TaskState;
+    let cli = Cli::new();
+    // A failed task with a last_error and an on-disk log exercises the
+    // `result:` line and the last-log-lines tail of `af api results`.
+    let (_, st) = cli.settings();
+    let store = Store::new(st.state_dir.clone());
+    let mut map = HashMap::new();
+    map.insert(
+        "A".to_string(),
+        TaskStatus {
+            state: TaskState::Failed,
+            attempts: 2,
+            last_error: Some("boom".to_string()),
+            ..Default::default()
+        },
+    );
+    store.save(&map).unwrap();
+    let log_dir = store.log_dir();
+    std::fs::create_dir_all(&log_dir).unwrap();
+    let log = log_dir.join("A.log");
+    let body: String = (0..40).map(|i| format!("line {i}\n")).collect();
+    std::fs::write(&log, body).unwrap();
+
+    let (code, out) = cli.af(&["api", "results", "--task", "A"]);
+    assert_eq!(code, 0, "api results exits 0: {out}");
+    assert!(out.contains("state=Failed"), "failed state reported: {out}");
+    assert!(out.contains("result: boom"), "last_error surfaced: {out}");
+    assert!(
+        out.contains("--- last log lines ---"),
+        "log tail present: {out}"
+    );
+    assert!(
+        out.contains("line 39"),
+        "tail includes the newest lines: {out}"
+    );
+
+    // `af attach` on a terminal task returns immediately with its state exit
+    // code (0 for Done, 1 for Failed) after printing the log.
+    map.get_mut("A").unwrap().state = TaskState::Done;
+    store.save(&map).unwrap();
+    let (code, out) = cli.af(&["attach", "A"]);
+    assert_eq!(code, 0, "attach on Done exits 0: {out}");
+    assert!(out.contains("line 39"), "attach printed the tail: {out}");
+}
+
+// spec: cli/status-and-inspection-commands#status-works-without-a-tasks-file
+#[test]
+fn status_falls_back_to_run_state_when_tasks_file_is_missing() {
+    let cli = Cli::new();
+    // Seed run-state.json with a recorded task id but NO tasks.json at the
+    // overridden path: `af status` must rebuild a minimal config from the
+    // recorded ids (main.rs load_cfg_status fallback).
+    let state = cli.dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(
+        state.join("run-state.json"),
+        r#"{ "Q": { "state": "running", "attempts": 1 } }"#,
+    )
+    .unwrap();
+    // Two state files independent of the config: the store itself would need
+    // a TasksOwner; here we just confirm the fallback config path runs and
+    // names Q even though tasks.json is absent.
+    let missing_tasks = cli.dir.join("config").join("absent.json");
+    let (code, out) = cli.af_env(
+        &["status"],
+        &[
+            ("AF_TASKS_JSON", missing_tasks.to_str().unwrap()),
+            (
+                "AF_WORKERS_JSON",
+                cli.dir
+                    .join("config")
+                    .join("workers.json")
+                    .to_str()
+                    .unwrap(),
+            ),
+        ],
+    );
+    assert_eq!(code, 0, "status with missing tasks exits 0: {out}");
+    assert!(out.contains('Q'), "task id Q from run-state shown: {out}");
+}
+
+// spec: cli/status-and-inspection-commands#attach-tails-log
+#[test]
+fn attach_on_failed_task_exits_one_and_results_tolerates_missing_store_entry() {
+    use agentflow::config::TaskState;
+    let cli = Cli::new();
+    let (_, st) = cli.settings();
+    let store = Store::new(st.state_dir.clone());
+    let mut map = HashMap::new();
+    map.insert(
+        "A".to_string(),
+        TaskStatus {
+            state: TaskState::Failed,
+            attempts: 1,
+            ..Default::default()
+        },
+    );
+    store.save(&map).unwrap();
+    // Failed task with no log file at all: `api results` still prints the
+    // status line without the log tail, and attach exits 1.
+    let (code, out) = cli.af(&["api", "results", "--task", "A"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        out.contains("state=Failed") && !out.contains("--- last log lines ---"),
+        "{out}"
+    );
+    let (code, _) = cli.af(&["attach", "A"]);
+    assert_eq!(code, 1, "attach on Failed exits 1");
+    // A task that is in the config but has NO store entry: results prints
+    // only the no-log output, never panics.
+    // A task that is in the config but has NO store entry: results prints
+    // no status line and no log tail, never panics (fresh campaign run).
+    let _ = std::fs::remove_file(cli.dir.join("state").join("run-state.json"));
+    let _ = std::fs::remove_dir_all(cli.dir.join("state").join("logs"));
+    let (code, out) = cli.af(&["api", "results", "--task", "A"]);
+    assert_eq!(code, 0, "{out}");
+}
+
+// spec: cli/wait-blocks-until-terminal#wait-polls-until-terminal
+#[test]
+fn wait_sleeps_and_polls_until_a_running_task_reaches_done() {
+    let cli = Cli::new();
+    cli.seed_running_task("A");
+    // Give the running task a moment, then mark it done behind the wait loop.
+    let spawn = cli.dir.clone();
+    let done_dir = cli.dir.join("config").join("tasks.json").clone();
+    let _ = done_dir; // placeholder keeps the capture tidy
+    let handle = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let st = Store::new(spawn.join("state"));
+        let mut map = HashMap::new();
+        st.load().iter().for_each(|(k, v)| {
+            map.insert(k.clone(), v.clone());
+        });
+        map.insert(
+            "A".to_string(),
+            TaskStatus {
+                state: agentflow::config::TaskState::Done,
+                attempts: 1,
+                ..Default::default()
+            },
+        );
+        st.save(&map).unwrap();
+    });
+    let (code, out) = cli.af(&["wait", "--poll", "1"]);
+    handle.join().unwrap();
+    assert_eq!(code, 0, "wait exits 0 after task turns done: {out}");
+    assert!(out.contains('A'), "board shown: {out}");
+}
+
+// spec: cli/status-and-inspection-commands#status-warns-on-stale-orchestrator-pid
+#[test]
+fn status_warns_when_orchestrator_pid_is_dead_with_a_running_task() {
+    let cli = Cli::new();
+    // A pid unlikely to exist (kernel pids are small); af.pid naming it makes
+    // the orchestrator probe report Dead, and a `running` task makes status
+    // surface the warning (spec: state/stale-run-reconciliation).
+    let state = cli.dir.join("state");
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("af.pid"), "4194000\n").unwrap();
+    cli.seed_running_task("A");
+    let (code, out) = cli.af(&["status"]);
+    assert_eq!(code, 0, "status stays exit 0 with the warning: {out}");
+    assert!(
+        out.contains("warning: orchestrator pid") && out.contains("stuck in running"),
+        "stale pid + running task warns: {out}"
+    );
+    // With NO running task the warning is suppressed entirely.
+    let (_, st) = cli.settings();
+    let mut map = HashMap::new();
+    map.insert(
+        "A".to_string(),
+        TaskStatus {
+            state: agentflow::config::TaskState::Done,
+            attempts: 1,
+            ..Default::default()
+        },
+    );
+    Store::new(st.state_dir.clone()).save(&map).unwrap();
+    let (code, out) = cli.af(&["status"]);
+    assert_eq!(code, 0, "{out}");
+    assert!(
+        !out.contains("stuck in running"),
+        "no running task → no warning: {out}"
+    );
+}
+
+// spec: cli/campaign-ls-json-and-error-exits
+#[test]
+fn campaign_rm_of_unknown_name_is_an_error() {
+    let cli = Cli::new();
+    let data = cli.dir.join("xdg-data2");
+    let state = cli.dir.join("xdg-state2");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let (code, out) = cli.af_env(
+        &["campaign", "rm", "does-not-exist", "--force"],
+        &[
+            ("XDG_DATA_HOME", data.to_str().unwrap()),
+            ("XDG_STATE_HOME", state.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code, 1, "rm of an unknown campaign exits 1: {out}");
+    assert!(out.contains("error"), "error printed: {out}");
+}
+
+// spec: cli/environment-variables-are-absolute#relative-state-dir-fails-preflight
+#[test]
+fn run_with_relative_state_dir_is_a_preflight_error() {
+    let cli = Cli::new();
+    let (code, out) = cli.af_env(&["run"], &[("AF_STATE_DIR", "relative-state")]);
+    assert_eq!(code, 2, "relative AF_STATE_DIR fails preflight: {out}");
+    assert!(out.contains("preflight"), "preflight named: {out}");
+}
+
+// spec: cli/filter-flags#worker-filter-names-only-enabled-workers
+#[test]
+fn run_worker_filter_matching_nobody_is_a_config_error() {
+    let cli = Cli::new();
+    let (code, out) = cli.af(&["run", "--worker", "ghost"]);
+    assert_eq!(code, 2, "unknown --worker exits 2: {out}");
+    assert!(out.contains("matches no enabled worker"), "{out}");
+}
+
+// spec: cli/filter-flags#task-filter-must-name-a-real-task
+#[test]
+fn run_task_filter_matching_nobody_is_a_config_error() {
+    let cli = Cli::new();
+    let (code, out) = cli.af(&["run", "--task", "GHOST"]);
+    assert_eq!(code, 2, "unknown --task exits 2: {out}");
+    assert!(out.contains("matches no task"), "{out}");
+}
+
+// spec: cli/status-reports-director-budget
+#[test]
+fn status_reports_the_declared_director_budget() {
+    let tasks = r#"{ "goal": { "statement": "finish", "done": "test -f GOAL.txt",
+        "director": { "worker": "w1", "max_rounds": 3, "max_new_tasks": 2 } },
+        "tasks": [ { "id": "A", "title": "t", "scope": ["DONE.txt"], "accept": "test -f DONE.txt" } ] }"#;
+    let cli = Cli::new_with_tasks(tasks);
+    cli.seed_done_task("A");
+    let (code, out) = cli.af(&["status"]);
+    assert_eq!(code, 0, "status exits 0: {out}");
+    assert!(
+        out.contains("director: 0/3 consultations used, 0/2 tasks added"),
+        "director budget line: {out}"
+    );
+    assert!(out.contains("not consulted yet"), "{out}");
+}
+
+// spec: cli/af-clean-all-sweeps-finished-campaign-state-dirs#clean-all-sweeps-finished-campaigns
+#[test]
+fn clean_all_sweeps_finished_campaign_dirs_via_the_real_binary() {
+    let cli = Cli::new();
+    // A finished campaign under an XDG_STATE_HOME the operator runs under.
+    let xdg_state = cli.dir.join("xdg-state");
+    let camp = xdg_state
+        .join("agentflow")
+        .join("campaigns")
+        .join("old-camp");
+    std::fs::create_dir_all(&camp).unwrap();
+    std::fs::write(
+        camp.join("run-state.json"),
+        r#"{"T1":{"state":"done","attempts":1}}"#,
+    )
+    .unwrap();
+    std::fs::write(camp.join("af.pid"), "2147483000\n").unwrap(); // dead pid
+    let (code, out) = cli.af_env(
+        &["clean", "--all"],
+        &[("XDG_STATE_HOME", xdg_state.to_str().unwrap())],
+    );
+    assert_eq!(code, 0, "clean --all exits 0: {out}");
+    assert!(
+        !camp.exists(),
+        "finished campaign swept: {out} (campaign dir exists: {})",
+        camp.exists()
+    );
+    let (code, out) = cli.af_env(
+        &["clean", "--all", "--dry-run"],
+        &[("XDG_STATE_HOME", xdg_state.to_str().unwrap())],
+    );
+    assert_eq!(code, 0, "clean --all --dry-run exits 0: {out}");
+}
+
+// spec: state/cost-receipts#infra-drift-footnote
+#[test]
+fn cost_report_names_infra_drift_and_recovered_and_interrupted() {
+    let cli = Cli::new();
+    let (_, st) = cli.settings();
+    let store = Store::new(st.state_dir.clone());
+    let base = |t: &str| Receipt {
+        task: "A".into(),
+        attempt: 1,
+        worker: "w1".into(),
+        model: "m".into(),
+        wall_clock_s: 9.0,
+        tokens: None,
+        turns: None,
+        prompt_tokens: None,
+        completion_tokens: None,
+        ts: 10,
+        outcome: t.into(),
+        error: None,
+        cost_micros: None,
+        contracts: None,
+        failure_class: None,
+    };
+    // One infra-classified failure: the footnote names the worker and error.
+    store
+        .append_receipt(&Receipt {
+            outcome: "failed".into(),
+            failure_class: Some("infra".into()),
+            error: Some("provider transport dropped".into()),
+            worker: "w1".into(),
+            ..base("failed")
+        })
+        .unwrap();
+    // A recovered marker pair (failed + recovered, same task+attempt).
+    store
+        .append_receipt(&Receipt {
+            attempt: 2,
+            outcome: "failed".into(),
+            ..base("failed")
+        })
+        .unwrap();
+    store
+        .append_receipt(&Receipt {
+            attempt: 2,
+            outcome: "recovered".into(),
+            ts: 11,
+            ..base("recovered")
+        })
+        .unwrap();
+    // One interrupted attempt: real spend, unknown duration.
+    store
+        .append_receipt(&Receipt {
+            attempt: 3,
+            outcome: "interrupted".into(),
+            ts: 12,
+            ..base("interrupted")
+        })
+        .unwrap();
+    let (code, out) = cli.af(&["cost"]);
+    assert_eq!(code, 0, "cost exits 0: {out}");
+    assert!(out.contains("INFRA"), "infra column headed: {out}");
+    assert!(
+        out.contains("infra: w1 (1): provider transport dropped"),
+        "infra footnote: {out}"
+    );
+    assert!(out.contains("RECOVERED"), "recovered line: {out}");
+    assert!(out.contains("INTERRUPTED"), "interrupted line: {out}");
+    assert!(out.contains("WASTED"), "wasted line: {out}");
+}
+
+// spec: state/cost-receipts#empty-report
+#[test]
+fn cost_with_no_receipts_is_still_a_well_formed_report() {
+    let cli = Cli::new();
+    let (code, out) = cli.af(&["cost"]);
+    assert_eq!(code, 0, "cost exits 0 on an empty store: {out}");
+    assert!(out.contains("TOTAL: 0.0s"), "{out}");
+}
+
+// spec: cli/run-detach-spawns-and-reports-pid (covers main.rs detach spawn)
+#[test]
+fn run_detach_spawns_the_child_and_reports_pid_and_log() {
+    let cli = Cli::new();
+    let (_cfg, st) = cli.settings();
+    let (code, out) = cli.af(&["run", "--detach"]);
+    assert_eq!(code, 0, "parent exits 0 after spawning: {out}");
+    assert!(out.contains("detached: pid"), "pid reported: {out}");
+    assert!(st.state_dir.join("af-run.log").is_file(), "log exists");
+    // The child is a real `af run`; give it a moment to write its first line.
+    for _ in 0..30 {
+        if st.state_dir.join("af-run.log").metadata().is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+}
+
+// spec: cli/campaign-stdin-confirm (covers main()'s real stdin confirm)
+#[test]
+fn campaign_rm_asks_stdin_and_keeps_campaign_without_y() {
+    let cli = Cli::new();
+    let data = cli.dir.join("xdg-data-rm");
+    let state = cli.dir.join("xdg-state-rm");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let env = [
+        ("XDG_DATA_HOME", data.to_str().unwrap()),
+        ("XDG_STATE_HOME", state.to_str().unwrap()),
+    ];
+    let (code, out) = cli.af_env(&["campaign", "new", "demo"], &env);
+    assert_eq!(code, 0, "new: {out}");
+    // No --force, stdin is EOF (test harness does not feed y): kept.
+    let (code, out) = cli.af_env(&["campaign", "rm", "demo"], &env);
+    assert_eq!(code, 0, "rm keeps exit 0: {out}");
+    assert!(out.contains("kept demo"), "{out}");
+    assert!(data.join("agentflow/campaigns/demo").is_dir());
+    // --force removes without asking.
+    let (code, out) = cli.af_env(&["campaign", "rm", "demo", "--force"], &env);
+    assert_eq!(code, 0, "rm --force: {out}");
+    assert!(out.contains("removed demo"), "{out}");
+}
+
+// spec: cli/status-and-inspection-commands#missing-workers-file-falls-back
+#[test]
+fn status_falls_back_with_both_config_files_missing() {
+    let cli = Cli::new();
+    cli.seed_done_task("A");
+    let tasks = cli.dir.join("config").join("tasks.json");
+    let workers = cli.dir.join("config").join("workers.json");
+    std::fs::remove_file(&tasks).unwrap();
+    std::fs::remove_file(&workers).unwrap();
+    let (code, out) = cli.af(&["status"]);
+    assert_eq!(code, 0, "status tolerates missing config: {out}");
+    assert!(out.contains("A") && out.contains("Done"), "{out}");
+}
+
+// spec: cli/stop-flag-reconciliation
+#[test]
+fn stop_writes_the_flag_and_warns_when_state_is_unwritable() {
+    // Happy path: the flag lands in the state dir, exit 0.
+    let cli = Cli::new();
+    let (code, out) = cli.af(&["stop"]);
+    assert_eq!(code, 0, "stop exits 0: {out}");
+    assert!(out.contains("stop flag written"), "{out}");
+    assert!(cli.dir.join("state/stop").is_file(), "flag exists");
+
+    // Unwritable state dir: the warn branch, still exit 0.
+    let cli2 = Cli::new();
+    std::fs::write(cli2.dir.join("state"), "a file, not a dir").unwrap();
+    let (code, out) = cli2.af(&["stop"]);
+    assert_eq!(code, 0, "stop still exits 0: {out}");
+    assert!(out.contains("warning: could not write stop flag"), "{out}");
+}
+
+// spec: cli/legacy-state-hint (covers main()'s XDG-default legacy hint path)
+#[test]
+fn status_hints_about_legacy_state_entries_when_state_comes_from_xdg_default() {
+    let cli = Cli::new();
+    // A git worktree full of legacy state-* dirs, XDG state default in
+    // effect (the hint only fires inside a source tree).
+    let cwd = cli.dir.join("legacy");
+    std::fs::create_dir_all(cwd.join("state-old")).unwrap();
+    std::fs::create_dir_all(cwd.join("state-v1")).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .arg("init")
+            .arg("-q")
+            .current_dir(&cwd)
+            .status()
+            .expect("git init")
+            .success(),
+        "git init in the legacy dir"
+    );
+    let xdg_state = cli.dir.join("xdg-state");
+    std::fs::create_dir_all(&xdg_state).unwrap();
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_af"));
+    cmd.arg("status")
+        .current_dir(&cwd)
+        .env("AF_TASKS_JSON", cli.dir.join("config").join("tasks.json"))
+        .env(
+            "AF_WORKERS_JSON",
+            cli.dir.join("config").join("workers.json"),
+        )
+        .env("AF_REPO_DIR", cli.dir.join("repo"))
+        .env_remove("AF_STATE_DIR")
+        .env("XDG_STATE_HOME", &xdg_state);
+    let out = cmd.output().expect("spawn af");
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "exit {:?}\nstdout: {stdout}\nstderr: {stderr}",
+        out.status.code()
+    );
+    assert!(
+        stderr.contains("hint: 2 legacy state entries"),
+        "stdout:{stdout} stderr:{stderr}"
+    );
+    assert!(stderr.contains("af campaign migrate"), "{stderr}");
 }

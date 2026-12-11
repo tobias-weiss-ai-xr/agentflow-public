@@ -215,6 +215,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // spec: cli/decision-report#report-loads-the-journal-and-receipts-from-disk
+    #[test]
+    fn report_reads_journal_and_receipts_from_disk() {
+        let dir = std::env::temp_dir().join(format!("af-decisions-disk-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let journal = Journal::new(&dir);
+        journal
+            .append(&rec(
+                "triage",
+                "next",
+                "retry",
+                0.9,
+                "apply",
+                Some("retry"),
+                true,
+                true,
+                1,
+            ))
+            .unwrap();
+        let store = Store::new(dir.clone());
+        store
+            .append_receipt(&receipt("t1", 1, "failed"))
+            .and_then(|_| store.append_receipt(&receipt("t1", 2, "merged")))
+            .unwrap();
+        let out = report(&dir);
+        assert!(out.contains("decisions: 1 question"), "{out}");
+        assert!(out.contains("next attempt passed 1/1"), "{out}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     // spec: cli/decision-report#report-summarizes-bands-and-outcomes
     #[test]
     fn report_summarizes_bands_and_outcomes() {

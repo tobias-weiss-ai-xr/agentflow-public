@@ -92,11 +92,32 @@ pub struct Output {
 
 /// Effective turn cap: per-task override wins, then worker field, then
 /// AF_AGENT_MAX_TURNS (>0), then 32.
-fn effective_max_turns(worker: &Worker, st: &Settings, task: Option<u32>) -> u32 {
+pub(crate) fn effective_max_turns(worker: &Worker, st: &Settings, task: Option<u32>) -> u32 {
     task.or(worker
         .max_turns
         .or((st.agent_max_turns > 0).then_some(st.agent_max_turns)))
         .unwrap_or(DEFAULT_MAX_TURNS)
+}
+
+/// The exact failure reason the native loop stops a turn-capped attempt with:
+/// `harness: turn cap N reached` (spec: lifecycle/turn-cap-continuation-
+/// attempt). One source of truth for the string, so the run loop and the
+/// continuation classifier can recognise a turn-cap stop without re-pasting
+/// the literal (and so a wording change can never silently desync them).
+pub fn turn_cap_error(max_turns: u32) -> String {
+    format!("harness: turn cap {max_turns} reached")
+}
+
+/// Parse `N` out of a failure reason that is the native harness's turn-cap
+/// stop (`harness: turn cap N reached`). `None` for any other reason — a
+/// timeout, a provider error, a gate failure or an agent exit must NOT be
+/// mistaken for a turn-cap stop (only a turn-cap stop with healthy committed
+/// work may ever be continued). Pure for testing.
+pub fn turn_cap_from_error(error: &str) -> Option<u32> {
+    error
+        .strip_prefix("harness: turn cap ")
+        .and_then(|rest| rest.split_whitespace().next())
+        .and_then(|n| n.parse::<u32>().ok())
 }
 
 /// Lexical path containment: reject absolute paths and any `..` that would
@@ -469,9 +490,20 @@ fn project_store_dir() -> PathBuf {
     crate::memory::store_dir(&|k| std::env::var(k).ok())
 }
 
-/// Campaign project name for memory entries: the repo dir's basename
-/// (what a future search will most plausibly filter on).
-fn project_name(st: &Settings) -> String {
+/// Campaign project name for memory entries: `AF_MEMORY_PROJECT` when the
+/// operator names one, else the repo dir's basename. The override matters
+/// because a checkout's directory name is not the project: `server-leptos-port`
+/// is a worktree of a different project, and memory filed under the
+/// basename is invisible to every session (and director) that knows the
+/// project by its name. Both the workers' `memory_store` and the director's
+/// snippet lookup go through here, so they always agree.
+pub(crate) fn project_name(st: &Settings) -> String {
+    if let Some(named) = crate::config::af_var("AF_MEMORY_PROJECT") {
+        let named = named.trim();
+        if !named.is_empty() {
+            return named.to_string();
+        }
+    }
     st.repo_dir
         .file_name()
         .map(|n| n.to_string_lossy().to_string())
@@ -487,12 +519,57 @@ fn project_name(st: &Settings) -> String {
 /// provider's limit; bounds a model that would otherwise ramble.
 const MAX_OUTPUT_TOKENS: u32 = 32_768;
 
+/// Provider-blip retry policy (a long-running campaign: three attempts died on
+/// one 502 blinker each). Transient = transport-level or 5xx/429; everything
+/// else (4xx auth/bad-request, parse errors) stays fatal — the old behaviour.
+const PROVIDER_RETRY_BASE: u64 = 5;
+const PROVIDER_RETRY_MAX: u64 = 60;
+/// Hard cap for ONE provider round-trip. r2 harvest: the global timeout rode
+/// the full remaining deadline, so a dead socket froze the loop until
+/// agent_timeout_s (42-min silence, zero sockets). A hung request is
+/// transient — surface it in <= 3 min and let the retry policy decide.
+const REQUEST_TIMEOUT_MAX: Duration = Duration::from_secs(180);
+
+fn is_transient(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    l.contains("transport")
+        || l.contains("connection refused")
+        || l.contains("reset by peer")
+        || l.contains("timed out")
+        || l.contains("timedout")
+        || l.contains("eof")
+        || l.contains("socket")
+        || l.contains(" 502")
+        || l.contains(" 503")
+        || l.contains(" 500")
+        || l.contains(" 429")
+        || l.contains("overloaded")
+}
+
 /// Role instructions for the builtin loop. Kept minimal on purpose: it is
 /// re-sent on every turn and every turn is billed.
 const SYSTEM_PROMPT: &str = "You are a coding agent working inside a git worktree. \
 Complete the user's task using the bash, write, and edit tools. \
 Run the task's acceptance command with bash before you finish; the result is \
 merged only if the acceptance command passes. Finish with a short summary.";
+
+/// What the knowledge tools are FOR. A model handed extra function schemas it was
+/// never told about ignores them (a long-running campaign: 66 turns, zero graph calls) — the
+/// base prompt names bash/write/edit and nothing else, so the memory and MCP
+/// tools were orphans. One sentence, present only when the tools are.
+const KNOWLEDGE_TOOLS_PROMPT: &str = " You also have memory_search and memory_store \
+(the persistent experiential memory) and the mcp__<server>__<tool> functions, which reach \
+the project's knowledge tools such as its knowledge graph. Search them BEFORE you plan: \
+they hold what earlier campaigns learned about this codebase, including the failure \
+modes that got work reverted. Store a durable learning with memory_store when you are done.";
+
+fn system_prompt(knowledge_tools: bool) -> String {
+    if knowledge_tools {
+        format!("{SYSTEM_PROMPT}{KNOWLEDGE_TOOLS_PROMPT}")
+    } else {
+        SYSTEM_PROMPT.to_string()
+    }
+}
 
 fn chat_once(
     agent: &ureq::Agent,
@@ -615,13 +692,34 @@ pub fn run(
         .as_ref()
         .and_then(|k| std::env::var(k).ok())
         .filter(|v| !v.is_empty());
+    // Preflight (2026-12-05): a declared api_key_env that is unset in
+    // the orchestrator environment used to surface as an opaque provider 401
+    // HTML page and burned whole attempts. Fail the attempt IMMEDIATELY with
+    // an infra-classified reason ("API key" matches classify_failure's
+    // credential vocabulary) so the receipt names the missing variable.
+    if key.is_none() && worker.api_base.is_some() {
+        if let Some(var) = worker.api_key_env.as_ref().filter(|s| !s.is_empty()) {
+            return Output {
+                final_text: String::new(),
+                total_tokens: 0,
+                prompt_tokens: None,
+                completion_tokens: None,
+                turns: 0,
+                stop: Stop::ProviderError,
+                error: Some(format!(
+                    "missing-env: worker '{}' API key env '{}' is not set in the orchestrator environment",
+                    worker.name, var
+                )),
+            };
+        }
+    }
 
     // Turn 1 MUST be [system, user]: strict gateways (z.ai error 1214,
     // academiccloud "No user query found in messages") reject a system-only
     // messages array. Role instructions live in system; the task itself is
     // the user query.
     let mut messages = vec![
-        json!({"role": "system", "content": SYSTEM_PROMPT}),
+        json!({"role": "system", "content": system_prompt(worker.mcp == Some(true))}),
         json!({"role": "user", "content": prompt}),
     ];
     let (mut total_tokens, mut turns) = (0u64, 0u32);
@@ -656,10 +754,7 @@ pub fn run(
     // Loop yields (stop, error) on every exit; no dead sentinel init needed.
     let (stop, error) = loop {
         if turns >= max_turns {
-            break (
-                Stop::TurnCap,
-                Some(format!("harness: turn cap {max_turns} reached")),
-            );
+            break (Stop::TurnCap, Some(turn_cap_error(max_turns)));
         }
         // Deadline is enforced at turn boundaries; a single tool call may
         // overshoot by up to TOOL_TIMEOUT.
@@ -674,7 +769,7 @@ pub fn run(
             );
         }
         let agent = ureq::Agent::config_builder()
-            .timeout_global(Some(left))
+            .timeout_global(Some(left.min(REQUEST_TIMEOUT_MAX)))
             .http_status_as_error(false)
             .build()
             .new_agent();
@@ -690,11 +785,61 @@ pub fn run(
             // ContextWindowExceededError). 32k bounds runaway outputs, too.
             "max_tokens": MAX_OUTPUT_TOKENS,
         });
+        // Provider blips are retried IN-ATTEMPT (long-running campaign lesson:
+        // a 502/refused blinker burned the whole attempt budget on a task that
+        // was otherwise fine). Transient = transport-level or 5xx/429; a 4xx
+        // (bad request/auth) is fatal and keeps the old fast-fail behaviour.
+        // Deadline is the outer bound: never sleep past the agent timeout.
         let resp = match chat_once(&agent, &url, key.as_deref(), &body) {
             Ok(r) => r,
             Err(e) => {
-                log(&format!("harness: {e}"));
-                break (Stop::ProviderError, Some(format!("harness: {e}")));
+                if !is_transient(&e) {
+                    log(&format!("harness: {e}"));
+                    break (Stop::ProviderError, Some(format!("harness: {e}")));
+                }
+                let mut delay = PROVIDER_RETRY_BASE;
+                let mut attempt = 0u32;
+                let mut got: Option<Value> = None;
+                loop {
+                    attempt += 1;
+                    let slept = delay.min(left.as_secs().saturating_sub(1));
+                    std::thread::sleep(Duration::from_secs(slept.max(1)));
+                    let agent2 = ureq::Agent::config_builder()
+                        .timeout_global(Some(
+                            left.saturating_sub(Duration::from_secs(slept))
+                                .min(REQUEST_TIMEOUT_MAX),
+                        ))
+                        .http_status_as_error(false)
+                        .build()
+                        .new_agent();
+                    log(&format!(
+                        "harness: transient {e} — retry {attempt} in {slept}s"
+                    ));
+                    match chat_once(&agent2, &url, key.as_deref(), &body) {
+                        Ok(r) => {
+                            got = Some(r);
+                            break;
+                        }
+                        Err(e2) => {
+                            if !is_transient(&e2) || slept < delay {
+                                log(&format!("harness: {e2}"));
+                                break;
+                            }
+                            delay = (delay * 2).min(PROVIDER_RETRY_MAX);
+                        }
+                    }
+                }
+                match got {
+                    Some(r) => r,
+                    None => {
+                        break (
+                            Stop::ProviderError,
+                            Some(
+                                "harness: provider exhausted after in-attempt retries".to_string(),
+                            ),
+                        )
+                    }
+                }
             }
         };
         if let Some(u) = resp.pointer("/usage/total_tokens").and_then(|t| t.as_u64()) {
@@ -811,6 +956,27 @@ pub fn complete_once(
         .as_ref()
         .and_then(|k| std::env::var(k).ok())
         .filter(|v| !v.is_empty());
+    // Preflight (2026-12-05): a declared api_key_env that is unset in
+    // the orchestrator environment used to surface as an opaque provider 401
+    // HTML page and burned whole attempts. Fail the attempt IMMEDIATELY with
+    // an infra-classified reason ("API key" matches classify_failure's
+    // credential vocabulary) so the receipt names the missing variable.
+    if key.is_none() && worker.api_base.is_some() {
+        if let Some(var) = worker.api_key_env.as_ref().filter(|s| !s.is_empty()) {
+            return Output {
+                final_text: String::new(),
+                total_tokens: 0,
+                prompt_tokens: None,
+                completion_tokens: None,
+                turns: 0,
+                stop: Stop::ProviderError,
+                error: Some(format!(
+                    "missing-env: worker '{}' API key env '{}' is not set in the orchestrator environment",
+                    worker.name, var
+                )),
+            };
+        }
+    }
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(st.agent_timeout_s)))
         .http_status_as_error(false)
@@ -905,6 +1071,34 @@ pub fn complete_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Without the sentence the memory/MCP tools are orphans: the base prompt names
+    /// bash/write/edit and a model never discovers the rest (long-running campaign, attempt 2).
+    #[test]
+    fn system_prompt_names_the_knowledge_tools_only_when_they_are_present() {
+        let plain = system_prompt(false);
+        let aware = system_prompt(true);
+        assert!(plain.starts_with(SYSTEM_PROMPT) && !plain.contains("mcp__"));
+        assert!(aware.starts_with(SYSTEM_PROMPT) && aware.contains("mcp__<server>__<tool>"));
+        assert!(aware.contains("memory_store") && aware.contains("BEFORE you plan"));
+    }
+
+    /// A checkout's directory name is not the project: without the override,
+    /// `server-leptos-port` files its memory where no session (nor a director
+    /// filtering on the project) will ever look.
+    #[test]
+    fn project_name_honours_the_named_project_over_the_dirname() {
+        let st = Settings {
+            repo_dir: PathBuf::from("/repos/server-leptos-port"),
+            ..Settings::from_env()
+        };
+        assert_eq!(project_name(&st), "server-leptos-port");
+        std::env::set_var("AF_MEMORY_PROJECT", " acme-project ");
+        assert_eq!(project_name(&st), "acme-project");
+        std::env::set_var("AF_MEMORY_PROJECT", "   ");
+        assert_eq!(project_name(&st), "server-leptos-port");
+        std::env::remove_var("AF_MEMORY_PROJECT");
+    }
 
     fn wt() -> PathBuf {
         // Parallel tests share one process, hence one pid: without a unique
@@ -1034,6 +1228,53 @@ mod tests {
         )
         .unwrap_err();
         assert!(err.contains("category"), "{err}");
+        let _ = std::fs::remove_dir_all(&store);
+    }
+
+    #[test]
+    fn memory_tools_cover_stats_empty_and_array_tags() {
+        let d = wt();
+        let store = d.parent().unwrap().join("mem-store-2");
+        let _ = std::fs::remove_dir_all(&store);
+        let log = |_: &str| {};
+        let mem = MemoryAccess {
+            dir: store.clone(),
+            project: "agentflow".into(),
+        };
+        // stats on a store file that does not exist yet must not panic —
+        // the memory store is lazily created on first append.
+        let out = run_tool(
+            "memory_stats",
+            "{}",
+            &d,
+            &[],
+            &[],
+            &[],
+            false,
+            Some(&mem),
+            &log,
+        )
+        .expect("stats on empty store");
+        assert!(out.contains("\"total\":0"), "{out}");
+        // tags accepted as an array (not only the comma-string form).
+        let out = run_tool(
+            "memory_store",
+            r#"{"topic":"t","content":"c","category":"insight","tags":["x","y"]}"#,
+            &d,
+            &[],
+            &[],
+            &[],
+            false,
+            Some(&mem),
+            &log,
+        )
+        .expect("store with array tags");
+        assert!(out.contains("\"stored\":true"), "{out}");
+        // An unknown op is an error result naming it, never a panic.
+        let log = |_: &str| {};
+        let err = memory_tool(&store, "agentflow", "frobnicate", &json!({}), &log)
+            .expect_err("unknown op errors");
+        assert!(err.contains("unknown op"), "{err}");
         let _ = std::fs::remove_dir_all(&store);
     }
 
@@ -1245,6 +1486,125 @@ mod tests {
         assert_eq!(Stop::TurnCap.cmd_kind(), CmdKind::Stalled);
         assert_eq!(Stop::Timeout.cmd_kind(), CmdKind::Timeout);
         assert_eq!(Stop::ProviderError.cmd_kind(), CmdKind::NonZero);
+    }
+
+    #[test]
+    fn is_transient_completes_the_vocabulary() {
+        assert!(is_transient("provider transport: connection refused"));
+        assert!(is_transient("provider transport: reset by peer"));
+        assert!(is_transient("timed out waiting"));
+        assert!(is_transient("eof before request body"));
+        assert!(is_transient("connection socket error"));
+        assert!(is_transient("provider http 502: upstream"));
+        assert!(is_transient("provider http 503: overloaded"));
+        assert!(is_transient("provider http 500"));
+        assert!(is_transient("provider http 429: rate"));
+        assert!(!is_transient("provider http 401: bad key"));
+        assert!(!is_transient("harness: turn cap 8 reached"));
+        assert!(!is_transient("accept gate failed for A"));
+    }
+
+    #[test]
+    fn tool_schemas_include_memory_tools_only_when_enabled() {
+        let reg = crate::mcp::Registry::empty();
+        let plain = tool_schemas(false, &reg);
+        let names: Vec<String> = plain
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert_eq!(names, ["bash", "write", "edit"]);
+        let with_mem = tool_schemas(true, &reg);
+        let names: Vec<String> = with_mem
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["function"]["name"].as_str().unwrap_or("").to_string())
+            .collect();
+        assert!(
+            names.contains(&"memory_search".to_string())
+                && names.contains(&"memory_store".to_string()),
+            "{names:?}"
+        );
+    }
+
+    #[test]
+    fn run_preflights_a_declared_but_unset_api_key_env() {
+        // A worker that declares api_key_env which the orchestrator env does
+        // not contain must fail the attempt instantly with a `missing-env`
+        // ProviderError (kb-r19), not burn time on a 401.
+        let d = wt();
+        let st = Settings {
+            repo_dir: d.clone(),
+            state_dir: d.clone(),
+            worktree_root: d.join("wt"),
+            agent_timeout_s: 10,
+            ..Settings::default()
+        };
+        let w = Worker {
+            name: "w1".into(),
+            provider: "openai".into(),
+            model: "gpt-4o".into(),
+            api_base: Some("http://127.0.0.1:9".into()), // unreachable
+            api_key_env: Some("AF_TEST_NO_SUCH_KEY".into()), // unset
+            ..Worker::default()
+        };
+        let out = run(&w, "do it", &d, &st, None, &[], false, &|_| {});
+        assert_eq!(out.stop, Stop::ProviderError);
+        let e = out.error.unwrap_or_default();
+        assert!(
+            e.contains("missing-env") && e.contains("AF_TEST_NO_SUCH_KEY"),
+            "{e}"
+        );
+        assert_eq!(out.turns, 0);
+        // complete_once uses the same preflight.
+        let out = complete_once(&w, &st, "sys", "user", &|_| {});
+        assert_eq!(out.stop, Stop::ProviderError);
+        assert!(out.error.unwrap_or_default().contains("missing-env"));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn turn_cap_error_is_the_exact_stop_reason_and_round_trips() {
+        // The error string and the classifier must agree with the byte the
+        // loop actually stops with — a mismatch would make a continuation
+        // impossible to recognise (the loop uses turn_cap_error, so this is
+        // a round-trip guarantee).
+        assert_eq!(turn_cap_error(8), "harness: turn cap 8 reached");
+        assert_eq!(turn_cap_from_error(&turn_cap_error(8)), Some(8));
+        assert_eq!(turn_cap_from_error(&turn_cap_error(128)), Some(128));
+    }
+
+    #[test]
+    fn turn_cap_classifier_rejects_every_nonturncap_stop() {
+        // Timeout, provider and normal stops must never classify as a
+        // turn-cap stop — a timeout is NOT a budget signal worth a
+        // continuation (the work is not verifiably committed).
+        assert_eq!(
+            turn_cap_from_error("harness: exceeded agent_timeout_s (3600s)"),
+            None
+        );
+        assert_eq!(
+            turn_cap_from_error("harness: provider empty response (no text, no tool_calls)"),
+            None
+        );
+        assert_eq!(
+            turn_cap_from_error("acceptance gate failed (exit 1): boom"),
+            None
+        );
+        assert_eq!(turn_cap_from_error(""), None);
+        // A turn-cap-shaped prefix WITHOUT a parseable number is not a turn
+        // cap (defensive: never continue on an ambiguous reason).
+        assert_eq!(turn_cap_from_error("harness: turn cap reached"), None);
+        assert_eq!(turn_cap_from_error("harness: turn cap nope reached"), None);
+        // A suffix (e.g. "; work kept on branch …") must not break parsing.
+        assert_eq!(
+            turn_cap_from_error(
+                "harness: turn cap 16 reached; work kept on branch tf/A-rejected-1-1"
+            ),
+            Some(16)
+        );
     }
 
     #[test]

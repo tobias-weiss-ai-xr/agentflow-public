@@ -26,11 +26,17 @@ pub struct Worktree {
 
 fn git(repo: &Path, args: &[&str]) -> CmdOut {
     let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    // LC_ALL=C pins git's message catalogue: downstream classifiers match on
+    // English substrings ("already prepared"/"already exists"/"not a git
+    // repository"). On a de_DE orchestrator a routine `worktree add` printed
+    // "Bereite Arbeit …" and the classifier read it as a fatal NonZero
+    // failure — BS-VENDOR burned its full attempt budget that way (2026-12-05).
+    let env = vec![("LC_ALL".to_string(), "C".to_string())];
     subprocess::run(
         "git",
         &args,
         Some(repo),
-        &[],
+        &env,
         subprocess::EnvMode::Inherit, // af's own git ops are trusted
         Duration::from_secs(300),
     )
@@ -459,7 +465,7 @@ pub fn attach_existing(
 /// Pre-flight: a dirty merge target is refused BEFORE `git merge` runs — the
 /// operator's working tree is never touched (nothing to stash, nothing to
 /// abort) and the attempt is preserved for recovery once the tree is clean.
-/// long-running campaign lesson (2026-11-24): 6 gate-passing 30-minute runs were
+/// Dirty-merge-target lesson (2026-11-24): 6 gate-passing 30-minute runs were
 /// lost to `Your local changes would be overwritten by merge`.
 pub fn merge(repo: &Path, branch: &str, locks: &MergeLocks, msg: &str) -> Result<(), String> {
     let _guard = locks.0.lock().unwrap_or_else(|p| p.into_inner());
@@ -475,6 +481,167 @@ pub fn merge(repo: &Path, branch: &str, locks: &MergeLocks, msg: &str) -> Result
     let detail = out.combined().trim().to_string();
     let _ = git(repo, &["merge", "--abort"]);
     Err(format!("merge of {branch} failed: {detail}"))
+}
+
+/// The SHA-1 of the repo's current checkout HEAD (`git rev-parse HEAD`) —
+/// the merge target head a conflict retry rebases the attempt branch onto.
+/// Err when git cannot answer (e.g. a detached/empty repo).
+pub fn head_sha(repo: &Path) -> Result<String, String> {
+    let out = git(repo, &["rev-parse", "HEAD"]);
+    if out.passed() {
+        Ok(out.stdout.trim().to_string())
+    } else {
+        Err(format!(
+            "cannot determine HEAD in {}: {}",
+            repo.display(),
+            out.combined().trim()
+        ))
+    }
+}
+
+/// The full SHA-1 `branch` currently points at in `repo`.
+pub fn branch_sha(repo: &Path, branch: &str) -> Result<String, String> {
+    let out = git(repo, &["rev-parse", branch]);
+    if out.passed() {
+        Ok(out.stdout.trim().to_string())
+    } else {
+        Err(format!(
+            "cannot determine sha of {branch} in {}: {}",
+            repo.display(),
+            out.combined().trim()
+        ))
+    }
+}
+
+/// Force `branch` back to `sha` (`git update-ref`), undoing whatever a
+/// failed conflict retry did to the ref. Belt-and-braces: `git rebase
+/// --abort` already restores the branch in the worktree, but the ref is
+/// restored explicitly too so the archived copy the failure path leaves
+/// behind is guaranteed to preserve the attempt's original commits. Never
+/// fails the caller.
+pub fn restore_branch(repo: &Path, branch: &str, sha: &str) {
+    let _ = git(repo, &["update-ref", &format!("refs/heads/{branch}"), sha]);
+}
+
+/// Classify a failed `git merge` output carry (the `detail` of the
+/// `merge of <branch> failed: <detail>` error [`merge`] returns) as a merge
+/// CONFLICT rather than any other git error. `worktree::merge`'s git helper
+/// pins `LC_ALL=C`, so the English markers are stable: git prints
+/// `CONFLICT (content): …` for every conflicted path and closes with
+/// `Automatic merge failed; fix conflicts and then commit the result.`.
+pub fn merge_conflict(message: &str) -> bool {
+    message.contains("CONFLICT") || message.contains("Automatic merge failed")
+}
+
+/// One retry of a conflicting attempt merge (spec: worktree/merge-conflict-
+/// auto-retry): rebase the attempt branch — checked out in the worktree at
+/// `wt_path` — onto the merge target head `onto`. Run INSIDE the attempt
+/// worktree (`git rebase` replays the checked-out branch's commits).
+///
+/// On failure the merge state must never be left behind: `git rebase
+/// --abort` clears the in-progress rebase and, together with
+/// [`restore_branch`], restores the attempt branch to its pre-retry sha so
+/// the failure path archives the attempt's ORIGINAL commits. Returns the
+/// rebase error (the caller keeps the ORIGINAL merge error as the failure
+/// reason).
+pub fn rebase_attempt_onto(
+    repo: &Path,
+    wt_path: &Path,
+    branch: &str,
+    onto: &str,
+) -> Result<(), String> {
+    let original = branch_sha(repo, branch)?;
+    let out = git(wt_path, &["rebase", onto]);
+    if out.passed() {
+        return Ok(());
+    }
+    let detail = out.combined().trim().to_string();
+    let _ = git(wt_path, &["rebase", "--abort"]);
+    restore_branch(repo, branch, &original);
+    Err(format!("rebase of {branch} onto {onto} failed: {detail}"))
+}
+
+/// One attempt's merge with the merge-conflict auto-retry (spec:
+/// worktree/merge-conflict-auto-retry). This is THE attempt-merge entry
+/// point: only the gate-passing-ATTEMPT merge path calls it; recover/clean/
+/// reuse keep calling the bare [`merge`] and never see a retry.
+///
+/// Exactly one automatic recovery is attempted before the attempt is judged
+/// failed:
+/// 1. the plain serialized merge ([`merge`]);
+/// 2. on a CONFLICT (the failed merge is already aborted by [`merge`]):
+///    record the attempt branch's original sha, rebase the attempt branch
+///    onto the current merge target head inside the ATTEMPT worktree;
+/// 3. re-run the task's acceptance gate in the REBASED worktree through the
+///    SAME path a normal attempt uses (`accept` + `gate_env` +
+///    `accept_timeout` + `gate_replay`, spec: lifecycle/gate-replay);
+/// 4. retry the merge once.
+///
+/// Any failure — rebase conflict, gate failure, a second merge conflict —
+/// restores the attempt branch to its original sha, journals the
+/// `merge_retry` phase (when `store`/`id` are supplied), and returns the
+/// ORIGINAL merge error so the caller archives and cleans up exactly as
+/// today. `Ok(())` means the (possibly retried) merge succeeded.
+#[allow(clippy::too_many_arguments)] // the whole retry bundle, one call site
+pub fn merge_with_conflict_retry(
+    repo: &Path,
+    wt: &Worktree,
+    locks: &MergeLocks,
+    msg: &str,
+    accept: Option<&str>,
+    gate_env: &[(String, String)],
+    accept_timeout: Duration,
+    gate_replay: bool,
+    store: Option<&crate::state::Store>,
+    id: &str,
+) -> Result<(), String> {
+    let attempt_merge = || merge(repo, &wt.branch, locks, msg);
+    let original = match attempt_merge() {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    // Only a real CONFLICT is worth one rebase+gate+re-merge recovery; any
+    // other merge failure (dirty target, hook refusal, …) fails as today.
+    if !merge_conflict(&original) {
+        return Err(original);
+    }
+    // Journal the `merge_retry` phase (spec: state/attempt-phase-journal).
+    if let Some(store) = store {
+        let mut m = store.load();
+        m.entry(id.to_string()).or_default().phase = Some(crate::state::AttemptPhase::MergeRetry);
+        let _ = store.save(&m);
+    }
+    let pre_retry = branch_sha(repo, &wt.branch).unwrap_or_default();
+    let target = match head_sha(repo) {
+        Ok(t) => t,
+        Err(_) => return Err(original),
+    };
+    if let Err(_rebase_err) = rebase_attempt_onto(repo, &wt.path, &wt.branch, &target) {
+        return Err(original);
+    }
+    // Re-run the acceptance gate in the REBASED worktree — the same path a
+    // normal attempt's gate uses, so `AF_GATE_REPLAY` and co. behave
+    // identically (spec: lifecycle/gate-replay).
+    let gate_ok = match accept {
+        None => true,
+        Some(accept) => {
+            crate::gate::run_accept(accept, &wt.path, gate_env, accept_timeout, gate_replay)
+                .passed()
+        }
+    };
+    if !gate_ok {
+        restore_branch(repo, &wt.branch, &pre_retry);
+        return Err(original);
+    }
+    // Retry the merge ONCE (spec scenario `at most one retry`). A second
+    // conflict (or any failure) is final, with the ORIGINAL merge error.
+    match attempt_merge() {
+        Ok(()) => Ok(()),
+        Err(_second) => {
+            restore_branch(repo, &wt.branch, &pre_retry);
+            Err(original)
+        }
+    }
 }
 
 /// Startup self-heal: remove worktrees whose task is not currently running
@@ -727,6 +894,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+    // spec: worktree/merge-conflict-auto-retry
     #[test]
     fn merge_conflict_aborts_cleanly() {
         let repo = scratch_repo();
@@ -760,8 +928,286 @@ mod tests {
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }
 
+    /// The conflict classifier (spec: worktree/merge-conflict-auto-retry):
+    /// a failed `git merge` output carry is a CONFLICT exactly when it shows
+    /// git's conflict markers — `CONFLICT (…)` per conflicted path and/or the
+    /// closing `Automatic merge failed; …` line (the worktree git helper pins
+    /// LC_ALL=C so these English markers are stable). Any other git error
+    /// (dirty target, hook refusal, …) must NOT be retried.
+    // spec: worktree/merge-conflict-auto-retry
+    #[test]
+    fn merge_conflict_classifies_git_output() {
+        // Real git conflict output (LC_ALL=C).
+        assert!(merge_conflict(
+            "Auto-merging f.txt\nCONFLICT (content): Merge conflict in f.txt\nAutomatic merge failed; fix conflicts and then commit the result."
+        ));
+        // A lone CONFLICT line, e.g. a delete/modify conflict with no
+        // trailing "Automatic merge failed" (k/v=the raw abort text).
+        assert!(merge_conflict("CONFLICT (modify/delete): f.txt"));
+        // Not a conflict: every other merge failure stays a plain failure.
+        assert!(!merge_conflict("merge target is dirty (f.txt)"));
+        assert!(!merge_conflict("hook refused"));
+        assert!(!merge_conflict(""));
+    }
+
+    /// The recovered half of the merge-conflict auto-retry (spec scenario
+    /// `trivial conflict recovered`): rebasing the attempt branch onto the
+    /// merge target head replays the attempt's commits on top of the moved
+    /// base, and the worktree ends up with BOTH sides' work.
+    // spec: worktree/merge-conflict-auto-retry
+    #[test]
+    fn rebase_attempt_onto_replays_the_attempt_onto_the_target_head() {
+        let repo = scratch_repo();
+        let wt_root = repo.parent().unwrap().join("wt");
+        let wt = create_ok(&repo, &wt_root, "T2");
+        // Both sides change DIFFERENT files: the attempt's change replays
+        // cleanly onto the moved base (the trivial recoverable conflict —
+        // merge-time overlap is not required for the rebase mechanics).
+        std::fs::write(repo.join("main.txt"), "main\n").unwrap();
+        git_cmd(&repo, &["add", "main.txt"]);
+        git_cmd(&repo, &["commit", "-am", "main moves"]);
+        std::fs::write(wt.path.join("branch.txt"), "branch\n").unwrap();
+        git_cmd(&wt.path, &["add", "branch.txt"]);
+        git_cmd(&wt.path, &["commit", "-am", "branch work"]);
+        let pre = branch_sha(&repo, &wt.branch).unwrap();
+        let target = head_sha(&repo).unwrap();
+
+        rebase_attempt_onto(&repo, &wt.path, &wt.branch, &target).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("branch.txt"))
+                .unwrap()
+                .replace("\r\n", "\n")
+                .replace("\r", "\n"),
+            "branch\n",
+            "attempt's own work survives the rebase"
+        );
+        assert_eq!(
+            std::fs::read_to_string(wt.path.join("main.txt"))
+                .unwrap()
+                .replace("\r\n", "\n")
+                .replace("\r", "\n"),
+            "main\n",
+            "the rebased branch sits on the target head"
+        );
+        assert_ne!(
+            branch_sha(&repo, &wt.branch).unwrap(),
+            pre,
+            "a successful rebase rewrites the branch tip"
+        );
+        assert_eq!(
+            commits_ahead(&repo, "main", &wt.branch).unwrap(),
+            1,
+            "the attempt commit now sits directly on main"
+        );
+        remove(&repo, &wt);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The giving-up half of the merge-conflict auto-retry (spec scenario
+    /// `non-trivial conflict fails cleanly`): when the rebase itself
+    /// conflicts, it aborts, restores the attempt branch to its original
+    /// sha, and leaves NO merge state (no MERGE_HEAD, no rebase in progress)
+    /// — the target repo the failure path returns to is clean.
+    // spec: worktree/merge-conflict-auto-retry#non-trivial-conflict-fails-cleanly
+    #[test]
+    fn rebase_attempt_onto_aborts_and_restores_on_failure() {
+        let repo = scratch_repo();
+        let locks = MergeLocks::new();
+        let wt_root = repo.parent().unwrap().join("wt");
+        let wt = create_ok(&repo, &wt_root, "T2");
+        // A genuine conflict: both sides changed the same line differently,
+        // so the merge (and the rebase replay) must conflict.
+        std::fs::write(
+            repo.join("f.txt"),
+            "main version
+",
+        )
+        .unwrap();
+        git_cmd(&repo, &["commit", "-am", "main change"]);
+        std::fs::write(
+            wt.path.join("f.txt"),
+            "branch version
+",
+        )
+        .unwrap();
+        git_cmd(&wt.path, &["commit", "-am", "branch change"]);
+        let pre_sum = branch_sha(&repo, &wt.branch).unwrap();
+        let target = head_sha(&repo).unwrap();
+
+        // The first merge conflicts → the auto-retry would rebase onto the
+        // moved target head; here that rebase conflicts too, so it must give
+        // up cleanly.
+        let first = merge(&repo, &wt.branch, &locks, "merge T2").unwrap_err();
+        assert!(merge_conflict(&first), "first merge is a conflict: {first}");
+        let err = rebase_attempt_onto(&repo, &wt.path, &wt.branch, &target).unwrap_err();
+        assert!(
+            err.contains("rebase of tf/T2 onto"),
+            "error names the rebase: {err}"
+        );
+        // The attempt branch is restored to its original commit.
+        assert_eq!(
+            branch_sha(&repo, &wt.branch).unwrap(),
+            pre_sum,
+            "failed rebase restores the attempt branch to its original sha"
+        );
+        // No merge state anywhere: no MERGE_HEAD in the target, no rebase
+        // in progress in the attempt worktree.
+        assert!(
+            !repo.join(".git").join("MERGE_HEAD").exists(),
+            "target repo has no merge state"
+        );
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&wt.path)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "aborted rebase left the attempt worktree clean"
+        );
+        let rebase_dir = wt.path.join(".git").join("rebase-merge");
+        assert!(
+            !rebase_dir.exists(),
+            "no rebase in progress (rebase-merge dir gone)"
+        );
+        remove(&repo, &wt);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The attempt-merge entry point (spec: worktree/merge-conflict-auto-
+    /// retry): a CLEAN merge passes straight through — the retry machinery
+    /// must be invisible on the happy path (exactly the behavior recover/
+    /// clean/reuse keep via the bare [`merge`]).
+    // spec: worktree/merge-conflict-auto-retry
+    #[test]
+    fn merge_with_conflict_retry_merges_cleanly_without_retrying() {
+        let repo = scratch_repo();
+        let locks = MergeLocks::new();
+        let wt = create_ok(&repo, &repo.parent().unwrap().join("wt"), "T2");
+        std::fs::write(wt.path.join("f.txt"), "changed\n").unwrap();
+        git_cmd(&wt.path, &["add", "."]);
+        git_cmd(&wt.path, &["commit", "-m", "task work"]);
+        let state_dir = repo.parent().unwrap().join("state");
+        let store = crate::state::Store::new(state_dir.clone());
+        merge_with_conflict_retry(
+            &repo,
+            &wt,
+            &locks,
+            "merge T2",
+            Some("true"),
+            &[],
+            Duration::from_secs(5),
+            true,
+            Some(&store),
+            "T2",
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(repo.join("f.txt"))
+                .unwrap()
+                .replace("\r\n", "\n")
+                .replace("\r", "\n"),
+            "changed\n"
+        );
+        // No retry engaged → no `merge_retry` phase journaled.
+        let st = store.load();
+        assert_ne!(
+            st.get("T2").and_then(|s| s.phase),
+            Some(crate::state::AttemptPhase::MergeRetry),
+            "a clean merge must not journal merge_retry"
+        );
+        remove(&repo, &wt);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// The spec scenario `non-trivial conflict fails cleanly` / `at most one
+    /// retry`, end-to-end at the attempt-merge entry point: a genuine
+    /// conflict whose rebase also conflicts gives up after ONE attempt,
+    /// returns the ORIGINAL merge error, restores the attempt branch to its
+    /// original sha, journals `merge_retry`, and leaves the target and the
+    /// attempt worktree with NO merge state (no MERGE_HEAD, no rebase).
+    // spec: worktree/merge-conflict-auto-retry#non-trivial-conflict-fails-cleanly
+    // spec: worktree/merge-conflict-auto-retry#at-most-one-retry
+    #[test]
+    fn merge_with_conflict_retry_gives_up_with_original_error_and_clean_state() {
+        let repo = scratch_repo();
+        let locks = MergeLocks::new();
+        let wt_root = repo.parent().unwrap().join("wt");
+        let wt = create_ok(&repo, &wt_root, "T2");
+        std::fs::write(
+            repo.join("f.txt"),
+            "main version
+",
+        )
+        .unwrap();
+        git_cmd(&repo, &["commit", "-am", "main change"]);
+        std::fs::write(
+            wt.path.join("f.txt"),
+            "branch version
+",
+        )
+        .unwrap();
+        git_cmd(&wt.path, &["commit", "-am", "branch change"]);
+        let pre_sum = branch_sha(&repo, &wt.branch).unwrap();
+        let state_dir = repo.parent().unwrap().join("state");
+        let store = crate::state::Store::new(state_dir.clone());
+
+        let err = merge_with_conflict_retry(
+            &repo,
+            &wt,
+            &locks,
+            "merge T2",
+            Some("true"),
+            &[],
+            Duration::from_secs(5),
+            true,
+            Some(&store),
+            "T2",
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("merge of tf/T2 failed") && merge_conflict(&err),
+            "the ORIGINAL merge error is the failure reason: {err}"
+        );
+        // The retry was journaled exactly once (spec: state/attempt-phase-
+        // journal, `merge_retry`).
+        let st = store.load();
+        assert_eq!(
+            st.get("T2").and_then(|s| s.phase),
+            Some(crate::state::AttemptPhase::MergeRetry),
+            "conflict retry journals the merge_retry phase"
+        );
+        // Original branch restored — the work the failure path archives is
+        // the agent's own commits, not the aborted rebase's.
+        assert_eq!(
+            branch_sha(&repo, &wt.branch).unwrap(),
+            pre_sum,
+            "attempt branch restored to its original sha"
+        );
+        // No merge/rebase state left anywhere.
+        assert!(
+            !repo.join(".git").join("MERGE_HEAD").exists(),
+            "target repo has no MERGE_HEAD"
+        );
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&wt.path)
+            .output()
+            .unwrap();
+        assert!(
+            String::from_utf8_lossy(&status.stdout).trim().is_empty(),
+            "aborted rebase left the attempt worktree clean"
+        );
+        assert!(
+            !wt.path.join(".git").join("rebase-merge").exists(),
+            "no rebase in progress"
+        );
+        remove(&repo, &wt);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
     // spec: worktree/merge-serialization#dirty-merge-target-never-loses-the-attempt
-    // long-running campaign lesson (2026-11-24): `git merge` into a dirty checkout
+    // Dirty-merge-target lesson (2026-11-24): `git merge` into a dirty checkout
     // fails with "local changes would be overwritten" and cost 6 successful
     // runs. The guard must refuse BEFORE merging and leave the tree alone.
     #[test]

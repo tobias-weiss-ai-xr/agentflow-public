@@ -37,6 +37,7 @@ fn payload(len: usize) -> HashMap<String, TaskStatus> {
             phase: None,
             attempt_started_ts: None,
             attempt_worker: None,
+            dispatched_attempt: None,
             hint: None,
             hint_budget: None,
             cascade_top: false,

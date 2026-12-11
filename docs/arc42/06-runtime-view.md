@@ -259,3 +259,37 @@ for-byte 6.1/6.7. `af decisions` reports the journal (§ 6.6 family).
   the reloaded `workers.json` (`pool_capacity`), so a hot reload that appends
   a worker grows the pool and one that disables a worker shrinks it — no
   restart needed. An explicit `AF_MAX_PARALLEL=N` stays a fixed ceiling.
+
+## 6.10 Run-hygiene behaviors
+
+Five behaviors keep campaigns healthy across dead runs, leftover state,
+dirty bases, turn-cap stops, and merge conflicts. Each is a delta over the
+lifecycle above; full detail in § 10 (Runtime View — run-hygiene behaviors).
+
+1. **Stale-run reconciliation** — `af run` startup and `af status` /
+   `af api status --json` probe the pid file (`<state dir>/af.pid`). A dead
+   orchestrator pid reconciles every task persisted as `running` before
+   dispatch (re-dispatch via the stale-attempt heal when budget allows,
+   else `failed` with `previous run interrupted (no pid <N>)`); `af status`
+   prints `warning: orchestrator pid <N> is dead; <k> task(s) stuck in running`.
+2. **`af clean --all`** — extends `af clean`: sweeps finished campaign state
+   dirs (no live pid, all tasks terminal `done`/`failed`) into
+   `<campaign home>/trash/`, salvages dirty worktree files to
+   `trash/salvage/<dir>/<relpath>`, and removes stale
+   `/tmp/<campaign>-launch.pid` files naming dead processes.
+3. **Launch preflight** — `af run` refuses to start when a configured repo's
+   merge target is dirty, a task references a repo missing from `repos.json`
+   with no default to serve it, or `AF_STATE_DIR`/`AF_REPO_DIR` are relative;
+   `--allow-dirty-base` downgrades the dirty-base check to a warning.
+4. **Turn-cap continuation** — a turn-capped attempt (not timeout/gate) whose
+   branch carries committed, healthy work gets at most one continuation: a
+   fresh attempt in a fresh worktree whose prompt carries the prior
+   transcript tail (`previous-attempt-context`, last ≤ 50 turns); it consumes
+   a retry attempt and must still pass the acceptance gate; per-worker opt-out
+   `"continuation": false`.
+5. **Merge-conflict auto-retry** — a conflicting merge of a gate-passing
+   attempt gets exactly one recovery before failure: abort the merge, rebase
+   the attempt branch onto the current target head, re-run the acceptance
+   gate in the rebased worktree; pass → retry the merge (receipt journals a
+   `merge_retry` phase), fail → archive the branch as today, no leftover
+   merge state in the target.

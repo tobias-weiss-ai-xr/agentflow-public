@@ -71,6 +71,14 @@ fn default_output() -> String {
     "text".to_string()
 }
 
+/// Worker opt-out for turn-cap continuation (spec:
+/// lifecycle/turn-cap-continuation-attempt#continuation-opt-out). Default
+/// true: a worker that sets `"continuation": false` never gets a
+/// continuation dispatch on a capped attempt.
+fn default_continuation() -> bool {
+    true
+}
+
 /// Per-task context injected into the agent prompt via the `{{CONTEXT}}`
 /// placeholder. A single string renders verbatim; an array renders
 /// newline-joined. Empty variants are normalized to NO context at load time
@@ -129,7 +137,36 @@ where
             for v in items {
                 match v {
                     serde_json::Value::String(s) => lines.push(s),
-                    _ => return Err(D::Error::custom("context array entries must be strings")),
+                    // Object entries ({path,url,why} from campaign generators) are
+                    // flattened to "path — why" instead of hard-failing: every
+                    // operator hitting a new tasks.json dialect had to discover
+                    // this error by hand (2026-12-05).
+                    serde_json::Value::Object(mut m) => {
+                        let why = m
+                            .remove("why")
+                            .and_then(|w| w.as_str().map(str::to_string))
+                            .unwrap_or_default();
+                        let head = ["path", "url", "file", "name"]
+                            .iter()
+                            .find_map(|k| m.remove(*k).and_then(|x| x.as_str().map(str::to_string)))
+                            .unwrap_or_default();
+                        let line = match (head.is_empty(), why.is_empty()) {
+                            (false, false) => format!("{head} — {why}"),
+                            (false, true) => head,
+                            (true, false) => why,
+                            (true, true) => {
+                                return Err(D::Error::custom(
+                                    "context object entries need path|url|file|name and/or why",
+                                ))
+                            }
+                        };
+                        lines.push(line);
+                    }
+                    _ => {
+                        return Err(D::Error::custom(
+                            "context array entries must be strings or {path,url} objects",
+                        ))
+                    }
                 }
             }
             if lines.is_empty() {
@@ -144,11 +181,42 @@ where
     }
 }
 
+/// `deps` accepts a bare string or an array of strings (see `Task::deps`).
+fn de_deps_lenient<'de, D>(d: D) -> Result<Vec<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let v = serde_json::Value::deserialize(d)?;
+    match v {
+        serde_json::Value::String(s) => Ok(vec![s]),
+        serde_json::Value::Array(items) => items
+            .into_iter()
+            .map(|x| {
+                x.as_str().map(str::to_string).ok_or_else(|| {
+                    <D::Error as serde::de::Error>::custom("deps entries must be strings")
+                })
+            })
+            .collect(),
+        serde_json::Value::Null => Ok(Vec::new()),
+        _ => Err(<D::Error as serde::de::Error>::custom(
+            "deps must be a string or an array of strings",
+        )),
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
+// Unknown keys are a config error: a task-level `max_attempts` used to vanish here
+// while looking exactly like the (workers.json) retry budget.
+#[serde(default, deny_unknown_fields)]
 pub struct Task {
     pub id: String,
     pub title: String,
+    /// A single dependency may be written as a plain string; one-element arrays
+    /// were always the majority of real configs, and the serde error for the
+    /// shorthand ("invalid type: string, expected a sequence") forced every
+    /// campaign author into a JSON round-trip to find out (2026-12-05).
+    /// Multi-dependency lists are unaffected.
+    #[serde(deserialize_with = "de_deps_lenient")]
     pub deps: Vec<String>,
     pub scope: Vec<String>,
     /// The files the operator BELIEVES the agent must edit (round-12).
@@ -164,6 +232,13 @@ pub struct Task {
     pub touch: Vec<String>,
     pub accept: Option<String>,
     pub acceptance_prose: Option<String>,
+    /// Free-text guidance from the task's author (a human's tasks.json or a
+    /// campaign generator). Rendered into the prompt as `{{NOTES}}`; a template
+    /// that lacks the placeholder gets the notes appended (execute.rs hardening).
+    /// Campaign files have carried this field for years — until a long-running
+    /// campaign's serde silently dropped it and no worker ever saw it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notes: Option<String>,
     pub manual: bool,
     pub priority: Priority,
     pub repo: String,
@@ -259,6 +334,11 @@ pub struct Worker {
     /// Any other value is rejected at load time.
     #[serde(default = "default_output")]
     pub output: String,
+    /// Turn-cap continuation opt-out. Unset/true ⇒ the worker may receive
+    /// one continuation attempt on an exhausted cap; false ⇒ plain retry
+    /// as today (spec: lifecycle/turn-cap-continuation-attempt#continuation-opt-out).
+    #[serde(default = "default_continuation")]
+    pub continuation: bool,
     /// Extra arguments for the agent CLI (per worker). Appended to the
     /// argv AFTER `--model M` and BEFORE `-p @file` (see `spawn_argv`) — so
     /// a caller can reach CLI flags agentflow does not model (`--max-turns`,
@@ -318,6 +398,45 @@ pub struct Worker {
     /// (pi-compatible `mcp.json`, tools as `mcp__<server>__<tool>`).
     #[serde(default)]
     pub mcp: Option<bool>,
+    // ── remote-worker host (spec: remote-worker-second-dev-host) ──────────────────
+    /// An ssh target (an ssh-config name like `mac`, or `user@host`). Absent (the
+    /// default) = the agent runs on the orchestrator, byte-identical to before.
+    /// When set, the builtin agent loop runs ON that host; the acceptance gate and
+    /// the merge stay on the orchestrator (a host may lack the gate toolchain — the
+    /// gate judges the work in the orchestrator's worktree, after the branch is
+    /// fetched back). This is how development is spread over several dev hosts.
+    #[serde(default)]
+    pub host: Option<String>,
+    /// The task repo's checkout path ON the host (absolute). The host checkout must
+    /// share `exchange_remote` with the orchestrator's checkout (a common git remote
+    /// both can fetch/push). Absent = `host_repo` is required and the worker is
+    /// rejected at validate.
+    #[serde(default)]
+    pub host_repo: Option<String>,
+    /// The shared git remote the attempt branch is pushed to (host) and fetched
+    /// from (orchestrator). Default `origin`. The branch name is the campaign's
+    /// normal `<prefix>/<task>` so both sides agree on it.
+    #[serde(default)]
+    pub exchange_remote: Option<String>,
+    /// The model gateway's base URL AS REACHABLE FROM THE HOST, when it differs
+    /// from `api_base` on the orchestrator. Example: litellm bound to 0.0.0.0 on
+    /// the orchestrator is `http://127.0.0.1:4000/v1` there but
+    /// `http://192.0.2.42:4000/v1` from a LAN host. Absent = the host reuses
+    /// `api_base` (correct when both sides share the same network view).
+    #[serde(default)]
+    pub host_api_base: Option<String>,
+    /// The ssh command to reach `host` (default `ssh`). A leading prefix for
+    /// non-default ports/keys — e.g. `ssh -p 2222 -i ~/.ssh/id_ed25519_ansible` —
+    /// or an ssh-config alias (then `host` is just the alias). Whitespace-split
+    /// into argv; `host` is always appended last.
+    #[serde(default)]
+    pub ssh_cmd: Option<String>,
+    /// The agentflow binary path ON THE HOST that runs `af remote-work`. Must be
+    /// a binary built FOR that host's OS/arch — never copy the orchestrator's
+    /// (a Linux ELF does not run on macOS: `exec format error`). Absent = the
+    /// host's PATH `af` (works when the host's PATH points at a current build).
+    #[serde(default)]
+    pub host_af: Option<String>,
 }
 
 impl Default for Worker {
@@ -332,6 +451,7 @@ impl Default for Worker {
             cli: "pi".to_string(),
             command: None,
             output: default_output(),
+            continuation: true,
             args: Vec::new(),
             params_b: None,
             price_per_mtok_usd: None,
@@ -339,6 +459,12 @@ impl Default for Worker {
             max_attempts: None,
             max_in_flight: 0,
             mcp: None,
+            host: None,
+            host_repo: None,
+            exchange_remote: None,
+            host_api_base: None,
+            ssh_cmd: None,
+            host_af: None,
         }
     }
 }
@@ -414,6 +540,9 @@ pub struct Config {
 /// unloadable write (`director::actions::TasksDoc`); construct it through
 /// `load`/serde, never literally.
 #[derive(Debug, Clone, Default, Deserialize)]
+// Same reason as `Task`: a top-level `defaults` block in tasks.json looked like
+// the retry/timeout knobs and was never read.
+#[serde(deny_unknown_fields)]
 pub struct TasksFile {
     #[serde(default)]
     _meta: Option<serde_json::Value>,
@@ -446,8 +575,14 @@ struct WorkersFile {
 pub fn load(tasks_path: &Path, workers_path: &Path) -> Result<Config, String> {
     let tasks_json = std::fs::read_to_string(tasks_path)
         .map_err(|e| format!("read {}: {e}", tasks_path.display()))?;
-    let tf: TasksFile = serde_json::from_str(&tasks_json)
-        .map_err(|e| format!("parse {}: {e}", tasks_path.display()))?;
+    let tf: TasksFile = serde_json::from_str(&tasks_json).map_err(|e| {
+        format!(
+            "parse {}: {}{}",
+            tasks_path.display(),
+            e,
+            dead_knob_hint(&e.to_string())
+        )
+    })?;
 
     let workers_json = std::fs::read_to_string(workers_path)
         .map_err(|e| format!("read {}: {e}", workers_path.display()))?;
@@ -565,6 +700,13 @@ pub struct DirectorConfig {
     pub max_cost_usd: Option<f64>,
     #[serde(default, deserialize_with = "de_check_every_rounds")]
     pub check_every_rounds: Option<u32>,
+    /// The accept gate every task the director adds gets — the author's
+    /// contract for new work: the director plans WHAT (title, scope, deps),
+    /// this defines what counts as done. Placeholders `{{ID}}` and `{{SCOPE}}`
+    /// (the task's scope entries, space-joined). Absent: the director's own
+    /// `accept` is used, as before.
+    #[serde(default)]
+    pub new_task_accept: Option<String>,
 }
 
 impl DirectorConfig {
@@ -800,6 +942,30 @@ fn cost_basis_is_usable(v: f64) -> bool {
 const KNOWN_PROBLEM_MODELS: &[&str] = &["kimi"];
 
 /// Returns warnings (non-fatal) or a hard error.
+/// serde names an unknown key; this names the knob that is real, for the two keys
+/// that have been mistaken for it in practice.
+fn dead_knob_hint(err: &str) -> &'static str {
+    if err.contains("unknown field `defaults`") || err.contains("unknown field `max_attempts`") {
+        " — the retry budget is workers.json `defaults.max_attempts` (per task: run-state hint_budget); \
+         tasks.json has no defaults block and tasks have no max_attempts"
+    } else {
+        ""
+    }
+}
+
+/// A task id is also a git branch name (`tf/<id>-…`), a worktree directory and
+/// a receipt/log file name, so the charset is the one all three accept. `..` and
+/// a leading `-` (option-looking) are excluded even though git tolerates most of it.
+pub(crate) fn valid_task_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id != ".."
+        && id.as_bytes()[0].is_ascii_alphanumeric()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
 pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     // unique ids
@@ -807,6 +973,12 @@ pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>
     for t in tasks {
         if t.id.is_empty() {
             return Err("task with empty id".into());
+        }
+        if !valid_task_id(&t.id) {
+            return Err(format!(
+                "task id {:?}: must match [A-Za-z0-9][A-Za-z0-9._-]* (max 64) — it becomes a branch name, worktree dir and receipt file",
+                t.id
+            ));
         }
         if !seen.insert(t.id.as_str()) {
             return Err(format!("duplicate task id: {}", t.id));
@@ -833,6 +1005,16 @@ pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>
         }
         if w.max_turns == Some(0) {
             return Err(format!("worker \"{}\": max_turns must be >= 1", w.name));
+        }
+        // A remote-worker host must name its checkout: the orchestrator cannot
+        // guess where the repo lives on another machine. host_repo is the only
+        // required pairing; the rest (exchange_remote, host_api_base, ssh_cmd)
+        // have documented defaults.
+        if w.host.is_some() && w.host_repo.as_deref().is_none_or(|v| v.trim().is_empty()) {
+            return Err(format!(
+                "worker \"{}\": a `host` worker requires `host_repo` (the task repo's path on that host)",
+                w.name
+            ));
         }
     }
 
@@ -1093,6 +1275,19 @@ pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>
                 w.name
             ));
         }
+        // Dispatch-preflight hint (2026-12-05): a worker whose API key env var is
+        // not set in THIS environment will fail its first attempt with
+        // `missing-env`. Warn here so the operator notices before launch.
+        if w.enabled {
+            if let Some(var) = w.api_key_env.as_ref().filter(|s| !s.is_empty()) {
+                if std::env::var(var).ok().filter(|v| !v.is_empty()).is_none() {
+                    warnings.push(format!(
+                        "worker \"{}\": api_key_env \"{}\" is not set in this environment — dispatches would fail with missing-env (export it or use systemd-run --setenv)",
+                        w.name, var
+                    ));
+                }
+            }
+        }
     }
     if enabled == 0 {
         return Err("no enabled workers (workers.json needs at least one enabled worker)".into());
@@ -1323,6 +1518,23 @@ pub(crate) fn repo_basename(repo_dir: &Path) -> String {
         .unwrap_or_else(|| "default".to_string())
 }
 
+/// Read `<state_dir>/af-run.meta` ({"tasks":…,"workers":…}) written by
+/// `af run`; absent/unparsable → (None, None).
+fn read_run_meta(state_dir: &Path) -> (Option<PathBuf>, Option<PathBuf>) {
+    let Ok(raw) = std::fs::read(state_dir.join("af-run.meta")) else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return (None, None);
+    };
+    let get = |k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .map(|s| PathBuf::from(s.to_string()))
+    };
+    (get("tasks"), get("workers"))
+}
+
 /// Number of legacy layout entries in `cwd`: a `state/` dir or any `state-*`
 /// entry. Drives the one-line `af campaign migrate` hint. Zero on any read
 /// error (a hint must never break a command).
@@ -1371,6 +1583,18 @@ impl Settings {
         // `af_var`, not `std::env::var`: the legacy TF_* twins must keep
         // working (and warn) here exactly as everywhere else.
         let state_dir = resolve_state_dir(&af_var, &repo_dir);
+        // Task/worker file resolution (2026-12-05 lesson):
+        // explicit AF_TASKS_JSON wins; otherwise an `af-run.meta` written by a
+        // previous `af run` into the STATE DIR is consulted, so `af status`
+        // works from any cwd without re-exporting the launcher env. Only then
+        // fall back to the cwd defaults.
+        let (meta_tasks, meta_workers) = read_run_meta(&state_dir);
+        let path_or = |name: &str, meta: Option<PathBuf>, default: &str| {
+            af_var(name)
+                .map(PathBuf::from)
+                .or(meta)
+                .unwrap_or_else(|| PathBuf::from(default))
+        };
         Settings {
             worktree_root: worktree_root_for(&af_var, &state_dir),
             repo_dir,
@@ -1379,8 +1603,8 @@ impl Settings {
             branch_prefix: env_or("AF_BRANCH_PREFIX", "tf"),
             poll_secs: env_or_int("AF_POLL", 15),
             gate_env: parse_gate_env(&env_or("AF_GATE_ENV", "")),
-            tasks_file: PathBuf::from(env_or("AF_TASKS_JSON", "config/tasks.json")),
-            workers_file: PathBuf::from(env_or("AF_WORKERS_JSON", "config/workers.json")),
+            tasks_file: path_or("AF_TASKS_JSON", meta_tasks, "config/tasks.json"),
+            workers_file: path_or("AF_WORKERS_JSON", meta_workers, "config/workers.json"),
             prompt_file: prompt_file_override(&|n| std::env::var(n).ok()),
             agent_timeout_s: env_or_int("AF_AGENT_TIMEOUT_S", 3600),
             agent_stall_s: env_or_int("AF_AGENT_STALL_S", 0),
@@ -1559,8 +1783,210 @@ pub fn env_lookup_pairs(names: &[&str]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    // spec: lifecycle/turn-cap-continuation-attempt#continuation-opt-out
+    #[test]
+    fn worker_continuation_defaults_true_and_opt_out_parses_false() {
+        let on = load_workers_str(
+            r#"{"defaults":{"max_attempts":2},"workers":[{"name":"w","provider":"openai","model":"m","enabled":true,"cli":"sh","command":"echo {prompt}"}]}"#,
+        )
+        .unwrap();
+        assert!(
+            on.workers[0].continuation,
+            "unset continuation defaults true"
+        );
+        let off = load_workers_str(
+            r#"{"defaults":{"max_attempts":2},"workers":[{"name":"w","provider":"openai","model":"m","enabled":true,"cli":"sh","command":"echo {prompt}","continuation":false}]}"#,
+        )
+        .unwrap();
+        assert!(
+            !off.workers[0].continuation,
+            "continuation:false is the opt-out"
+        );
+    }
+
+    #[test]
+    fn deps_accepts_bare_string_and_array() {
+        let base = r#"{"id":"T1","title":"t","scope":[],"manual":false,"priority":1,"repo":"r""#;
+        let t: Task = serde_json::from_str(&format!("{base},\"deps\":\"A\"}}")).unwrap();
+        assert_eq!(t.deps, ["A"]);
+        let t: Task = serde_json::from_str(&format!("{base},\"deps\":[]}}")).unwrap();
+        assert!(t.deps.is_empty());
+    }
+
+    #[test]
+    fn context_accepts_object_entries_flattened() {
+        let t: Task = serde_json::from_str(
+            r#"{"id":"T","title":"t","deps":[],"scope":[],"manual":false,"priority":1,"repo":"r","context":[{"path":"a/b.yaml","why":"reference"}]}"#,
+        )
+        .unwrap();
+        match t.context {
+            Some(TaskContext::Lines(l)) => assert_eq!(l, ["a/b.yaml — reference"]),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn worker_with_empty_name_is_rejected() {
+        let err = load_workers_str(
+            r#"{"defaults":{},"workers":[{"name":"","provider":"x","model":"m","enabled":true,"cli":"sh"}]}"#,
+        )
+        .unwrap_err();
+        assert!(err.contains("empty name"), "{err}");
+    }
+
+    #[test]
+    fn context_object_with_neither_head_nor_why_is_rejected() {
+        // A context object carrying path/url/file/name is a head; one with
+        // only `why` keeps the why; one with neither is a hard error.
+        let t: Result<Task, _> = serde_json::from_str(
+            r#"{"id":"T","title":"t","deps":[],"scope":[],"manual":false,"priority":1,"repo":"r","context":[{"notes":"x"}]}"#,
+        );
+        assert!(t.is_err(), "neither head nor why must be rejected");
+        let t: Task = serde_json::from_str(
+            r#"{"id":"T","title":"t","deps":[],"scope":[],"manual":false,"priority":1,"repo":"r","context":[{"why":"only why"}]}"#,
+        )
+        .unwrap();
+        match t.context {
+            Some(TaskContext::Lines(l)) => assert_eq!(l, ["only why"]),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn deps_rejects_non_string_entries() {
+        let err: Result<Task, _> = serde_json::from_str(
+            r#"{"id":"T","title":"t","scope":[],"manual":false,"priority":1,"repo":"r","deps":[42]}"#,
+        );
+        assert!(err.is_err(), "numeric deps entry must be rejected");
+
+        // deps: null is tolerated as an empty list.
+        let t: Task = serde_json::from_str(
+            r#"{"id":"T","title":"t","scope":[],"manual":false,"priority":1,"repo":"r","deps":null}"#,
+        )
+        .unwrap();
+        assert!(t.deps.is_empty());
+    }
+
+    #[test]
+    fn read_run_meta_tolerates_absent_and_malformed() {
+        let dir = std::env::temp_dir().join(format!("af-meta-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Absent file: (None, None).
+        assert_eq!(read_run_meta(&dir), (None, None));
+        // Unparsable JSON: (None, None).
+        std::fs::write(dir.join("af-run.meta"), "not json{{").unwrap();
+        assert_eq!(read_run_meta(&dir), (None, None));
+        // Valid: paths through the get closure.
+        std::fs::write(
+            dir.join("af-run.meta"),
+            r#"{"tasks":"t.json","workers":"w.json"}"#,
+        )
+        .unwrap();
+        let (t, w) = read_run_meta(&dir);
+        assert_eq!(
+            t.map(|p| p.to_string_lossy().into_owned()),
+            Some("t.json".into())
+        );
+        assert_eq!(
+            w.map(|p| p.to_string_lossy().into_owned()),
+            Some("w.json".into())
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_module_map_path_handles_all_four_shapes() {
+        let bare = Path::new("tasks.json");
+        assert_eq!(
+            resolve_module_map_path(bare, Path::new("map.json")),
+            PathBuf::from("map.json"),
+            "no parent: declared path as-is"
+        );
+        let nested = Path::new("/cfg/tasks.json");
+        assert_eq!(
+            resolve_module_map_path(nested, Path::new("map.json")),
+            PathBuf::from("/cfg/map.json"),
+            "relative resolves against the tasks file's parent"
+        );
+        assert_eq!(
+            resolve_module_map_path(nested, &PathBuf::from("/abs/map.json")),
+            PathBuf::from("/abs/map.json"),
+            "absolute passes through"
+        );
+    }
+
+    #[test]
+    fn host_worker_without_host_repo_is_rejected() {
+        let w = Worker {
+            name: "remote".into(),
+            provider: "openai".into(),
+            model: "m".into(),
+            cli: "builtin".into(),
+            api_base: Some("http://localhost:9".into()),
+            host: Some("some-host".into()),
+            host_repo: None,
+            enabled: true,
+            ..Default::default()
+        };
+        let err = validate(&[], &[w]).unwrap_err();
+        assert!(err.contains("host_repo"), "{err}");
+        // And the empty-string variant is the same rejection (fresh worker to
+        // avoid the move above).
+        let w2 = Worker {
+            name: "remote".into(),
+            provider: "openai".into(),
+            model: "m".into(),
+            cli: "builtin".into(),
+            api_base: Some("http://localhost:9".into()),
+            host: Some("some-host".into()),
+            host_repo: Some(" ".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        let err = validate(&[], &[w2]).unwrap_err();
+        assert!(err.contains("host_repo"), "{err}");
+    }
+
+    #[test]
+    fn command_template_without_prompt_placeholder_is_warned() {
+        let w = Worker {
+            name: "cliw".into(),
+            provider: "openai".into(),
+            model: "m".into(),
+            cli: "sh".into(),
+            command: Some("run-it".into()), // no {{prompt}}
+            enabled: true,
+            ..Default::default()
+        };
+        let warnings = validate(&[], &[w]).unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("does not contain '{prompt}'")),
+            "missing-placeholder warning expected: {warnings:?}"
+        );
+    }
+
+    #[test]
+    fn de_limit_and_max_cost_reject_non_numeric_and_explain_the_field() {
+        // max_rounds/max_new_tasks/check_every_rounds share de_limit.
+        let err = serde_json::from_str::<TasksFile>(
+            r#"{"goal":{"statement":"x","director":{"worker":"w","max_rounds":"many"}},"tasks":[]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("max_rounds"), "{err}");
+        let err = serde_json::from_str::<TasksFile>(
+            r#"{"goal":{"statement":"x","director":{"worker":"w","max_cost_usd":"free"}},"tasks":[]}"#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("max_cost_usd"), "{err}");
+    }
 
     fn wt(path: &Path, s: &str) {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -1825,6 +2251,70 @@ mod tests {
     }
 
     #[test]
+    // A task id becomes a branch name (`tf/<id>-rejected-<ts>`), a worktree dir and a
+    // receipt/log file name. A 2026-12-02 campaign: the director added 24 tasks with
+    // ids like "t hosts shapes float box"; every attempt died at `git worktree add`
+    // ("not a valid branch name") and the check rounds burned the whole budget.
+    fn task_id_must_be_a_safe_branch_name() {
+        for bad in [
+            "t hosts shapes float box",
+            "a/b",
+            "..",
+            "-lead",
+            "a b",
+            "x".repeat(65).as_str(),
+        ] {
+            let d = tmpdir(&format!("cfg-badid-{}", bad.len()));
+            wt(
+                &d.join("tasks.json"),
+                &format!(r#"{{ "tasks": [{{"id":"{bad}","title":"x","accept":"true"}}]}}"#),
+            );
+            wt(
+                &d.join("workers.json"),
+                r#"{ "workers": [{"name":"w1","provider":"p","model":"m"}]}"#,
+            );
+            let e = load(&d.join("tasks.json"), &d.join("workers.json")).unwrap_err();
+            assert!(e.contains("task id"), "{bad:?}: {e}");
+        }
+        for good in [
+            "MY-CAMPAIGN-BOX",
+            "t-hosts-shapes-any-box",
+            "a.b_c1",
+            "X".repeat(64).as_str(),
+        ] {
+            assert!(valid_task_id(good), "{good}");
+        }
+    }
+
+    #[test]
+    // Unknown keys in tasks.json used to vanish silently: a task-level `max_attempts`
+    // and a top-level `defaults` block looked like the real knobs and were never read
+    // (a relaunch deadlocked on exactly that). serde now names the key and
+    // the error names the knob that is real.
+    fn unknown_task_keys_are_rejected_with_the_real_knob_named() {
+        let d = tmpdir("cfg-unknown");
+        wt(
+            &d.join("workers.json"),
+            r#"{ "workers": [{"name":"w1","provider":"p","model":"m"}]}"#,
+        );
+        wt(
+            &d.join("tasks.json"),
+            r#"{ "defaults": {"max_attempts": 6}, "tasks": [
+                {"id":"A","title":"x","accept":"true"}] }"#,
+        );
+        let e = load(&d.join("tasks.json"), &d.join("workers.json")).unwrap_err();
+        assert!(e.contains("unknown field `defaults`"), "{e}");
+        assert!(e.contains("workers.json `defaults.max_attempts`"), "{e}");
+        wt(
+            &d.join("tasks.json"),
+            r#"{ "tasks": [{"id":"A","title":"x","accept":"true","max_attempts":3}] }"#,
+        );
+        let e = load(&d.join("tasks.json"), &d.join("workers.json")).unwrap_err();
+        assert!(e.contains("unknown field `max_attempts`"), "{e}");
+        assert!(e.contains("workers.json `defaults.max_attempts`"), "{e}");
+    }
+
+    #[test]
     // spec: config/per-task-turn-cap-and-readonly-task-fields#readonly-parses-and-validates
     fn readonly_with_accept_rejected() {
         let d = tmpdir("cfg-readonly");
@@ -2030,7 +2520,7 @@ mod tests {
     // spec: config/api-key-env-unset-warns-at-validate-time
     // long-running campaign lesson (2026-11-23): a worker whose api_key_env names a
     // variable that is unset in the dispatch environment runs every attempt
-    // keyless — the port-1000 loop burned its whole 1092-run budget that
+    // keyless — the wo-port1000 loop burned its whole 1092-run budget that
     // way (`No API key found for openai.` on every agent, zero merges).
     // Detectable before dispatch, so flag it at validate time.
     fn api_key_env_unset_warns() {

@@ -125,7 +125,8 @@ fn outcome_name(o: &Outcome) -> &'static str {
 /// agree.
 pub fn classify_failure(error: &str) -> &'static str {
     let e = error.to_ascii_lowercase();
-    const INFRA: [&str; 21] = [
+    const INFRA: [&str; 22] = [
+        "worktree",   // `worktree add failed`: the environment broke before the agent started
         "harness",    // native harness failures incl. `turn cap`, provider error, `stop=Timeout`
         "timeout",    // total agent timeout
         "stall",      // stall watchdog
@@ -392,9 +393,10 @@ fn escalate_turns(
         .filter_map(|rest| rest.split_whitespace().next())
         .filter_map(|n| n.parse::<u32>().ok())
         .max();
-    reached
-        .map(|cap| cap.saturating_mul(2).min(TURN_CAP_CEILING))
-        .or(base)
+    // The bound sits above the worker's own cap: an "escalation" below the
+    // configured max_turns hands the retry less than the attempt that died.
+    let bound = TURN_CAP_CEILING.max(base.unwrap_or(0).saturating_mul(2));
+    reached.map(|cap| cap.saturating_mul(2).min(bound)).or(base)
 }
 
 /// Effect-sandwich journal (pi-durable): persist one attempt-phase boundary
@@ -453,16 +455,49 @@ fn execute_attempt(
 
     // Multi-repo (ADR-11): worktree, branch, and merge target the task's repo.
     let repo = ctx.cfg.repo_dir_for(task, &ctx.st.repo_dir);
+    // Turn-cap continuation (spec: lifecycle/turn-cap-continuation-attempt):
+    // the run loop arms this phase on a healthy capped attempt; the next
+    // dispatch is a FRESH agent run whose prompt carries the prior attempt's
+    // transcript tail. It must not degrade into a gate-only retry of the
+    // durable capped branch (that would never invoke the agent). Keeping the
+    // phase (instead of overwriting it with Spawned) also marks the
+    // continuation attempt itself: if IT hits the cap, the loop sees the
+    // phase and refuses a second continuation. RerunAgent resume semantics
+    // are identical for both phases.
+    let is_continuation = ctx
+        .store
+        .load()
+        .get(id)
+        .and_then(|s| s.phase)
+        .is_some_and(|p| p == AttemptPhase::TurnCapContinuation);
+    let prior_context = if is_continuation {
+        let raw = fs::read_to_string(log_path.with_extension("jsonl")).ok();
+        raw.and_then(|s| {
+            crate::transcript::previous_attempt_context(
+                &s,
+                crate::transcript::MAX_CONTINUATION_TURNS,
+            )
+        })
+    } else {
+        None
+    };
     // Cost fix (gate flakes must not discard paid agent work): when the
     // agent's committed work is still durable on the attempt branch — a
     // previous attempt of this task failed ONLY at the gate — attach to
     // that branch and re-run just the gate. The agent is never invoked
-    // again for work it already committed.
-    let (wt, reused) =
+    // again for work it already committed. A continuation is the exception:
+    // it is a fresh agent run in a fresh worktree (spec).
+    let (wt, reused) = if is_continuation {
+        match worktree::create(&repo, &ctx.st.worktree_root, id, &ctx.st.branch_prefix) {
+            Ok(w) => (w, false),
+            Err(e) => return (Outcome::Failed(e), Spend::default(), None),
+        }
+    } else {
         match materialize_worktree(&repo, &ctx.st.worktree_root, id, &ctx.st.branch_prefix) {
             Ok(w) => w,
             Err(e) => return (Outcome::Failed(e), Spend::default(), None),
-        };
+        }
+    };
     let wt_path = &wt.path;
     // Token usage lifted out of the agent's JSON transcript, when the
     // worker opted into json output mode. Every failure path that did not
@@ -476,7 +511,9 @@ fn execute_attempt(
     // Effect sandwich, boundary 1 (commit intent BEFORE the effect): the
     // attempt is live — worktree ready, agent about to spawn. A crash from
     // here resumes as RerunAgent (the agent's outcome is not durable yet).
-    record_phase(ctx, id, AttemptPhase::Spawned);
+    if !is_continuation {
+        record_phase(ctx, id, AttemptPhase::Spawned);
+    }
 
     let log = std::cell::RefCell::new(
         fs::OpenOptions::new()
@@ -505,7 +542,7 @@ fn execute_attempt(
         append("-- gate-only retry on committed agent work --");
     } else {
         // 1) Render + write prompt.
-        let prompt = {
+        let mut prompt = {
             let context = failure_context(&ctx.store.load_receipts(), id, attempt);
             render_prompt(
                 &ctx.st,
@@ -516,6 +553,10 @@ fn execute_attempt(
                 ctx.cfg.defaults.max_attempts,
             )
         };
+        if let Some(c) = prior_context.as_deref() {
+            prompt.push_str("\n\n");
+            prompt.push_str(c);
+        }
         // Absolute: the prompt path crosses the process boundary into the
         // agent's cwd (a worktree) — a relative state_dir would point at a
         // path that doesn't exist there (gitignored state, e.g.).
@@ -567,13 +608,62 @@ fn execute_attempt(
         // is logged by the harness itself. Its outcome synthesizes the SAME
         // CmdKind contract as a CLI child, so all downstream handling
         // (work integrity, gate, merge, retry memory) is byte-identical.
-        let agent_out = if native {
+        //
+        // Remote host (spec: remote-worker-second-dev-host): a native worker
+        // with `host` set runs the SAME agent loop on another machine over
+        // ssh (`af remote-work`). The worktree, acceptance gate and merge
+        // stay on the orchestrator; the attempt branch travels via the
+        // worker's `exchange_remote` (a git remote both sides share). The
+        // host is only required to run the agent loop: git, cargo and the
+        // model gateway. This is how development spreads over several hosts.
+        let agent_out = if native && worker.host.is_some() {
+            let ro = dispatch_remote_worker(
+                ctx,
+                worker,
+                task,
+                id,
+                attempt,
+                &prompt,
+                &repo,
+                &wt,
+                &mut append,
+            );
+            match ro {
+                Ok((out, remote_spend)) => {
+                    spend.tokens = remote_spend.tokens;
+                    spend.turns = remote_spend.turns;
+                    spend.prompt_tokens = remote_spend.prompt_tokens;
+                    spend.completion_tokens = remote_spend.completion_tokens;
+                    out
+                }
+                Err(reason) => {
+                    let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+                    cleanup_after_preserved(&repo, &wt, &kept);
+                    return (
+                        Outcome::Failed(format!("remote host: {reason}{kept}")),
+                        spend,
+                        None,
+                    );
+                }
+            }
+        } else if native {
             let out = crate::harness::run(
                 worker,
                 &prompt,
                 wt_path,
                 &ctx.st,
-                escalate_turns(&ctx.store.load_receipts(), id, attempt, task.max_turns),
+                escalate_turns(
+                    &ctx.store.load_receipts(),
+                    id,
+                    attempt,
+                    // The cap this attempt would get WITHOUT escalation (worker
+                    // or task): the bound must sit above it, not above None.
+                    Some(crate::harness::effective_max_turns(
+                        worker,
+                        &ctx.st,
+                        task.max_turns,
+                    )),
+                ),
                 &task.scope,
                 task.readonly,
                 &append,
@@ -639,6 +729,10 @@ fn execute_attempt(
         // out of it. Text mode keeps the raw combined stream, byte-identical
         // to the legacy behaviour.
         let body = if worker.output == "json" {
+            // The raw JSONL transcript is what a turn-cap continuation reads
+            // for its `previous-attempt-context` tail (the log is the RENDERED
+            // stream, deliberately not re-parsed as JSON).
+            let _ = fs::write(log_path.with_extension("jsonl"), &agent_out.stdout);
             let t = crate::transcript::parse(&agent_out.stdout);
             if let Some(u) = t.usage {
                 spend.tokens = Some(u.total_tokens);
@@ -981,6 +1075,286 @@ fn execute_attempt(
     (Outcome::Merged, spend, contracts)
 }
 
+/// Dispatch a native worker's agent loop to its `host` over ssh (the
+/// remote-worker second-dev-host path). Returns the same `(CmdOut, Spend)`
+/// contract a local `harness::run` synthesizes, so every downstream step
+/// (work integrity, gate, merge, retry memory) is byte-identical.
+///
+/// The host runs `af remote-work` with the prompt on stdin: it checks out the
+/// attempt branch at the shared base, runs the same agent loop, commits, and
+/// pushes the branch to `exchange_remote`. We then fetch that branch into our
+/// own worktree and fast-forward it; the gate and merge run here, on the
+/// orchestrator, exactly as for a local worker. The host only needs the agent
+/// loop's toolchain (git, cargo, the model gateway) — not the gate's.
+#[allow(clippy::too_many_arguments)] // flat attempt transport bundle, see `execute_attempt`
+fn dispatch_remote_worker(
+    ctx: &ExecCtx,
+    worker: &Worker,
+    task: &crate::config::Task,
+    id: &str,
+    attempt: u32,
+    prompt: &str,
+    repo: &Path,
+    wt: &worktree::Worktree,
+    append: &mut dyn FnMut(&str),
+) -> Result<(crate::subprocess::CmdOut, Spend), String> {
+    use crate::subprocess::{run_with_stall_input, CmdOut, EnvMode};
+    use std::time::Duration;
+
+    let host = worker.host.clone().unwrap_or_default();
+    let host_repo = worker
+        .host_repo
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .ok_or_else(|| format!("worker {} has a host but no host_repo", worker.name))?;
+    let exchange = worker
+        .exchange_remote
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "origin".to_string());
+    // The model gateway as addressed FROM the host (the orchestrator's local
+    // gateway is 127.0.0.1 locally but a LAN IP from a second box).
+    let host_api_base = worker
+        .host_api_base
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .or_else(|| worker.api_base.clone())
+        .unwrap_or_default();
+    // The base the host builds its worktree from: the orchestrator's current
+    // checkout branch (the same ref the local worktree forked from).
+    let base =
+        worktree::current_branch(repo).map_err(|e| format!("cannot determine base branch: {e}"))?;
+
+    // The ssh argv: `ssh [prefix] <host> af remote-work --task ...`. ssh_cmd is
+    // a whitespace-split prefix (for non-default ports/keys); the prompt rides
+    // stdin, so nothing here is quote-sensitive.
+    let ssh_prefix: Vec<String> = worker
+        .ssh_cmd
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| v.split_whitespace().map(str::to_string).collect())
+        .unwrap_or_else(|| vec!["ssh".to_string()]);
+    // ssh_prefix[0] is the binary (run below via cmd); the rest are its
+    // options (-p/-i/...), then the host, then the remote command.
+    // The remote command travels to ssh as a SINGLE argv string (the remote
+    // shell parses it). ssh argv = [ssh options..., host, "<full command>"].
+    // Match the local native path exactly: the remote agent gets the ESCALATED
+    // turn cap (escalate_turns reads prior receipts) so a turn-capped retry
+    // re-paid for the same work still escalates, byte-identical to local.
+    let max_turns = escalate_turns(
+        &ctx.store.load_receipts(),
+        id,
+        attempt,
+        Some(crate::harness::effective_max_turns(
+            worker,
+            &ctx.st,
+            task.max_turns,
+        )),
+    )
+    .unwrap_or_else(|| crate::harness::effective_max_turns(worker, &ctx.st, task.max_turns));
+    // ssh does NOT forward arbitrary env to the remote shell (SendEnv is off by
+    // default), so the API key must ride the remote command string itself - a
+    // shell `export` in front of the command, quoted with Rust {:?} so the
+    // value survives the remote shell's word-splitting. Only the declared key
+    // is ever forwarded (same sandbox discipline as a local spawn).
+    let key_prefix = match worker.api_key_env.as_ref() {
+        Some(k) => match std::env::var(k) {
+            // Single-quoted for the REMOTE shell: an API key must not be
+            // word-split or glob-expanded; the only character that breaks a
+            // single-quoted shell literal is a single quote (keys do not
+            // contain one; a key that did would need the ''\x27'' escape,
+            // which we refuse to guess at).
+            Ok(v) if !v.is_empty() => format!("export {k}='{}'; ", v),
+            _ => String::new(),
+        },
+        None => String::new(),
+    };
+    // The agentflow binary on the host (must be built FOR the host OS — never
+    // copied across; host_af names the path, default the host's PATH `af`).
+    let host_af = worker
+        .host_af
+        .clone()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| "af".to_string());
+    let mut remote_cmd = format!("{}{} remote-work --task {id} --branch {} --base {} --exchange {} --repo {} --api-base {} --model {} --max-turns {} --timeout {}", key_prefix, host_af, wt.branch, base, exchange, host_repo, host_api_base, worker.model, max_turns, ctx.st.agent_timeout_s);
+    if let Some(k) = worker.api_key_env.clone() {
+        remote_cmd.push_str(&format!(" --api-key-env {}", k));
+    }
+    if task.readonly {
+        remote_cmd.push_str(" --readonly");
+    }
+    for sc in &task.scope {
+        remote_cmd.push_str(&format!(" --scope {}", sc));
+    }
+    let mut args: Vec<String> = ssh_prefix[1..].to_vec();
+    args.push(host.clone());
+    args.push(remote_cmd);
+    let ssh_bin = ssh_prefix
+        .first()
+        .cloned()
+        .unwrap_or_else(|| "ssh".to_string());
+    let timeout = Duration::from_secs(ctx.st.agent_timeout_s + 300);
+    let stall = if ctx.st.agent_stall_s == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(ctx.st.agent_stall_s))
+    };
+    // Forward ONLY the API key env the worker declared (sandbox layer 1, same
+    // as a local spawn): the host's af reads it for harness::run.
+    let mut env: Vec<(String, String)> = Vec::new();
+    if let Some(k) = worker.api_key_env.clone() {
+        if let Ok(v) = std::env::var(&k) {
+            if !v.is_empty() {
+                env.push((k, v));
+            }
+        }
+    }
+    let out = run_with_stall_input(
+        &ssh_bin,
+        &args,
+        None,
+        &env,
+        EnvMode::Inherit,
+        timeout,
+        stall,
+        Some(prompt.as_bytes()),
+    );
+    let body = out.combined();
+    if !body.is_empty() {
+        append(&body);
+    }
+
+    if !out.passed() {
+        // Parse the verdict detail if the host got far enough to emit one.
+        let detail = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("REMOTE_VERDICT:"))
+            .next_back()
+            .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok())
+            .and_then(|v| v.get("detail").and_then(|d| d.as_str()).map(str::to_string))
+            .unwrap_or_else(|| format!("ssh exited {:?} ({:?})", out.code, out.kind));
+        return Err(format!("remote agent unreachable/failed: {detail}"));
+    }
+
+    // Fetch the host's attempt branch into a TEMP ref (fetching into the
+    // local branch would target the checked-out branch - git refuses that),
+    // then fast-forward the worktree to it. The local worktree was created at
+    // the same base, so the fetched tip is strictly ahead; ff-only is the
+    // safety check (never clobber local work).
+    let branch = wt.branch.clone();
+    // dst is a refs/ namespace (never a checked-out branch, never under
+    // refs/remotes where git enforces fast-forward on branch-tracking refs).
+    // Drop any stale ref first so the fetch is always a fresh placement.
+    let fetch_ref = format!("refs/wo/remote-fetch/{branch}");
+    let _ = std::process::Command::new("git")
+        .args(["update-ref", "-d", &fetch_ref])
+        .current_dir(repo)
+        .output();
+    let fetch = std::process::Command::new("git")
+        .args(["fetch", &exchange, &format!("{branch}:{fetch_ref}")])
+        .current_dir(repo)
+        .output()
+        .map_err(|e| format!("fetch into {fetch_ref} failed: {e}"))?;
+    if !fetch.status.success() {
+        return Err(format!(
+            "git fetch into {fetch_ref} failed: {}",
+            String::from_utf8_lossy(&fetch.stderr)
+        ));
+    }
+    // The worktree branch was just created at the shared base (or re-created
+    // this attempt); the host's tip is the authoritative attempt result.
+    // reset --hard adopts it (a ff-only merge would refuse if a prior attempt
+    // left a divergent commit at the same position).
+    let ff = std::process::Command::new("git")
+        .args(["reset", "--hard", &fetch_ref])
+        .current_dir(&wt.path)
+        .output()
+        .map_err(|e| format!("reset worktree to {fetch_ref} failed: {e}"))?;
+    if !ff.status.success() {
+        return Err(format!(
+            "reset worktree to {fetch_ref} failed: {}",
+            String::from_utf8_lossy(&ff.stderr)
+        ));
+    }
+
+    // Parse the host verdict (its last REMOTE_VERDICT: line).
+    let verdict = body
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("REMOTE_VERDICT:"))
+        .next_back()
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(j).ok());
+
+    // Synthesize the SAME CmdOut contract the local native path produces, so the
+    // downstream `committed_ahead` fall-through judges this remote work exactly as
+    // it judges local: a turn-capped agent that PUSHED its work is not a failure -
+    // the acceptance gate is the judge, not the exit code. Only a genuinely broken
+    // transport (no verdict at all) returns here as an Err (the branch was never
+    // pushed, so there is nothing for the gate to see).
+    let verdict = verdict.ok_or_else(|| {
+        "no REMOTE_VERDICT from the host - the ssh session died before the agent finished (nothing was pushed)".to_string()
+    })?;
+    let pushed = verdict
+        .get("pushed")
+        .and_then(|x| x.as_bool())
+        .unwrap_or(false);
+    if !pushed {
+        return Err(format!(
+            "remote agent did not push its branch ({}): {}",
+            verdict.get("stop").and_then(|s| s.as_str()).unwrap_or("?"),
+            verdict
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or("no error detail")
+        ));
+    }
+    let (tokens, turns, pt, ct) = (
+        verdict.get("total_tokens").and_then(|x| x.as_u64()),
+        verdict
+            .get("turns")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as u32),
+        verdict.get("prompt_tokens").and_then(|x| x.as_u64()),
+        verdict.get("completion_tokens").and_then(|x| x.as_u64()),
+    );
+    let stop = match verdict.get("stop").and_then(|s| s.as_str()) {
+        Some(s) if s.starts_with("Normal") => crate::harness::Stop::Normal,
+        Some(s) if s.starts_with("TurnCap") => crate::harness::Stop::TurnCap,
+        Some(s) if s.starts_with("Timeout") => crate::harness::Stop::Timeout,
+        Some(s) if s.starts_with("ProviderError") => crate::harness::Stop::ProviderError,
+        _ => crate::harness::Stop::Normal,
+    };
+    append(&format!(
+        "harness (remote): stop={:?} turns={} tokens={}",
+        stop,
+        turns.unwrap_or(0),
+        tokens.unwrap_or(0)
+    ));
+    let sp = Spend {
+        tokens,
+        turns,
+        prompt_tokens: pt,
+        completion_tokens: ct,
+        cost_micros: None,
+    };
+    Ok((
+        CmdOut {
+            kind: stop.cmd_kind(),
+            code: if stop == crate::harness::Stop::Normal {
+                Some(0)
+            } else {
+                None
+            },
+            stdout: String::new(),
+            stderr: verdict
+                .get("error")
+                .and_then(|e| e.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
+        sp,
+    ))
+}
+
 fn cleanup(repo: &Path, wt: &worktree::Worktree) {
     worktree::remove(repo, wt);
 }
@@ -1275,6 +1649,24 @@ fn command_argv(tpl: &str, prompt_path: &Path) -> (String, Vec<String>) {
     (shell.to_string(), vec![flag, rendered])
 }
 
+/// Read the configured prompt template. A miss is reported, not swallowed: a
+/// launcher started `af run` from a different checkout, the legacy relative
+/// path `prompts/worker.md` did not exist there, and every attempt then
+/// warned that "the template omits {{NOTES}}" — describing the built-in
+/// fallback, never saying the author's file was never read.
+fn read_prompt_template(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| {
+        let cwd = std::env::current_dir()
+            .map(|c| c.display().to_string())
+            .unwrap_or_else(|_| "?".into());
+        format!(
+            "prompt template {} not readable ({e}; cwd {cwd}) — using the built-in template; \
+             set AF_PROMPT_FILE or run from the af repo",
+            path.display()
+        )
+    })
+}
+
 /// Built-in prompt template used when `Settings.prompt_file` is unset
 /// (missing/unreadable file ⇒ this constant). Carries every placeholder
 /// (`{{TASK_ID}}`, `{{TASK_TITLE}}`, `{{SCOPE}}`, `{{ACCEPTANCE}}`,
@@ -1304,6 +1696,9 @@ Work on TASK_ID only. Do not touch files outside the allowed scope.
 {{#CONTEXT}}Task context:
 {{CONTEXT}}
 {{/CONTEXT}}
+{{#NOTES}}Notes from the task's author:
+{{NOTES}}
+{{/NOTES}}
 {{#MEMORY}}Persistent memory: use the memory_search/memory_store/memory_stats
 tools to consult prior learnings before starting and to record durable
 insights before finishing.
@@ -1329,7 +1724,13 @@ pub fn render_prompt(
 ) -> String {
     // A configured template wins; if it is unreadable/missing we fall back
     // to the built-in DEFAULT_PROMPT (which carries every placeholder).
-    let custom = fs::read_to_string(&st.prompt_file).ok();
+    let custom = match read_prompt_template(&st.prompt_file) {
+        Ok(t) => Some(t),
+        Err(warning) => {
+            eprintln!("af: warning: {warning}");
+            None
+        }
+    };
     let template = custom.as_deref().unwrap_or(DEFAULT_PROMPT);
     let scope = if task.scope.is_empty() {
         "*".to_string()
@@ -1382,6 +1783,7 @@ pub fn render_prompt(
         ("{{PREVIOUS_ERROR}}", previous_error),
         ("{{ATTEMPT}}", attempt_facts.as_str()),
         ("{{MAX_ATTEMPTS}}", max_attempts_facts.as_str()),
+        ("{{NOTES}}", task.notes.as_deref().unwrap_or("")),
     ];
     let mut out = template.to_string();
     for (k, v) in map {
@@ -1390,6 +1792,8 @@ pub fn render_prompt(
     out = render_conditional_section(&out, "CONTEXT", has_context);
     out = render_conditional_section(&out, "CONFLICT", has_conflict);
     out = render_conditional_section(&out, "MEMORY", has_memory);
+    let has_notes = task.notes.as_ref().is_some_and(|n| !n.trim().is_empty());
+    out = render_conditional_section(&out, "NOTES", has_notes);
     out = strip_scope_markers(&out);
 
     // Hardening: a configured template that omits a placeholder would
@@ -1422,6 +1826,16 @@ pub fn render_prompt(
             );
             out.push_str(&format!(
                 "\n\n## Acceptance gate command (auto-appended)\n{accept_cmd}\n"
+            ));
+        }
+        if has_notes && missing("{{NOTES}}") {
+            eprintln!(
+                "af: warning: prompt template {} omits {{{{NOTES}}}} — appending task notes",
+                st.prompt_file.display()
+            );
+            out.push_str(&format!(
+                "\n\n## Notes (auto-appended)\n{}\n",
+                task.notes.as_deref().unwrap_or("")
             ));
         }
         if has_context && !tpl.contains("{{CONTEXT}}") {
@@ -1642,9 +2056,9 @@ mod tests {
         assert_eq!(argv[0], "pi", "unset wrapper is a no-op");
     }
 
-    #[test]
     // spec: config/worker-schema-loading#mcp-false-adds-the-pi-kill-switch
     // spec: config/worker-schema-loading#mcp-false-leaves-other-clis-untouched
+    #[test]
     fn spawn_argv_no_mcp_only_for_pi_worker_with_mcp_false() {
         let mut st = Settings::from_env();
         st.sandbox_cmd = vec![];
@@ -1935,6 +2349,10 @@ mod tests {
             "cannot write prompt: read-only file system",
             "cannot commit the agent's uncommitted work: index.lock exists",
             "cannot compute attempt diff (main...HEAD): fatal: bad revision",
+            // 2026-12-02: 24 tasks whose ids were not branch names died
+            // here before any agent ran — and were booked as 24 verdicts against
+            // the WORKER. The environment failed; the agent never started.
+            "worktree add failed (NonZero): Preparing worktree (new branch 'tf/t hosts ai client')",
         ];
         for e in infra {
             assert_eq!(classify_failure(e), "infra", "expected infra for: {e}");
@@ -2067,6 +2485,20 @@ mod tests {
             receipt_of("A", 2, "failed", Some("harness: turn cap 128 reached")),
         ];
         assert_eq!(escalate_turns(&rs, "A", 3, Some(12)), Some(128));
+    }
+
+    #[test]
+    // The bound must sit ABOVE the worker's own cap: with max_turns 160 and a
+    // prior cap of 160, "escalation" clamped to 128 and gave the retry LESS
+    // than the attempt that died (2026-12-02 line-item, attempt 4).
+    fn escalate_turns_never_goes_below_the_configured_cap() {
+        let rs = vec![receipt_of(
+            "A",
+            2,
+            "failed",
+            Some("harness: turn cap 160 reached"),
+        )];
+        assert_eq!(escalate_turns(&rs, "A", 5, Some(160)), Some(320));
     }
 
     #[test]
@@ -2224,6 +2656,79 @@ b.md"
         let mut st = Settings::from_env();
         st.prompt_file = prompt_file;
         st
+    }
+
+    /// A task's `notes` reach the agent: through `{{NOTES}}` when the template
+    /// has it, appended when a custom template omits it (the hardening contract
+    /// every other placeholder gets). Before this, serde dropped the field.
+    #[test]
+    fn missing_prompt_template_is_reported_not_swallowed() {
+        let d = std::env::temp_dir().join(format!("af-prompt-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        let e = read_prompt_template(&d.join("prompts/worker.md")).unwrap_err();
+        assert!(e.contains("not readable"), "{e}");
+        assert!(e.contains("using the built-in template"), "{e}");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("t.md"), "hi {{NOTES}}").unwrap();
+        assert_eq!(
+            read_prompt_template(&d.join("t.md")).unwrap(),
+            "hi {{NOTES}}"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn prompt_carries_task_notes_and_appends_when_the_template_omits_the_placeholder() {
+        let base = crate::config::Task {
+            id: "N1".into(),
+            title: "noted".into(),
+            notes: Some("Consult the graph before planning.".into()),
+            ..Default::default()
+        };
+        // Built-in template: the NOTES section renders, nothing is appended.
+        let out = render_prompt(&Settings::default(), &base, &worker(None), None, 1, 3);
+        assert!(out.contains("Consult the graph before planning."), "{out}");
+        assert!(
+            !out.contains("{{#NOTES}}") && !out.contains("{{NOTES}}"),
+            "{out}"
+        );
+        // Custom template without the placeholder: appended, so notes are never
+        // silently dropped.
+        let dir = std::env::temp_dir().join(format!("af-notes-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("worker.md");
+        std::fs::write(
+            &path,
+            "T: {{TASK_ID}}\n{{SCOPE}}\n{{ACCEPTANCE}}\n{{ACCEPT_CMD}}\n",
+        )
+        .unwrap();
+        let out = render_prompt(
+            &settings_with_prompt_file(path.clone()),
+            &base,
+            &worker(None),
+            None,
+            1,
+            3,
+        );
+        assert!(
+            out.contains("## Notes (auto-appended)\nConsult the graph before planning."),
+            "{out}"
+        );
+        // No notes: no section, no append.
+        let bare = crate::config::Task {
+            notes: None,
+            ..base.clone()
+        };
+        let out = render_prompt(
+            &settings_with_prompt_file(path),
+            &bare,
+            &worker(None),
+            None,
+            1,
+            3,
+        );
+        assert!(!out.contains("Notes"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

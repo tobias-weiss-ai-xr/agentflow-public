@@ -19,7 +19,7 @@ use crate::state::{Receipt, Store, TaskStatus};
 use crate::worktree;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -130,6 +130,42 @@ pub(crate) fn repeated_gate_defect(
         return prev_exit == exit && prev_tail == tail;
     }
     false
+}
+
+/// Compile-agnostic health rule for a turn-cap continuation candidate (spec:
+/// lifecycle/turn-cap-continuation-attempt): the attempt branch carries at
+/// least one commit over the base AND a non-empty diff — `git diff --quiet
+/// base branch` exits 1 exactly when the two trees differ. NO cargo on this
+/// path: the continuation is judged by the full acceptance gate later, so
+/// eligibility must stay cheap and compile-agnostic (a loop that ran `cargo
+/// check` per capped attempt would defeat the purpose of the gate). `repo`
+/// is the task's repo, `base` the merge-target branch and `branch` the
+/// attempt branch (`<AF_BRANCH_PREFIX>/<task>`). Any git error counts as NOT
+/// healthy — fail closed: a continuation must never be dispatched on work
+/// this check could not verify. Pure for testing.
+pub(crate) fn continuation_health(repo: &Path, base: &str, branch: &str) -> bool {
+    // At least one commit on the attempt branch beyond the base.
+    match worktree::commits_ahead(repo, base, branch) {
+        Ok(n) if n >= 1 => {}
+        _ => return false,
+    }
+    let args: Vec<String> = ["diff", "--quiet", base, branch]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+    let env = vec![("LC_ALL".to_string(), "C".to_string())];
+    let out = crate::subprocess::run(
+        "git",
+        &args,
+        Some(repo),
+        &env,
+        crate::subprocess::EnvMode::Inherit,
+        Duration::from_secs(300),
+    );
+    // `git diff --quiet A B`: exit 0 = identical trees, 1 = trees differ,
+    // 2+ = git error (bad refs, corrupt repo). Only the exit-1 case is a
+    // non-empty diff worth a continuation.
+    out.code == Some(1)
 }
 
 /// Reap finished attempts from the channel: worker busy-ness, routing
@@ -253,7 +289,17 @@ fn reap(
             }
         }
         let s = status.entry(id.clone()).or_default();
-        s.attempts += 1;
+        // An attempt is counted by the dispatch that STARTED it (r17-
+        // attempt-counted-at-dispatch): the marker names the number it
+        // counted, so this attempt is already in `attempts`. Only a state
+        // that predates that bookkeeping (no marker — a state file from
+        // before this change, or an entry that never went through dispatch)
+        // still owes the count here. Exactly once either way: the entry
+        // leaves `running` with the save below, so no second observer can
+        // count the same attempt.
+        if s.dispatched_attempt.take().is_none() {
+            s.attempts += 1;
+        }
         match outcome {
             Outcome::Merged => {
                 s.state = TaskState::Done;
@@ -279,6 +325,7 @@ fn reap(
                         tail
                     ));
                     exhausted.push(id.clone());
+                    s.phase = None;
                     println!(
                         "  ⛐ {id} failed (attempt {}/{}): repeated identical gate failure",
                         s.attempts, max_attempts
@@ -288,6 +335,7 @@ fn reap(
                     if s.attempts >= s.attempt_ceiling(max_attempts) {
                         s.state = TaskState::Failed;
                         exhausted.push(id.clone());
+                        s.phase = None;
                         println!(
                             "  ✗ {id} failed (attempt {}/{}): {}",
                             s.attempts, max_attempts, err
@@ -295,6 +343,64 @@ fn reap(
                     } else {
                         s.state = TaskState::Ready;
                         println!("  ✗ {id} attempt {} failed, retrying: {}", s.attempts, err);
+                        // Turn-cap continuation (spec: lifecycle/turn-cap-
+                        // continuation-attempt): a turn-capped attempt whose
+                        // committed work is STILL healthy — at least one
+                        // commit over base with a non-empty diff (the
+                        // compile-agnostic rule; no cargo on this path) —
+                        // with budget left and a worker that did not opt out
+                        // (`continuation: false`) is a continuation CANDIDATE.
+                        // Arming the `turn_cap_continuation` phase makes the
+                        // next dispatch a fresh attempt whose prompt carries the
+                        // previous attempt's transcript tail (execute.rs) and
+                        // which still must pass the normal acceptance gate.
+                        // The phase persists through the continuation attempt:
+                        // if IT also hits the cap, the loop sees the phase and
+                        // refuses a second continuation (at most one per cap).
+                        if let Some(cap) = crate::harness::turn_cap_from_error(&err) {
+                            let already_continuation =
+                                s.phase == Some(crate::state::AttemptPhase::TurnCapContinuation);
+                            let opt_out = s
+                                .attempt_worker
+                                .as_deref()
+                                .and_then(|name| triage.cfg.workers.iter().find(|w| w.name == name))
+                                .is_some_and(|w| !w.continuation);
+                            if already_continuation {
+                                // This attempt WAS the continuation; a cap here
+                                // fails as today — no second continuation.
+                                s.phase = None;
+                                println!(
+                                    "  ✗ {id} continuation attempt hit the turn cap; retrying plainly"
+                                );
+                            } else if opt_out {
+                                s.phase = None;
+                            } else if s.attempts < s.attempt_ceiling(max_attempts) {
+                                let healthy = triage
+                                    .cfg
+                                    .by_id
+                                    .get(&id)
+                                    .and_then(|task| {
+                                        let repo =
+                                            triage.cfg.repo_dir_for(task, &triage.st.repo_dir);
+                                        let base = worktree::current_branch(&repo).ok()?;
+                                        let branch = format!("{}/{id}", triage.st.branch_prefix);
+                                        continuation_health(&repo, &base, &branch).then_some(())
+                                    })
+                                    .is_some();
+                                if healthy {
+                                    s.phase = Some(crate::state::AttemptPhase::TurnCapContinuation);
+                                    println!(
+                                        "  ↻ {id} turn-cap ({cap}) with healthy committed work — one continuation armed"
+                                    );
+                                } else {
+                                    s.phase = None;
+                                }
+                            } else {
+                                s.phase = None;
+                            }
+                        } else {
+                            s.phase = None;
+                        }
                         // Triage (ADR-18): the rules left this failure
                         // undetermined — a failed gate or a non-infra error
                         // with retries left. Only here does the decide
@@ -692,6 +798,19 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     let mut cfg = cfg.clone();
 
     let store = Store::new(st.state_dir.clone());
+    // Remember where the config came from so `af status`/`af cost` resolve the
+    // same files from any cwd (see config::read_run_meta). Best-effort.
+    {
+        let meta = serde_json::json!({
+            "tasks": st.tasks_file.to_string_lossy(),
+            "workers": st.workers_file.to_string_lossy(),
+            "repo": st.repo_dir.to_string_lossy(),
+        });
+        let _ = std::fs::write(
+            st.state_dir.join("af-run.meta"),
+            serde_json::to_vec_pretty(&meta).unwrap_or_default(),
+        );
+    }
     // Single writer per AF_STATE_DIR: a second `af run` must not clobber
     // run-state.json. Held (and released on drop) for the whole run.
     let _lock = match store.acquire_lock() {
@@ -1086,20 +1205,53 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 }
                 eprintln!("goal unmet: done gate `{}` exited {code}", goal.done);
                 let mut created_work = false;
+                let d_model = director.as_ref().map(|d| d.model_name());
                 if let Some(d) = director.as_mut() {
                     d.set_done_output(&text);
-                    created_work = consult_director(
-                        &mut director,
-                        &mut decider,
-                        reason::GOAL_UNMET,
-                        format!("done gate `{}` exited {code}", goal.done),
-                        &[],
-                        &cfg,
-                        &mut status,
-                        st,
-                        &store,
-                    )
-                    .creates_work;
+                }
+                if director.is_some() {
+                    let d_model = d_model.unwrap_or_default();
+                    // A transient director-seat failure (provider 5xx/429/timeout) must
+                    // not end a continuous campaign - retry the consult, bounded, with
+                    // escalating backoff. A config error (unknown model, bad key) and a
+                    // deliberate no-op are respected as-is.
+                    for try_n in 1..=3u32 {
+                        let c = consult_director(
+                            &mut director,
+                            &mut decider,
+                            reason::GOAL_UNMET,
+                            format!("done gate `{}` exited {code}", goal.done),
+                            &[],
+                            &cfg,
+                            &mut status,
+                            st,
+                            &store,
+                        );
+                        if c.creates_work {
+                            created_work = true;
+                            break;
+                        }
+                        if c.transient_error {
+                            let why = c.error.clone().unwrap_or_default();
+                            if try_n < 3 {
+                                let wait = 30u64 * try_n as u64 * try_n as u64;
+                                eprintln!(
+                                    "director seat {d_model} down ({}); retrying in {wait}s ({try_n}/2)\n",
+                                    why.lines().next().unwrap_or("?"),
+                                );
+                                std::thread::sleep(Duration::from_secs(wait));
+                                continue;
+                            }
+                            eprintln!(
+                                "FATAL (operator action): director seat {d_model} is down - {}\n",
+                                why.lines().next().unwrap_or("?"),
+                            );
+                            eprintln!(
+                                "  the campaign is stopping with work remaining. Restart when the seat recovers,\n  or re-launch with a healthy model (the director model is a launch-time config param)."
+                            );
+                        }
+                        break;
+                    }
                 }
                 if created_work {
                     println!(
@@ -1346,7 +1498,13 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     // Fresh attempt: the journal restarts at Spawned (the
                     // worker commits it before spawning the agent). A crash
                     // in that window resumes as RerunAgent — always safe.
-                    s.phase = None;
+                    // Exception: a TURN-CAP CONTINUATION keeps its armed
+                    // phase — execute.rs reads the persisted phase to decide
+                    // fresh-agent-with-transcript-tail vs gate-only retry,
+                    // and only records Spawned for non-continuations.
+                    if s.phase != Some(crate::state::AttemptPhase::TurnCapContinuation) {
+                        s.phase = None;
+                    }
                     // Attempt identity (r11-attempt-identity): same save,
                     // same window. A crash after this point still leaves
                     // behind WHO ran the attempt and WHEN it started, so
@@ -1354,13 +1512,25 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     // upper-bound duration instead of a placeholder.
                     s.attempt_started_ts = Some(crate::state::now_ts());
                     s.attempt_worker = Some(worker.name.clone());
+                    // The attempt starts HERE, so it is counted HERE (r17-
+                    // attempt-counted-at-dispatch), in this same save that
+                    // is on disk before the agent spawns: the run that buys
+                    // the attempt writes its own budget line. An
+                    // orchestrator that dies mid-attempt therefore leaves a
+                    // ledger that already burned it — the next run's heal
+                    // records the lost attempt but must not count it a
+                    // second time. `reap` clears the marker; only a state
+                    // without one (an older file) is still counted there or
+                    // by the heal.
+                    s.attempts = next_attempt;
+                    s.dispatched_attempt = Some(next_attempt);
                     // The escalation flag is spent only by an attempt
                     // that RUNS AN AGENT: a gate-only retry (durable
                     // branch) keeps it for the next dispatch (ADR-18).
                     if !gate_only_next {
                         s.cascade_top = false;
                     }
-                    s.attempts + 1
+                    next_attempt
                 };
                 // Retry ceiling for the pacing decision below: the
                 // configured attempts plus any director-granted hint budget.
@@ -1623,4 +1793,133 @@ fn deadlock_explanation(
         ));
     }
     format!("deadlock: {}", parts.join("; "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    /// A scratch git repo on `main` with one committed file, hermetic like
+    /// the worktree tests' fixtures (per-pid temp dir; git identity set
+    /// per-invocation so parallel tests never race on the process env).
+    fn scratch_repo() -> PathBuf {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static N: AtomicU32 = AtomicU32::new(0);
+        let base = std::env::temp_dir().join(format!(
+            "af-continuation-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir = base.join("repo");
+        std::fs::create_dir_all(&dir).unwrap();
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(&dir)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["init", "-b", "main"]);
+        std::fs::write(dir.join("f.txt"), "base\n").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        dir
+    }
+
+    /// Create the attempt branch `tf/T1` in `repo` and, when `commit_work`,
+    /// advance it. `same_tree` makes that commit empty (`--allow-empty`) so
+    /// the branch is ahead of base while its diff is empty.
+    fn attempt_branch(repo: &Path, commit_work: bool, same_tree: bool) {
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+                .args(args)
+                .current_dir(repo)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&["branch", "tf/T1", "main"]);
+        if commit_work {
+            git(&["checkout", "tf/T1"]);
+            if same_tree {
+                git(&["commit", "--allow-empty", "-m", "no-op"]);
+            } else {
+                std::fs::write(repo.join("f.txt"), "changed\n").unwrap();
+                git(&["add", "."]);
+                git(&["commit", "-m", "work"]);
+            }
+            git(&["checkout", "main"]);
+        }
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-healthy-tree-gets-one-continuation
+    #[test]
+    fn continuation_health_is_true_only_for_committed_nonempty_work() {
+        let repo = scratch_repo();
+        attempt_branch(&repo, true, false);
+        let healthy = continuation_health(&repo, "main", "tf/T1");
+        assert!(healthy, ">=1 commit with a non-empty diff is healthy");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-broken-tree-fails-as-today
+    #[test]
+    fn continuation_health_is_false_without_agent_commits() {
+        // Branch exists but points at base: 0 commits ahead.
+        let repo = scratch_repo();
+        attempt_branch(&repo, false, false);
+        assert!(
+            !continuation_health(&repo, "main", "tf/T1"),
+            "zero commits ahead = nothing to continue"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-broken-tree-fails-as-today
+    #[test]
+    fn continuation_health_is_false_for_empty_diff() {
+        // Ahead by a no-op commit: the tree is identical, so the work is not
+        // verifiably committed content — no continuation.
+        let repo = scratch_repo();
+        attempt_branch(&repo, true, true);
+        assert!(
+            !continuation_health(&repo, "main", "tf/T1"),
+            "ahead but empty diff must not be healthy"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt
+    #[test]
+    fn continuation_health_fails_closed_on_missing_branch_and_non_repo() {
+        let repo = scratch_repo();
+        assert!(
+            !continuation_health(&repo, "main", "tf/DOES-NOT-EXIST"),
+            "missing attempt branch must fail closed"
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+
+        let nonrepo =
+            std::env::temp_dir().join(format!("af-continuation-notrepo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&nonrepo);
+        std::fs::create_dir_all(&nonrepo).unwrap();
+        assert!(
+            !continuation_health(&nonrepo, "main", "tf/T1"),
+            "a non-repo must fail closed, never be treated as healthy"
+        );
+        let _ = std::fs::remove_dir_all(&nonrepo);
+    }
 }

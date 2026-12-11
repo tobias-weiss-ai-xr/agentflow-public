@@ -15,6 +15,10 @@ budgeted. Do it well, verify it, commit it.
 
 {{CONTEXT}}
 {{/CONTEXT}}
+{{#NOTES}}## Notes from the task's author
+
+{{NOTES}}
+{{/NOTES}}
 ## File scope — edit ONLY these paths
 
 ```
@@ -58,7 +62,11 @@ tools):
 
 1. Read `AGENTS.md` in the repo root first (if present) — it defines
    build/test/lint commands and project-wide invariants; conventions beat
-   convenience. Where anything conflicts with the task spec above, **the
+   convenience. If `AGENTS.md` or a `knowledge/` dir points at a project
+   knowledge base, consult it with its query tool (e.g. `/usr/bin/python3
+   knowledge/kb.py "…"`) before and while working — it carries the distilled
+   current state (registers, gate semantics, current scores) that costs effort
+   to re-derive. Where anything conflicts with the task spec above, **the
    task spec wins**.
 2. Make the minimal correct change that satisfies the acceptance criteria.
 3. Write your own tests where the task asks for them — never ship logic you

@@ -82,9 +82,18 @@ across machines. Declared for `x86_64-linux` and `aarch64-linux`.
 
 Driver script `scripts/dist/nix-build.sh <default\|static\|image>` wraps the
 nix invocation (PATH + experimental features) for environments where nix is
-installed user-local (WSL). glibc builds without nix come from
-`scripts/dist/build-x64.sh` (bookworm container, glibc ≥ 2.32 floor) and
-`scripts/dist/build-arm64.sh` (native docker on an aarch64 host).
+installed user-local (WSL). Container-built glibc Linux binaries (glibc
+≥ 2.32 floor, §7.6) come from `scripts/dist/build-x64.sh` (docker bookworm on
+x86_64) → `/tmp/af-dist/af-linux-x64`, and `scripts/dist/build-arm64.sh`
+(native docker on an aarch64 host, built from the same source and pulled
+back) → `/tmp/af-dist/af-linux-arm64` — the exact names the §7.6 fleet
+playbook selects on. Both run inside WSL and build from `git archive HEAD` of
+the **local checkout**: the repo is private, so the former GitHub https clone
+died without credentials and its failure was swallowed, silently re-shipping
+a stale binary. Both scripts are therefore **version-gated** — they abort
+unless the built binary reports `af <Cargo.toml version>` (for arm64 this is
+checked on the aarch64 build host, which can run it; an x86_64 controller
+cannot).
 
 **Rejected alternative:** hand-rolled musl via `RUSTFLAGS="-C
 target-feature=+crt-static -C link-arg=-static"` produces a binary that
@@ -100,6 +109,9 @@ A private ansible playbook distributes the built artifacts to fleet hosts
 
 - targets every reachable Linux host; per-host architecture selects
   `af-linux-x64` vs `af-linux-arm64`; installs to `/usr/local/bin/af` (0755).
+- **Windows hosts run af inside WSL** — the Linux artifacts apply as-is; there
+  is deliberately **no native Windows binary**. Install the x86_64 binary into
+  the WSL distro's PATH (e.g. `~/.local/bin/af`).
 - **glibc guard:** the bookworm-built binary needs glibc ≥ 2.32; hosts below
   that keep a **natively built** binary (rustup + `cargo build --release` on
   the host) and the playbook skips them with a note instead of clobbering a

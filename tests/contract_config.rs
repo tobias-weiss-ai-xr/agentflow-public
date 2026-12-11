@@ -310,20 +310,21 @@ fn load_returns_err_never_panics() {
     let err = load(&ok_t2, &none_on).unwrap_err();
     assert!(err.contains("no enabled workers"), "{err}");
 
-    // The `Task` schema has NO worker field (src/config.rs), so a stray
-    // "worker" key cannot make `load` fail: unknown-worker rejection lives
-    // at dispatch time (src/run.rs `--worker`, pinned by
-    // tests/cli.rs::validate_rejects_unknown_worker_filter). Pin that here
-    // so the boundary is explicit rather than assumed.
+    // The `Task` schema has NO worker field (src/config.rs) and rejects
+    // unknown keys: a per-task "worker" assignment af would silently ignore
+    // is a load error naming the key (until 2026-12-02 it vanished — the same
+    // silence that let a task-level `max_attempts` pass for the retry budget).
+    // The `--worker` run filter is still checked at dispatch (tests/cli.rs
+    // ::validate_rejects_unknown_worker_filter). Pin the boundary explicitly.
     let (ghost_t, ghost_w) = write_config(
         &d.join("ghost-worker"),
         r#"{ "tasks": [{"id":"A","title":"a","accept":"true","worker":"ghost"}] }"#,
         ONE_WORKER,
     );
+    let err = load(&ghost_t, &ghost_w).unwrap_err();
     assert!(
-        load(&ghost_t, &ghost_w).is_ok(),
-        "Task carries no worker field, so an unknown worker reference is inert \
-         at load time"
+        err.contains("unknown field `worker`"),
+        "Task carries no worker field; the stray key must be named, not dropped: {err}"
     );
 }
 

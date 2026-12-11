@@ -73,6 +73,41 @@ pub fn campaign_state_dir(name: &str, lookup: &dyn Fn(&str) -> Option<String>) -
     state_home(lookup).join(name)
 }
 
+/// The home of campaign STATE directories (the parent of every
+/// `<campaign_state_dir>`): `$XDG_STATE_HOME/agentflow/campaigns`. `af clean
+/// --all` sweeps finished state dirs out of here into [`trash_root`].
+pub fn campaigns_state_root(lookup: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    state_home(lookup)
+}
+
+/// Where `af clean --all` moves finished campaign state dirs:
+/// `$XDG_STATE_HOME/agentflow/campaigns/trash`. Dirty worktree files of a
+/// swept campaign are salvaged under `<this>/salvage/<name>/` before the
+/// dir is moved, so no paid work is lost.
+pub fn trash_root(lookup: &dyn Fn(&str) -> Option<String>) -> PathBuf {
+    state_home(lookup).join("trash")
+}
+
+/// Every campaign state directory: distinct names under
+/// [`campaigns_state_root`], sorted by name, excluding the `trash/` root
+/// itself and `.tmp-*` entries (parallel-created homes mid-install). Shape
+/// mirrors [`ls`] but reads the STATE home, which is what `af clean --all`
+/// sweeps. Missing/inaccessible root → empty.
+pub fn campaign_state_dirs(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(String, PathBuf)> {
+    let root = campaigns_state_root(lookup);
+    let Ok(rd) = std::fs::read_dir(&root) else {
+        return Vec::new();
+    };
+    let mut rows: Vec<(String, PathBuf)> = rd
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .map(|e| (e.file_name().to_string_lossy().to_string(), e.path()))
+        .filter(|(n, _)| n != "trash" && !n.starts_with(".tmp-"))
+        .collect();
+    rows.sort_by(|a, b| a.0.cmp(&b.0));
+    rows
+}
+
 /// A campaign name is a single safe path component: non-empty, no `/`, no
 /// `\`, not `.`/`..`. Everything else is allowed (hyphens, dots, digits).
 pub fn validate_name(name: &str) -> Result<(), String> {
@@ -814,5 +849,44 @@ mod tests {
         assert_eq!(t["tasks"].as_array().unwrap().len(), 0);
         let w: serde_json::Value = serde_json::from_str(WORKERS_JSON).unwrap();
         assert_eq!(w["workers"].as_array().unwrap().len(), 0);
+    }
+
+    // spec: cli/af-clean-sweeps-archived-rejected-branches — the campaign
+    // side of the sweep: state dirs are discoverable and the trash root is a
+    // sibling inside the campaign-state home (never a data-home artifact).
+    #[test]
+    fn clean_all_discovery_and_trash_root_follow_xdg_state() {
+        let d = scratch("clean-all");
+        let l = lookup(
+            &d.join("data").to_string_lossy(),
+            &d.join("state").to_string_lossy(),
+        );
+        assert_eq!(
+            campaigns_state_root(&l),
+            d.join("state/agentflow/campaigns")
+        );
+        assert_eq!(trash_root(&l), d.join("state/agentflow/campaigns/trash"));
+        // Empty home → empty discovery.
+        assert!(campaign_state_dirs(&l).is_empty());
+        // Only real state dirs are discovered; `trash/` and `.tmp-*` are not.
+        let root = campaigns_state_root(&l);
+        std::fs::create_dir_all(root.join("finished-a")).unwrap();
+        std::fs::create_dir_all(root.join("finished-b")).unwrap();
+        std::fs::create_dir_all(root.join("trash")).unwrap();
+        std::fs::create_dir_all(root.join(".tmp-x")).unwrap();
+        let names: Vec<String> = campaign_state_dirs(&l)
+            .into_iter()
+            .map(|(n, _)| n)
+            .collect();
+        assert_eq!(
+            names,
+            vec!["finished-a".to_string(), "finished-b".to_string()]
+        );
+        // The trash root is the sweep destination of a finished campaign.
+        assert_eq!(
+            trash_root(&l).join("finished-a"),
+            root.join("trash/finished-a")
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

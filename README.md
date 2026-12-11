@@ -233,6 +233,11 @@ docker run --rm -v "$AF_REPO_DIR":/repo -v "$PWD/config":/config \
 With the entrypoint set, everything after the image name is af arguments
 (`docker run agentflow:0.5.0 --version`).
 
+For fleet rollouts, container-built Linux binaries (no nix required) come from
+`scripts/dist/build-x64.sh` / `scripts/dist/build-arm64.sh` → `/tmp/af-dist/`
+(glibc ≥ 2.32 floor). Windows hosts run af inside WSL as that same Linux
+binary — there is deliberately no native Windows build.
+
 ## Versioning & releases
 
 `af --version` is derived from **git at build time**, so every build carries a
@@ -541,6 +546,17 @@ same accept gate, scope guard and merge as a hand-written task. There is no
 action that marks a task done, merges a branch, edits the goal or bypasses a
 gate: the director can only *edit the task list*, never the verdicts.
 
+The director runs single-turn without tools, so the request carries the repo
+as the director may scope it: a bounded map of relative source paths (`git`
+build dirs skipped, files under the existing tasks' scope prefixes first),
+next to the rule that a scope entry must be an existing path or a new
+file/directory directly inside an existing one. `add_task` entries that
+break it are ignored with the path and the missing directory named — a
+director that has never seen the repo otherwise scopes tasks to invented
+layouts, where nothing is compiled and a worker can only fail or fake the
+gate. The hot-reload does not reach an attempt already in flight: its gate
+and scope are the task as it was at dispatch.
+
 **Decision points.** The director is consulted only when (a) the scheduler
 detects a deadlock, (b) a task exhausts its retries (one consultation per
 reap, naming the tasks and their receipt history), (c) the board is green
@@ -670,6 +686,10 @@ $XDG_STATE_HOME/agentflow/campaigns/<name>/    ← receipts, logs, af.pid, workt
 | `af campaign rm <name> [--force]` | Removes home + state dir. Refuses while a run holds the state lock (naming the pid); asks `y/N` unless `--force`. |
 | `af campaign migrate <state-dir> [--name <name>]` | Moves a legacy `<repo>/state-<name>/` (never deletes; copy+verify across filesystems) to its XDG state dir, copies the sibling `state-<name>-launch.sh` into the home as `legacy-launch.sh` with `AF_STATE_DIR` rewritten, and replaces the root launcher with a 5-line delegate so old invocations keep working. Refuses a non-state dir and an occupied target. |
 
+`python3 -m taskfile.gen <spec.py>` follows the same layout by default (the
+launcher still `cd`s to the repo, where `./target/release/af` lives); pass
+`--out-root DIR` for the old in-repo layout.
+
 **The one default change (breaking for un-pinned runs):** with `AF_STATE_DIR`
 unset, `af` used to write `./state` inside the repo. It now writes to
 `$XDG_STATE_HOME/agentflow/<repo-basename>/` (`XDG_STATE_HOME` unset →
@@ -726,7 +746,7 @@ Beyond the board:
 | `manual` | Skip the acceptance gate (manual sign-off) |
 | `priority` | Tie-breaker when multiple tasks are ready. **Higher sorts first** (`CRITICAL`=20 > `HIGH`=10 > `MEDIUM`=0 > `LOW`=-10; numbers keep their value). The "P1 = highest priority" convention is the OPPOSITE of af's scale — declare p1-tasks as `"priority": 10` (or `"HIGH"`), not `1`. |
 | `gate_replay` | Whether the gate is replay-safe (default `true`); `false` = side effects |
-| `max_turns` | Per-task turn cap for builtin workers (overrides the worker's `max_turns`, then `AF_AGENT_MAX_TURNS`, then 32). **Evidence from 151 receipts: budget 24–32 for write+commit+gate tasks — 12–16 is demonstrably too tight** (turn-cap deaths at caps 14/16/22/24 on doc, readme, and config chores), and gate-heavy tasks (e.g. a whole-workspace `cargo clippy` in `accept`) need 32–48+; keep the gate as narrow as the scope. After a `turn cap N reached` failure, the retry automatically runs with `2 × N` (ceiling 128) — it survives `--resume`. |
+| `max_turns` | Per-task turn cap for builtin workers (overrides the worker's `max_turns`, then `AF_AGENT_MAX_TURNS`, then 32). **Evidence from 151 receipts: budget 24–32 for write+commit+gate tasks — 12–16 is demonstrably too tight** (turn-cap deaths at caps 14/16/22/24 on doc, readme, and config chores), and gate-heavy tasks (e.g. a whole-workspace `cargo clippy` in `accept`) need 32–48+; keep the gate as narrow as the scope. After a `turn cap N reached` failure, the retry automatically runs with `2 × N` (clamped to `max(128, 2 × max_turns)`, so a retry never gets less than the attempt that died) — it survives `--resume`. |
 | `max_tokens` | Per-task token ceiling (default `0`/absent = no cap): before each dispatch af sums this task's receipts and, at/above the cap, marks the task `failed` with a reason naming the spend and the cap — no further agent runs for it. Composes with `AF_MAX_TOKENS`, `max_turns` and `max_attempts`. |
 | `readonly` | `true` = investigation-only: the builtin harness rejects `write`/`edit`, the attempt counts done on a normal agent stop (no gate, no merge) |
 | `cascade` | Ordered list of worker names tried CHEAPEST-FIRST across attempts: attempt 1 runs `cascade[0]`, attempt 2 escalates to `cascade[1]`, and so on — a hard task pays only the escalation it needs. When the attempt is past the cascade, the worker is busy, or it is disabled, af falls back to normal UCB1 routing. An explicit `--worker` pin overrides the cascade. The acceptance gate stays the sole arbiter (a cascade only changes WHO is dispatched). Validation rejects unknown worker names, duplicates, and an empty array. |
