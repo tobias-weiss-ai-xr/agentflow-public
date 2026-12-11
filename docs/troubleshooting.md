@@ -6,9 +6,10 @@ Diagnosing an `af` campaign is a read-first exercise: nearly every question
 or the receipts under the state dir. This page covers the common failure
 modes and the exact commands that answer them.
 
-The state dir defaults to `state/` and can be moved with `AF_STATE_DIR`
-(e.g. `state-campaign-a/`, `state-campaign-b/`). Substitute your state dir for
-`<state>` throughout.
+The state dir defaults to the campaign home
+(`~/.local/state/agentflow/<repo-basename>/` — see
+[Campaign home](../README.md#campaign-home)) and can be moved with
+`AF_STATE_DIR`. Substitute your state dir for `<state>` throughout.
 
 ## First stop: `af status` and the run log
 

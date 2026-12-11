@@ -3,7 +3,7 @@
 **Parallel LLM task execution on isolated git worktrees.**
 
 <p align="center">
-  <img src="docs/diagrams/hero.svg" alt="agentflow — declare → isolate → dispatch → verify → merge &amp; learn: tasks.json and workers.json declare N tasks and M providers; each task runs in a fresh git worktree, dispatched to an agent CLI by UCB1 trust routing, verified against an exact acceptance gate, then merged to base or archived as branch-rejected-ts; every attempt writes a receipt that feeds the cost and trust ledger for the next dispatch" width="100%">
+  <img src="docs/diagrams/hero.svg" alt="agentflow: tasks.json and workers.json declare N tasks and M providers; each task runs in a fresh git worktree, is dispatched to an agent CLI by UCB1 trust routing, verified against an acceptance gate, then merged or archived; every attempt writes a receipt that feeds the cost and trust ledger" width="100%">
 </p>
 
 agentflow is a small Rust orchestrator that dispatches declarative tasks to
@@ -96,7 +96,7 @@ Tasks, workers, and repos are plain JSON — full references in the
 - **Self-healing** — atomic JSON state; crash-safe resume; orphan worktree cleanup at startup, plus `af clean [--dry-run]` to sweep leftovers from crashed runs — including the archived `<branch>-rejected-*` refs, whose branches are kept while their task is still running
 - **Validated config** — `af validate` pre-flights tasks/workers (dependency cycles, duplicate ids, no enabled workers) without dispatching anything
 - **Observable** — status board (`af status [--json]`), live `attach`, per-task logs, wall-clock cost receipts
-- **Sound by construction** — spec → contract → test pyramid (544 tests, incl. E2E against a stub agent + scratch git repos; no network in CI)
+- **Sound by construction** — spec → contract → test pyramid (800+ tests, incl. E2E against a stub agent + scratch git repos; no network in CI)
 
 ## Quick start
 
@@ -227,11 +227,11 @@ nix build .#image -o result-image         # docker image         → result-imag
 docker load < result-image
 docker run --rm -v "$AF_REPO_DIR":/repo -v "$PWD/config":/config \
     -e AF_REPO_DIR=/repo -e AF_STATE_DIR=/state \
-    agentflow:0.5.0 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
+    agentflow:0.5.2 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
 ```
 
 With the entrypoint set, everything after the image name is af arguments
-(`docker run agentflow:0.5.0 --version`).
+(`docker run agentflow:0.5.2 --version`).
 
 For fleet rollouts, container-built Linux binaries (no nix required) come from
 `scripts/dist/build-x64.sh` / `scripts/dist/build-arm64.sh` → `/tmp/af-dist/`
@@ -249,7 +249,7 @@ unique, human-readable version with no manual version bumps in between:
 - a `.dirty` suffix is appended when the tree has uncommitted changes at
   build time.
 - Plain `X.Y.Z` is printed exactly when the build sits on a semver release
-  tag (`0.3.0` or `v0.3.0`) with a clean tree.
+  tag (`0.2.0` or `v0.2.0`) with a clean tree.
 - Outside a git checkout, `af --version` falls back to the plain crate
   version. The build never fails because of git — versioning is metadata,
   not a gate.
@@ -258,7 +258,7 @@ unique, human-readable version with no manual version bumps in between:
 
 ```sh
 bash scripts/bump-version.sh 0.2.0   # bumps Cargo.toml, syncs README docker tags,
-                                     # builds, verifies `af --version`, commits + tags v0.3.0
+                                     # builds, verifies `af --version`, commits + tags v0.2.0
 git push && git push --tags
 ```
 
@@ -276,7 +276,7 @@ automatically by `.github/workflows/release.yml` when a `v*` tag is pushed
 x86_64 build:
 
 ```sh
-curl -sfL https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/download/v0.3.0/af-linux-x64-v0.3.0.tar.gz | tar xz
+curl -sfL https://github.com/tobias-weiss-ai-xr/agentflow/releases/download/v0.1.1/af-linux-x64-v0.1.1.tar.gz | tar xz
 sudo install -m0755 af /usr/local/bin/af
 af --version
 ```
@@ -731,6 +731,11 @@ Beyond the board:
   retry without a restart; a broken file keeps the last good config and
   warns once.
 
+For cross-host/always-on monitoring (multi-host dashboard, stale detection)
+see [docs/campaign-monitoring-prometheus.md](docs/campaign-monitoring-prometheus.md) —
+the same campaign state exported as `af_campaign_*` Prometheus metrics via
+node_exporter's textfile collector, plus a ready-made Grafana dashboard.
+
 ## Task schema (`config/tasks.json`)
 
 | Field | Description |
@@ -1083,7 +1088,7 @@ campaigns.
 ## Testing
 
 ```sh
-cargo test        # 544 tests: unit (scheduler DAG, contention, deadlock, state,
+cargo test        # 800+ tests: unit (scheduler DAG, contention, deadlock, state,
                   # receipts, config validation, sandbox policy, multi-repo,
                   # UCB1 router, retry context, subprocess contracts) + E2E
                   # (fake agent + scratch git repos — no network)
@@ -1095,8 +1100,8 @@ See `docs/arc42/` for the architecture documentation (12 chapters), and
 ## Coverage ratchet
 
 CI enforces a **line-coverage floor** so coverage cannot silently rot. The
-floor lives in a single place — `.coverage-min` (currently `94%`, below the
-measured 95.69% baseline) — and is checked by `scripts/coverage-gate.sh`, which runs
+floor lives in a single place — `.coverage-min` (currently `94.9%`, just
+below the measured baseline) — and is checked by `scripts/coverage-gate.sh`, which runs
 `cargo llvm-cov --workspace --fail-under-lines "$MIN"`. A drop below the floor
 fails the build.
 

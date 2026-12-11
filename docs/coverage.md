@@ -1,8 +1,8 @@
 # Coverage ratchet
 
 `agentflow` enforces a **line-coverage floor** in CI so coverage can only move
-up. The measured baseline on the current tree is **95.0% of lines** (with the director module); the floor
-is set just below it in `.coverage-min` and may only be raised from there.
+up. The floor lives in `.coverage-min` (currently `94.9`) and may only be
+raised from there.
 
 ## What it enforces
 
@@ -22,7 +22,7 @@ duplicated in `.github/workflows/ci.yml`.
 
 | File | Role |
 |------|------|
-| `.coverage-min` | Single line with the minimum line-coverage percentage (e.g. `94`) |
+| `.coverage-min` | Single line with the minimum line-coverage percentage (e.g. `94.9`) |
 | `scripts/coverage-gate.sh` | Reads the floor, runs `cargo llvm-cov --fail-under-lines`, fails loudly |
 | `.github/workflows/ci.yml` (`coverage` job) | Invokes the gate on every push/PR |
 
@@ -72,8 +72,9 @@ Investigate the new uncovered lines (`--show-missing-lines`) before touching
 ## Raising the floor
 
 ```sh
-# After coverage improves, update the single source of truth:
-printf '%s\n' 95 > .coverage-min
+# After coverage improves, update the single source of truth (raise it
+# only as high as the measured coverage actually is):
+printf '%s\n' 95.0 > .coverage-min
 ./scripts/coverage-gate.sh   # must pass at the new floor
 ```
 

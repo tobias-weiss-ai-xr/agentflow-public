@@ -2,13 +2,9 @@
 
 ## Overview
 
-Enable taskfleet tasks to target multiple git repositories, allowing cross-repo
-refactors and coordinated changes across a monorepo split or micro-service suite.
-
-## Motivation
-
-*Only agent-dispatch (⭐30, Python) offers clean cross-repo orchestration among
-the ~15 competitors we analyzed.* This is taskfleet’s final differentiator gap.
+Enable af campaigns to target multiple git repositories, allowing cross-repo
+refactors and coordinated changes across a monorepo split or micro-service
+suite — the capability that separates af from single-repo task runners.
 
 ## Architecture
 
@@ -24,7 +20,7 @@ the ~15 competitors we analyzed.* This is taskfleet’s final differentiator gap
 }
 ```
 
-Or (short names resolved relative to `$TF_DIR`):
+Or (short names resolved relative to the directory containing `repos.json`):
 ```json
 {
   "repos": {
@@ -94,8 +90,9 @@ Dependencies (`deps`) are task IDs — they work across repos seamlessly:
   single-repo mode.
 - `Config::repo_dir_for(task, default)` — `""` → default; `"main"` →
   `repos["main"]` or default; named → `repos[name]`. Unknown names **warn
-  and fall back** to the default repo (ADR-4: the taskfleet corpus
-  composes across files — never hard-fail planning).
+  and fall back** to the default repo (ADR-4: legacy corpora that
+  annotate `repo: "main"` compose across files — never hard-fail
+  planning).
 - `execute_task` resolves the task's repo; worktree dir stays
   `$AF_WORKTREE_ROOT/<task_id>/`, branch `prefix/<task_id>` lives in the
   task's repo; merge lands in the task's repo.
@@ -108,8 +105,10 @@ Dependencies (`deps`) are task IDs — they work across repos seamlessly:
   B on auxrepo, dep A→B, each merges into its own repo) and
   `unknown_repo_warns_and_falls_back`.
 
-### Historical: bash fork (taskfleet) plan
+### Historical: the bash predecessor plan
 
+The pre-Rust orchestrator (a bash fork) planned the same feature; its
+`tf_*` helper names are kept here for reference only:
 - `REPOS_JSON` config path in `lib/common.sh`
 - `tf_task_repo <task_id>` — returns repo name from task's `repo` field ("" for default/main)
 - `tf_repo_dir <repo_name>` — resolves repo name to absolute path via `repos.json`
@@ -120,7 +119,7 @@ Dependencies (`deps`) are task IDs — they work across repos seamlessly:
 
 - No `repos.json` (or no `"main"` key) → single-repo mode, behavior
   unchanged; `repo: "main"` falls back to the default repo silently, so
-  taskfleet corpora that annotate `repo: "main"` keep planning identically.
+  legacy corpora that annotate `repo: "main"` keep planning identically.
 - Unknown repo names warn and fall back to the default repo (same
   treatment as dangling deps).
 - Cross-repo deps are just DAG deps — already ordered by the scheduler.
