@@ -14,6 +14,7 @@ use crate::director::{campaign_spend_usd, reason, Consulted, Control};
 use crate::execute::{self, ExecCtx, Outcome};
 use crate::gate;
 use crate::router::Router;
+use crate::run::{branch_merged_into_head, merge_commit_in_base};
 use crate::scheduler;
 use crate::state::{Receipt, Store, TaskStatus};
 use crate::worktree;
@@ -220,6 +221,8 @@ fn reap(
     enabled_workers: usize,
     wait: Option<Duration>,
     triage: &mut TriageCtx,
+    retry_delay_s: u64,
+    blocked_noted: &mut HashSet<String>,
 ) -> Reaped {
     // Task ids that became `Failed` (attempts exhausted / design defect /
     // triage give_up) in THIS reap: the director's `retries_exhausted`
@@ -255,27 +258,36 @@ fn reap(
         // runs on the same reason string `execute_task` classified, so both
         // paths agree by construction.
         let infra = matches!(&outcome, Outcome::Failed(e) if crate::execute::classify_failure(e) == "infra");
-        if !infra {
-            router.record(
-                &worker_name,
-                matches!(outcome, Outcome::Merged | Outcome::Verified),
-                Some(wall_s),
-            );
-            // Any verdict (merged, verified, or non-infra failed) resets
-            // the worker's backoff escalation to level 0.
-            worker_backoff.lock().unwrap().remove(&worker_name);
-        } else {
-            // Escalating cooldown: 30 s → 60 s → 120 s → 240 s → 300 s
-            // ceiling. A solo worker is capped at 30 s so the campaign
-            // keeps trying instead of idling for minutes.
-            let mut wb = worker_backoff.lock().unwrap();
-            let state = wb.entry(worker_name.clone()).or_insert(BackoffState {
-                until: std::time::Instant::now(),
-                level: 0,
-            });
-            state.level += 1;
-            let secs = backoff_secs(state.level, enabled_workers);
-            state.until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+        // A BLOCKED MERGE is not a worker verdict (spec:
+        // worktree/a-blocked-merge-parks-the-attempt): the work was
+        // gate-passing, only the environment refused the merge — like
+        // `interrupted`, it must not dent the worker's trust stats, start a
+        // backoff escalation, or produce a receipt (execute_task wrote
+        // none). The task parks below.
+        let parked = matches!(outcome, Outcome::MergeBlocked(_));
+        if !parked {
+            if !infra {
+                router.record(
+                    &worker_name,
+                    matches!(outcome, Outcome::Merged | Outcome::Verified),
+                    Some(wall_s),
+                );
+                // Any verdict (merged, verified, or non-infra failed) resets
+                // the worker's backoff escalation to level 0.
+                worker_backoff.lock().unwrap().remove(&worker_name);
+            } else {
+                // Escalating cooldown: 30 s → 60 s → 120 s → 240 s → 300 s
+                // ceiling. A solo worker is capped at 30 s so the campaign
+                // keeps trying instead of idling for minutes.
+                let mut wb = worker_backoff.lock().unwrap();
+                let state = wb.entry(worker_name.clone()).or_insert(BackoffState {
+                    until: std::time::Instant::now(),
+                    level: 0,
+                });
+                state.level += 1;
+                let secs = backoff_secs(state.level, enabled_workers);
+                state.until = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            }
         }
         // Journal reconciliation: attempt threads persist phase boundaries
         // via load-modify-save (see `record_phase`), so this in-memory map
@@ -285,10 +297,21 @@ fn reap(
         // own final boundary) with the stale pre-attempt copy.
         for (k, persisted) in &store.load() {
             if let Some(s) = status.get_mut(k) {
-                s.phase = persisted.phase;
+                s.phase = persisted.phase.clone();
+                // The attempt thread records the attempt's base branch the
+                // same way it journals phases (load-modify-save); copy it so
+                // this wholesale save cannot drop it (spec:
+                // worktree/merge-target-is-pinned-per-attempt).
+                s.base_branch = persisted.base_branch.clone();
             }
         }
         let s = status.entry(id.clone()).or_default();
+        // A park payload only lives while THIS attempt sits parked; any
+        // other outcome supersedes it (the merge landed, or a fresh attempt
+        // took over after a lost park).
+        if !parked && matches!(s.phase, Some(crate::state::AttemptPhase::MergeBlocked(_))) {
+            s.phase = None;
+        }
         // An attempt is counted by the dispatch that STARTED it (r17-
         // attempt-counted-at-dispatch): the marker names the number it
         // counted, so this attempt is already in `attempts`. Only a state
@@ -310,6 +333,51 @@ fn reap(
                 s.state = TaskState::Done;
                 s.last_error = None;
                 println!("  ✓ {id} verified (attempt {})", s.attempts);
+            }
+            Outcome::MergeBlocked(reason) => {
+                // PARKED, not judged (spec:
+                // worktree/a-blocked-merge-parks-the-attempt): no receipt
+                // (execute_task wrote none), no attempt spent — the marker
+                // take above found the dispatch's count, so `attempts`
+                // stands — and branch + worktree stay under their own
+                // names. The task keeps `running` with phase
+                // `merge_blocked`; the loop retries ONLY the merge, no
+                // earlier than `retry_delay_s` after this try.
+                s.state = TaskState::Running;
+                s.last_error = Some(format!("waiting: merge blocked ({reason})"));
+                // The park payload arrived WITH the phase (the
+                // reconciliation above copied the attempt thread's atomic
+                // journal write). Refresh the fields only THIS side knows;
+                // synthesize the minimum when the payload is missing (a
+                // failed boundary write) so the loop can still retry.
+                let mut p = match s.phase.take() {
+                    Some(crate::state::AttemptPhase::MergeBlocked(p)) => p,
+                    _ => Box::new(crate::state::ParkedMerge::default()),
+                };
+                p.reason = reason.clone();
+                p.due_ts = crate::state::now_ts().saturating_add(retry_delay_s);
+                if p.worker.is_empty() {
+                    p.worker = worker_name.clone();
+                }
+                if p.model.is_empty() {
+                    p.model = triage
+                        .cfg
+                        .workers
+                        .iter()
+                        .find(|w| w.name == worker_name)
+                        .map(|w| w.model.clone())
+                        .unwrap_or_default();
+                }
+                if p.wall_clock_s == 0.0 {
+                    p.wall_clock_s = wall_s;
+                }
+                s.phase = Some(crate::state::AttemptPhase::MergeBlocked(p));
+                // Once per distinct reason (the `dirty_noted` pattern).
+                if blocked_noted.insert(reason.clone()) {
+                    eprintln!(
+                        "  ⏸ {id} merge blocked: {reason}; parked — no attempt spent, merge is retried"
+                    );
+                }
             }
             Outcome::Failed(err) => {
                 // B: repeated identical gate failure stops early. Two
@@ -375,6 +443,12 @@ fn reap(
                             } else if opt_out {
                                 s.phase = None;
                             } else if s.attempts < s.attempt_ceiling(max_attempts) {
+                                // The attempt's OWN base: the value recorded
+                                // when the worktree was cut (pinned, or
+                                // observed then), falling back to the
+                                // checkout's current branch for legacy runs
+                                // with no record.
+                                let recorded_base = s.base_branch.clone();
                                 let healthy = triage
                                     .cfg
                                     .by_id
@@ -382,7 +456,10 @@ fn reap(
                                     .and_then(|task| {
                                         let repo =
                                             triage.cfg.repo_dir_for(task, &triage.st.repo_dir);
-                                        let base = worktree::current_branch(&repo).ok()?;
+                                        let base = match recorded_base {
+                                            Some(b) => b,
+                                            None => worktree::current_branch(&repo).ok()?,
+                                        };
                                         let branch = format!("{}/{id}", triage.st.branch_prefix);
                                         continuation_health(&repo, &base, &branch).then_some(())
                                     })
@@ -431,6 +508,89 @@ fn reap(
         let _ = store.save(status);
     }
     reaped
+}
+
+/// PARKED-MERGE RETRY pass (spec: worktree/a-blocked-merge-parks-the-
+/// attempt): retry the merge of every task parked with phase
+/// `merge_blocked` whose due time has passed — merge ONLY, never an agent,
+/// never a gate — by reusing the resume machinery's idempotent
+/// merge-or-record. A success marks the task Done, writes the `merged`
+/// receipt from the spend persisted at park time, and applies the normal
+/// router success update exactly as if the merge had succeeded the first
+/// time; a still-blocked merge re-parks with the new reason and a fresh due
+/// time (logged once per distinct reason). Returns `(waiting, changed)`:
+/// whether at least one parked task is still waiting for its due time (the
+/// caller paces the loop) and whether any retry ran (the caller persists the
+/// updated status — the next reap's journal reconciliation must not clobber
+/// a re-park with the stale pre-retry copy).
+fn retry_parked_merges(
+    cfg: &Config,
+    st: &Settings,
+    status: &mut HashMap<String, TaskStatus>,
+    max_attempts: u32,
+    router: &mut Router,
+    worker_backoff: &Arc<Mutex<HashMap<String, BackoffState>>>,
+    blocked_noted: &mut HashSet<String>,
+) -> (bool, bool) {
+    let now = crate::state::now_ts();
+    let parked: Vec<String> = status
+        .iter()
+        .filter(|(_, s)| {
+            s.state == TaskState::Running
+                && matches!(s.phase, Some(crate::state::AttemptPhase::MergeBlocked(_)))
+        })
+        .map(|(k, _)| k.clone())
+        .collect();
+    let mut waiting = false;
+    let mut changed = false;
+    for id in parked {
+        let due = match status.get(&id).and_then(|s| s.phase.clone()) {
+            Some(crate::state::AttemptPhase::MergeBlocked(p)) => p.due_ts,
+            _ => 0,
+        };
+        if now < due {
+            waiting = true;
+            continue;
+        }
+        // Worker + wall clock for the router update on success ("exactly as
+        // if the merge had succeeded the first time"), captured before the
+        // resume consumes the park payload.
+        let info = match status.get(&id).and_then(|s| s.phase.clone()) {
+            Some(crate::state::AttemptPhase::MergeBlocked(p)) => Some(p),
+            _ => None,
+        };
+        let resumed = super::recover::resume_merge_only(cfg, st, status, &id, max_attempts, true);
+        changed = true;
+        if !resumed {
+            // Artifacts gone (branch AND merge commit): the startup heal's
+            // RerunAgent fallback owns this case — leave the task parked
+            // for the operator to restart on.
+            waiting = true;
+            continue;
+        }
+        if matches!(status.get(&id).map(|s| &s.state), Some(TaskState::Done)) {
+            if let Some(p) = info {
+                router.record(&p.worker, true, Some(p.wall_clock_s));
+                worker_backoff.lock().unwrap().remove(&p.worker);
+            }
+        } else {
+            // Re-parked: log each NEW distinct reason once (the reap's park
+            // logged the first one).
+            let reason = match status.get(&id).and_then(|s| s.phase.clone()) {
+                Some(crate::state::AttemptPhase::MergeBlocked(p)) => Some(p.reason),
+                _ => None,
+            };
+            if let Some(reason) = reason {
+                if blocked_noted.insert(reason.clone()) {
+                    eprintln!(
+                        "  ⏸ {id} merge blocked: {reason}; parked — no attempt spent, merge is retried"
+                    );
+                }
+            }
+            waiting = true;
+        }
+    }
+    (waiting, changed)
 }
 
 /// One triage of one failed attempt (spec: decisions/triage-asks-two-
@@ -980,6 +1140,14 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     let mut reuse_considered: HashSet<String> = HashSet::new();
     // Dirty-merge-target pre-flight: which dirty sets were already logged.
     let mut dirty_noted: HashSet<String> = HashSet::new();
+    // Pinned-branch pre-flight: which (repo, current branch) conditions were
+    // already logged (one line per distinct condition, like `dirty_noted`).
+    let mut branch_noted: HashSet<String> = HashSet::new();
+    // Parked merges (phase `merge_blocked`): which block reasons were
+    // already logged (one line per distinct reason — the reap's park and
+    // the loop's re-parks share this set, spec:
+    // worktree/a-blocked-merge-parks-the-attempt).
+    let mut blocked_noted: HashSet<String> = HashSet::new();
     // Measured routing (ADR-12): replay receipts into per-worker stats.
     // Interrupted attempts are NOT worker verdicts (r9-interrupted): a kill
     // that says nothing about the worker must not dent its rate, so filter
@@ -1034,6 +1202,8 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 decider: &mut decider,
                 director: director.as_ref().is_some_and(|d| d.enabled()) && !opts.once,
             },
+            retry_delay_s,
+            &mut blocked_noted,
         );
         exhausted_since_last.extend(reaped.exhausted);
         revise_since_last.extend(reaped.revise);
@@ -1284,7 +1454,47 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
         let over_budget = wall_clock_budget_exhausted(st, measured)
             || token_budget_exhausted(st, measured_tokens);
 
+        // PARKED-MERGE RETRY (spec: worktree/a-blocked-merge-parks-the-
+        // attempt): a task parked with phase `merge_blocked` gets ONLY its
+        // merge retried — never an agent, never a gate — no earlier than
+        // `retry_delay_s` after the previous try, until the merge lands or
+        // the run stops. Runs synchronously on the loop thread: a merge is
+        // cheap and the pre-dispatch reuse path already runs whole gates
+        // inline. `--once` never retries (one round only) — the parked task
+        // waits for the next run's startup heal.
+        if !opts.once {
+            let (pace, changed) = retry_parked_merges(
+                &cfg,
+                st,
+                &mut status,
+                max_attempts,
+                &mut router,
+                &worker_backoff,
+                &mut blocked_noted,
+            );
+            if changed {
+                // Persist the retry's outcome (landed or re-parked) at once:
+                // the next reap's journal reconciliation copies persisted
+                // phases over this map, so a re-park must be on disk before
+                // then or it would be rolled back to the stale pre-retry
+                // copy.
+                let _ = store.save(&status);
+            }
+            if pace && running.lock().unwrap().is_empty() {
+                std::thread::sleep(Duration::from_secs(poll.max(1)));
+            }
+        }
+
         let running_ids: Vec<String> = running.lock().unwrap().keys().cloned().collect();
+        // A parked merge (phase `merge_blocked`) still makes progress by
+        // itself: the loop retries ONLY the merge on later passes, so a
+        // board whose only open task is parked is a WAIT, not a deadlock
+        // (spec: worktree/a-blocked-merge-parks-the-attempt — "until it
+        // succeeds or the run stops").
+        let parked_waiting = status.values().any(|s| {
+            s.state == TaskState::Running
+                && matches!(s.phase, Some(crate::state::AttemptPhase::MergeBlocked(_)))
+        });
         if running_ids.is_empty() {
             // Nothing in flight: progress is possible only if something is
             // ready. Otherwise this is a deadlock (failed/absent deps, or a
@@ -1320,7 +1530,16 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 }
                 return 3;
             }
-            if ready_in_scope == 0 {
+            // Everything in scope finished while THIS cycle ran (e.g. a
+            // parked merge landed above, after the cycle-start done check):
+            // that is a completion, not a deadlock — `find_deadlock_in`
+            // returns None for "nothing remaining" too, and the fallback
+            // below would report the finished tasks as blocked. Fall
+            // through; the next cycle's done check exits cleanly.
+            let landed_mid_cycle = in_scope
+                .iter()
+                .all(|t| matches!(status.get(&t.id).map(|s| &s.state), Some(TaskState::Done)));
+            if ready_in_scope == 0 && !parked_waiting && !landed_mid_cycle {
                 let blocked = scheduler::find_deadlock_in(&cfg, &status, &[], &in_scope)
                     .unwrap_or_else(|| in_scope.iter().map(|t| t.id.clone()).collect());
                 // Decision point (a): a declared, enabled director gets the
@@ -1409,6 +1628,79 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 // the loop re-checks every round and resumes by itself once
                 // the operator commits/stashes. Logged once per dirty set.
                 let target = cfg.repo_dir_for(&t, &st.repo_dir);
+                // PINNED-BRANCH PRE-FLIGHT (spec: lifecycle/dispatch-waits-
+                // for-a-clean-merge-target): with a `repos.json` object entry
+                // the repository's base branch is PINNED — a worktree cut
+                // while the checkout sits on another branch would build on
+                // the wrong base and could only merge into the wrong branch.
+                // Park the dispatch the same way the dirty check does: no
+                // receipt, no attempt spent, re-checked every cycle, resumed
+                // the moment the operator checks the pinned branch out.
+                // An UNREADABLE branch (not a repo, missing dir) is NOT a
+                // park — that is the attempt's own error to report through
+                // the worktree error path, exactly like the unreadable
+                // status rule below.
+                if let Some(pinned) = cfg.repo_branch(&t.repo) {
+                    if let Ok(cur) = worktree::current_branch(&target) {
+                        // Park only when the pinned branch actually EXISTS:
+                        // a typo'd pin (`branch: "nope"`) can never be checked
+                        // out, so parking would spin forever on a task whose
+                        // real fate is the worktree error path — the attempt
+                        // dispatches and fails there, naming repo and branch.
+                        if cur != pinned && worktree::branch_exists(&target, &pinned) {
+                            let what = format!("{} on '{cur}'", target.display());
+                            if branch_noted.insert(what) {
+                                eprintln!(
+                                    "  ⏸ merge target on branch '{cur}' (campaign base is '{pinned}'); dispatch parked until it is back on '{pinned}'"
+                                );
+                                let s = status.entry(t.id.clone()).or_default();
+                                s.state = TaskState::Ready;
+                                s.last_error = Some(format!(
+                                    "waiting: merge target on branch '{cur}' (campaign base is '{pinned}')"
+                                ));
+                                let _ = store.save(&status);
+                            }
+                            parked_pass = true;
+                            continue;
+                        }
+                    }
+                }
+                // ALREADY-LANDED PRE-DISPATCH CHECK (spec:
+                // lifecycle/a-task-already-landed-on-the-base-is-done-
+                // without-an-agent): before paying for an agent, check
+                // whether the task's work is ALREADY on the base branch —
+                // the attempt branch's tip is an ancestor of the checkout
+                // (the pinned pre-flight above guarantees HEAD is the
+                // campaign base when a pin exists), or the base history
+                // contains the task's own `af: <id>` merge commit (the
+                // crash window after a merge whose cleanup already deleted
+                // the branch). Either way the goal is satisfied: mark the
+                // task done WITHOUT an agent, gate, receipt or spent
+                // attempt, and remove the stale attempt worktree + branch.
+                // A branch with commits that are not on the base is not
+                // "landed" and dispatches normally.
+                {
+                    let attempt_branch = format!("{}/{}", st.branch_prefix, t.id);
+                    if branch_merged_into_head(&target, &attempt_branch)
+                        || merge_commit_in_base(&target, &t.id)
+                    {
+                        let base = worktree::current_branch(&target).unwrap_or_default();
+                        worktree::remove(
+                            &target,
+                            &worktree::Worktree {
+                                path: st.worktree_root.join(&t.id),
+                                branch: attempt_branch,
+                            },
+                        );
+                        let s = status.entry(t.id.clone()).or_default();
+                        s.state = TaskState::Done;
+                        s.last_error = None;
+                        s.phase = None;
+                        let _ = store.save(&status);
+                        println!("  ✓ {} already on {base} — done (agent not re-run)", t.id);
+                        continue;
+                    }
+                }
                 // An UNREADABLE status (not a repo, missing dir) is NOT a
                 // park: that is the attempt's own error to report (the
                 // worktree arm fails it cleanly). Parking here would spin
@@ -1474,8 +1766,12 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 // a durable attempt branch makes the next attempt a
                 // gate-only retry (`execute::materialize_worktree` uses
                 // the same predicate).
-                let gate_only_next =
-                    crate::execute::attempt_branch_is_durable(&target, &st.branch_prefix, &t.id);
+                let gate_only_next = crate::execute::attempt_branch_is_durable(
+                    &target,
+                    &st.branch_prefix,
+                    &t.id,
+                    cfg.repo_branch(&t.repo).as_deref(),
+                );
                 let escalate_top =
                     status.get(&t.id).map(|s| s.cascade_top).unwrap_or(false) && !gate_only_next;
                 let worker = match pick_for_attempt(
@@ -1634,6 +1930,8 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                             decider: &mut no_decider,
                             director: false,
                         },
+                        retry_delay_s,
+                        &mut blocked_noted,
                     );
                     std::thread::sleep(Duration::from_millis(200));
                 }

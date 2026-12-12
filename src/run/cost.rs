@@ -5,6 +5,11 @@ use crate::config::{Config, Settings};
 use crate::cost::{
     attempt_expense, basis as declared_basis, estimate_usd, size_ratio, Basis, Expense,
 };
+// The ONE window selection the report totals and the export
+// (`crate::export`) writes. It lives in `crate::export` because this
+// module is private to `run`, so the export could not reach it here; see
+// there for the window rules.
+use crate::export::select_receipts;
 use crate::state::{Receipt, Store, OUTCOME_INTERRUPTED, OUTCOME_RECOVERED};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -74,37 +79,6 @@ fn days_in_month(y: i64, m: u32) -> u32 {
 
 fn is_leap_year(y: i64) -> bool {
     (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
-}
-
-/// Apply the `--since` / `--last` window to loaded receipts. `since` keeps
-/// receipts with `ts >= since` (applied FIRST, so `--last --since D` means
-/// "the latest attempt per task since D"); `last` keeps, per task, only
-/// the receipt with the greatest `ts` — ties broken by the greater
-/// `attempt` — so retries are never double-counted. The `task` filter is
-/// deliberately NOT applied here: it narrows the table rows only, exactly
-/// as it did before the window flags existed.
-fn select_receipts<'a>(receipts: &'a [Receipt], filter: &CostFilter) -> Vec<&'a Receipt> {
-    let mut window: Vec<&Receipt> = match filter.since {
-        Some(ts) => receipts.iter().filter(|r| r.ts >= ts).collect(),
-        None => receipts.iter().collect(),
-    };
-    if filter.last {
-        // `window` is sorted by `ts` (load_receipts), but ties are broken
-        // by `attempt`, so selection is independent of scan order.
-        let mut latest: HashMap<&str, &Receipt> = HashMap::new();
-        for r in &window {
-            let keep = match latest.get(r.task.as_str()) {
-                Some(cur) => (r.ts, r.attempt) > (cur.ts, cur.attempt),
-                None => true,
-            };
-            if keep {
-                latest.insert(r.task.as_str(), r);
-            }
-        }
-        window = latest.into_values().collect();
-        window.sort_by_key(|r| r.ts);
-    }
-    window
 }
 
 /// Campaign budget meter (r8-budget-cap): the wall-clock seconds already

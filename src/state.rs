@@ -16,7 +16,9 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+// `Eq` is NOT derivable since the phase may carry a `ParkedMerge` (f64
+// wall clock): `PartialEq` is all the state comparisons need.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TaskStatus {
     pub state: TaskState,
@@ -68,6 +70,70 @@ pub struct TaskStatus {
     /// the flag is cleared. Never consumed by a gate-only retry.
     #[serde(default)]
     pub cascade_top: bool,
+    /// The base branch THIS attempt was cut from (spec:
+    /// worktree/merge-target-is-pinned-per-attempt): the branch pinned for
+    /// the task's repository in `repos.json`, else the checkout's current
+    /// branch observed when the worktree was created. Persisted when the
+    /// worktree is created, so a restart's resume merge targets exactly the
+    /// same branch; `None` on legacy state files and never-dispatched tasks
+    /// (every reader falls back to the checkout's current branch, the
+    /// pre-pin behavior).
+    #[serde(default)]
+    pub base_branch: Option<String>,
+}
+
+/// Everything the eventual `merged` receipt needs about a PARKED attempt
+/// (spec: worktree/a-blocked-merge-parks-the-attempt): the gate passed, but
+/// the merge was refused for a non-conflict reason, so the attempt waits —
+/// no receipt, no attempt spent — while the loop retries ONLY the merge.
+/// The spend and provenance captured before the park persist HERE, inside
+/// the task's run-state entry (as the `merge_blocked` phase's payload —
+/// never a parallel file), so the receipt the parked merge eventually
+/// writes is complete even across a restart.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ParkedMerge {
+    /// The worker that ran the attempt (the receipt's `worker`).
+    #[serde(default)]
+    pub worker: String,
+    /// The worker's configured model (the receipt's `model`).
+    #[serde(default)]
+    pub model: String,
+    /// What the attempt spent, lifted from the agent CLI's JSON transcript
+    /// (`None` in text mode) — the receipt's spend fields, unchanged.
+    #[serde(default)]
+    pub tokens: Option<u64>,
+    #[serde(default)]
+    pub turns: Option<u32>,
+    #[serde(default)]
+    pub prompt_tokens: Option<u64>,
+    #[serde(default)]
+    pub completion_tokens: Option<u64>,
+    #[serde(default)]
+    pub cost_micros: Option<u64>,
+    /// Wall clock measured for the attempt up to the park (the same span
+    /// `execute_task` records on a receipt).
+    #[serde(default)]
+    pub wall_clock_s: f64,
+    /// Provenance captured before the park: the merge-target commit the
+    /// attempt branch was cut from, and the proof of the gate run that
+    /// passed.
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    #[serde(default)]
+    pub gate: Option<GateProof>,
+    /// Per-contract verdicts read from the worktree's `accept_report.json`
+    /// while the worktree still existed (the file is uncommitted, so a
+    /// worktree rebuilt after a restart would not have it).
+    #[serde(default)]
+    pub contracts: Option<Vec<ContractVerdict>>,
+    /// The CURRENT block reason (the git error that refused the merge).
+    /// Mirrored in `last_error` as `waiting: merge blocked (<reason>)`.
+    #[serde(default)]
+    pub reason: String,
+    /// Unix ts: the merge retry is due NO EARLIER than this — `retry_delay_s`
+    /// after the previous try (set at park time, refreshed at every re-park).
+    #[serde(default)]
+    pub due_ts: u64,
 }
 
 impl TaskStatus {
@@ -93,6 +159,7 @@ impl Default for TaskStatus {
             hint: None,
             hint_budget: None,
             cascade_top: false,
+            base_branch: None,
         }
     }
 }
@@ -101,7 +168,7 @@ impl Default for TaskStatus {
 /// commit intent → perform effect → commit outcome. Persisted at every
 /// boundary so a crashed orchestrator can resume an attempt without
 /// re-running the expensive, non-replayable agent step.
-#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AttemptPhase {
     /// Worktree created; the agent may be running but nothing durable
@@ -123,6 +190,18 @@ pub enum AttemptPhase {
     /// auto-retry) is in flight. A crash inside it resumes at the gate on
     /// the rebased branch — the agent is never re-invoked.
     MergeRetry,
+    /// The gate passed but the merge was refused for a NON-conflict reason
+    /// (dirty target, moved checkout, untracked collision, hook refusal —
+    /// spec: worktree/a-blocked-merge-parks-the-attempt). The attempt is
+    /// PARKED: branch + worktree stay under their own names, no receipt is
+    /// written, no attempt is spent, and ONLY the merge is retried (never
+    /// the agent, never the gate) until it lands or the run stops. The
+    /// payload carries everything the eventual `merged` receipt needs
+    /// (worker, model, spend, wall clock, provenance — [`ParkedMerge`])
+    /// plus the block reason and the retry's due time, so the park state
+    /// and the phase journal in ONE atomic save. Boxed: the phase rides in
+    /// every `TaskStatus`, and the other variants are unit-sized.
+    MergeBlocked(Box<ParkedMerge>),
 }
 
 /// How a stale `running` attempt resumes after a crash, derived from its
@@ -152,6 +231,10 @@ pub fn resume_action(phase: Option<AttemptPhase>) -> ResumeAction {
         // the agent. RerunGate over MergeOnly because the spec REQUIRES the
         // gate to be re-run after a rebase.
         Some(AttemptPhase::MergeRetry) => ResumeAction::RerunGate,
+        // A parked attempt (spec: worktree/a-blocked-merge-parks-the-attempt)
+        // resumes exactly like `gate_passed`: merge only — never the agent,
+        // never the gate. A still-blocked merge re-parks.
+        Some(AttemptPhase::MergeBlocked(_)) => ResumeAction::MergeOnly,
     }
 }
 
@@ -167,6 +250,20 @@ fn default_outcome() -> String {
 pub struct ContractVerdict {
     pub contract: String,
     pub verdict: String,
+}
+
+/// Proof of the exact acceptance-gate run recorded on a receipt
+/// (`Receipt::gate`). `exit_code` is the gate process's status — `None`
+/// when it was killed by the timeout and never exited. `sha256` is the
+/// lowercase-hex SHA-256 of the gate's combined stdout and stderr — the
+/// byte stream whose tail a failed receipt's `error` carries — and `bytes`
+/// is the length of that stream, so the proof names the gate's output
+/// exactly without storing it verbatim.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GateProof {
+    pub exit_code: Option<i32>,
+    pub sha256: String,
+    pub bytes: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -227,6 +324,34 @@ pub struct Receipt {
     /// spent); only the trust statistic ignores it.
     #[serde(default)]
     pub failure_class: Option<String>,
+    /// Receipt schema version: `1` for every receipt written from
+    /// 2026-12-12-evidence-export on. The serde default `0` means the key
+    /// was absent — a receipt written before provenance existed — so legacy
+    /// files load unchanged as version `0`.
+    #[serde(default)]
+    pub receipt_version: u32,
+    /// The running af's own version string, exactly as `af --version` prints
+    /// it, so a receipt attributes the attempt to the orchestrator build
+    /// that ran it. `None` on legacy receipts.
+    #[serde(default)]
+    pub af_version: Option<String>,
+    /// The merge-target commit the attempt branch was cut from: the merge
+    /// base of the attempt branch and the merge target, taken BEFORE the
+    /// attempt is merged. `None` when no attempt branch exists when the
+    /// receipt is written (and on legacy receipts).
+    #[serde(default)]
+    pub base_commit: Option<String>,
+    /// The commit on the merge target that brought the attempt's work in:
+    /// the commit `worktree::merge` creates. Set on `merged` receipts and on
+    /// `recovered` bookkeeping receipts (which record their own merge);
+    /// `None` on `failed`, `verified` and `interrupted` receipts.
+    #[serde(default)]
+    pub commit: Option<String>,
+    /// Proof of the exact acceptance-gate run for this attempt:
+    /// [`GateProof`]. `None` when no gate ran for the attempt (and on
+    /// legacy receipts).
+    #[serde(default)]
+    pub gate: Option<GateProof>,
 }
 
 /// Outcome recorded for an attempt lost because the orchestrator itself died
@@ -665,6 +790,42 @@ mod tests {
     }
 
     #[test]
+    fn base_branch_persists_in_the_run_state_entry() {
+        // spec: worktree/merge-target-is-pinned-per-attempt#the-pin-survives-a-restart
+        let dir = tmpdir();
+        let store = Store::new(dir.clone());
+        // A legacy state file (no `base_branch` key) deserializes as `None`
+        // — the pre-pin behavior, never an error.
+        std::fs::write(
+            store.dir.join("run-state.json"),
+            r#"{ "A": { "state": "running", "attempts": 1 } }"#,
+        )
+        .unwrap();
+        let legacy = store.load();
+        assert_eq!(legacy["A"].base_branch, None, "legacy entry unpinned");
+        // The dispatching thread records the base branch in the SAME entry;
+        // a restart (a fresh Store over the same dir) reads it back.
+        let mut m = legacy;
+        m.entry("A".to_string()).or_default().base_branch = Some("main".to_string());
+        store.save(&m).unwrap();
+        let reloaded = Store::new(dir.clone()).load();
+        assert_eq!(
+            reloaded["A"].base_branch.as_deref(),
+            Some("main"),
+            "the recorded base survives the restart"
+        );
+        // A re-dispatch overwrites the previous attempt's base.
+        let mut m2 = reloaded;
+        m2.entry("A".to_string()).or_default().base_branch = Some("release/1".to_string());
+        store.save(&m2).unwrap();
+        assert_eq!(
+            Store::new(dir.clone()).load()["A"].base_branch.as_deref(),
+            Some("release/1")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn torn_write_never_corrupts() {
         let dir = tmpdir();
         let store = Store::new(dir.clone());
@@ -682,6 +843,8 @@ mod tests {
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
+
+                base_branch: None,
             },
         );
         store.save(&m).unwrap();
@@ -743,6 +906,8 @@ mod tests {
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
+
+                base_branch: None,
             },
         );
         store.save(&m).unwrap();
@@ -756,7 +921,7 @@ mod tests {
             Some(AttemptPhase::TurnCapContinuation)
         );
         assert_eq!(
-            resume_action(store.load()["A"].phase),
+            resume_action(store.load()["A"].phase.clone()),
             ResumeAction::RerunAgent
         );
         // Merge-conflict auto-retry (spec: worktree/merge-conflict-auto-
@@ -765,6 +930,12 @@ mod tests {
         assert_eq!(
             resume_action(Some(AttemptPhase::MergeRetry)),
             ResumeAction::RerunGate
+        );
+        // A parked attempt (spec: worktree/a-blocked-merge-parks-the-attempt)
+        // resumes merge-only — never the agent, never the gate.
+        assert_eq!(
+            resume_action(Some(AttemptPhase::MergeBlocked(Box::default()))),
+            ResumeAction::MergeOnly
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -787,6 +958,8 @@ mod tests {
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
+
+                base_branch: None,
             },
         );
         store.save(&m).unwrap();
@@ -814,6 +987,8 @@ mod tests {
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
+
+                base_branch: None,
             },
         );
         store.save(&m).unwrap();
@@ -834,7 +1009,89 @@ mod tests {
         let s = &store.load()["A"];
         assert_eq!(s.state, TaskState::Running);
         assert_eq!(s.phase, None, "missing phase key defaults to None");
-        assert_eq!(resume_action(s.phase), ResumeAction::RerunAgent);
+        assert_eq!(resume_action(s.phase.clone()), ResumeAction::RerunAgent);
+    }
+
+    /// The parked-merge state (spec: worktree/a-blocked-merge-parks-the-
+    /// attempt) round-trips the run-state entry exactly: the phase carries
+    /// the park payload (spend + provenance + reason + due time), so the
+    /// eventual `merged` receipt is complete after a restart. Legacy entries
+    /// (and every other phase) are untouched.
+    #[test]
+    fn parked_merge_state_round_trips_and_legacy_files_load_without_it() {
+        let dir = tmpdir();
+        let store = Store::new(dir.clone());
+        let mut m = HashMap::new();
+        m.insert(
+            "A".to_string(),
+            TaskStatus {
+                state: TaskState::Running,
+                attempts: 1,
+                last_error: Some("waiting: merge blocked (dirty)".into()),
+                phase: Some(AttemptPhase::MergeBlocked(Box::new(ParkedMerge {
+                    worker: "w1".into(),
+                    model: "gpt-4o".into(),
+                    tokens: Some(1234),
+                    turns: Some(3),
+                    prompt_tokens: Some(900),
+                    completion_tokens: Some(334),
+                    cost_micros: Some(4_200),
+                    wall_clock_s: 12.5,
+                    base_commit: Some("abc".into()),
+                    gate: Some(GateProof {
+                        exit_code: Some(0),
+                        sha256: "deadbeef".into(),
+                        bytes: 7,
+                    }),
+                    contracts: None,
+                    reason: "merge target is dirty (notes.txt)".into(),
+                    due_ts: 42,
+                }))),
+                attempt_started_ts: None,
+                attempt_worker: None,
+                dispatched_attempt: None,
+                hint: None,
+                hint_budget: None,
+                cascade_top: false,
+                base_branch: Some("main".into()),
+            },
+        );
+        store.save(&m).unwrap();
+        let raw = std::fs::read_to_string(store.status_file()).unwrap();
+        assert!(
+            raw.contains("\"merge_blocked\""),
+            "parked phase must serialize snake_case: {raw}"
+        );
+        let s = &store.load()["A"];
+        assert_eq!(resume_action(s.phase.clone()), ResumeAction::MergeOnly);
+        let Some(AttemptPhase::MergeBlocked(p)) = &s.phase else {
+            panic!("phase must be MergeBlocked, got {:?}", s.phase);
+        };
+        assert_eq!(p.worker, "w1");
+        assert_eq!(p.model, "gpt-4o");
+        assert_eq!(p.tokens, Some(1234));
+        assert_eq!(p.turns, Some(3));
+        assert_eq!(p.cost_micros, Some(4_200));
+        assert_eq!(p.wall_clock_s, 12.5);
+        assert_eq!(p.base_commit.as_deref(), Some("abc"));
+        assert_eq!(p.gate.as_ref().map(|g| g.bytes), Some(7));
+        assert_eq!(p.reason, "merge target is dirty (notes.txt)");
+        assert_eq!(p.due_ts, 42);
+
+        // A state file written before the park existed — phase `merge_blocked`
+        // without any spend — is a LEGACY shape only hand-written files could
+        // produce (af always journals the payload with the phase); it still
+        // fails loudly rather than silently losing the park state.
+        std::fs::write(
+            store.status_file(),
+            r#"{ "A": { "state": "running", "attempts": 1, "phase": "merge_blocked" } }"#,
+        )
+        .unwrap();
+        assert!(
+            store.load_checked().is_err(),
+            "a bare merge_blocked string is not a valid journal entry"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -918,6 +1175,11 @@ mod tests {
                 cost_micros: None,
                 contracts: None,
                 failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             })
             .unwrap();
         store
@@ -937,6 +1199,11 @@ mod tests {
                 cost_micros: None,
                 contracts: None,
                 failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             })
             .unwrap();
         let rs = store.load_receipts();
@@ -965,6 +1232,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         assert!(r.counts_as_verdict(), "verified must count as a verdict");
     }
@@ -988,6 +1260,11 @@ mod tests {
                 cost_micros: None,
                 contracts: None,
                 failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             };
             assert!(r.is_success(), "{outcome} must count as a success");
         }
@@ -1007,6 +1284,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         assert!(!failed.is_success(), "failed must NOT count as a success");
     }
@@ -1043,6 +1325,11 @@ mod tests {
                 cost_micros: None,
                 contracts: None,
                 failure_class: Some(cls.into()),
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             };
             if cls == "infra" {
                 assert!(
@@ -1081,6 +1368,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         // Backward compatible: a pre-failure-class receipt deserializes with
         // failure_class None and still counts as a verdict (today's behavior).

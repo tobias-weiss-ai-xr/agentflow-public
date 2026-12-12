@@ -84,6 +84,7 @@ Tasks, workers, and repos are plain JSON — full references in the
 - **Parallel dispatch** — one worker per provider+model slot; concurrent tasks in isolated git worktrees
 - **Multi-repo** — one campaign can touch several repositories: `repos.json` maps names to paths, each task's worktree/branch/merge targets its own repo, deps order across repos
 - **Measured routing** — every attempt leaves a receipt with its outcome; free workers are picked by UCB1 (track record + exploration), per-worker trust shown in `af cost`; ties among equally trusted workers go to the cheaper declared basis, then to the faster measured mean, and only then to config order
+- **Evidence** — receipts are attributable (`receipt_version`, the running `af --version` string, the `base_commit` the attempt branch was cut from, the merge `commit`) and carry the gate proof (exit status plus SHA-256 and byte length of the gate's output), and they export: `af cost --export PATH` (schema-v1 JSON Lines, one object per receipt) and `af evidence --task ID` (one JSON pack: declaration, receipts, journal records, git facts of the merge)
 - **Retry memory** — failed attempts record their error; retry prompts list the task's earlier failures so the agent doesn't repeat them
 - **Exact acceptance gates** — each task declares a shell command that must exit 0 before merge
 - **Verification tasks** — `verify: true` makes the gate the sole deliverable: the branch is archived (never merged) and the receipt records `verified`; an optional `accept_report.json` of per-contract verdicts is parsed best-effort and surfaced in `status --json` and retry prompts. A merged task's gate may write the same report, and its verdicts ride the merged receipt's `contracts` field the same way (a merge is a success, so there is no retry prompt to seed)
@@ -227,11 +228,11 @@ nix build .#image -o result-image         # docker image         → result-imag
 docker load < result-image
 docker run --rm -v "$AF_REPO_DIR":/repo -v "$PWD/config":/config \
     -e AF_REPO_DIR=/repo -e AF_STATE_DIR=/state \
-    agentflow:0.5.2 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
+    agentflow:0.6.0 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
 ```
 
 With the entrypoint set, everything after the image name is af arguments
-(`docker run agentflow:0.5.2 --version`).
+(`docker run agentflow:0.6.0 --version`).
 
 For fleet rollouts, container-built Linux binaries (no nix required) come from
 `scripts/dist/build-x64.sh` / `scripts/dist/build-arm64.sh` → `/tmp/af-dist/`
@@ -302,7 +303,8 @@ af run [--once] [--dry-run] [--no-director] [--worker NAME] [--task ID] [--poll 
 af status [--json]
 af api status [--json] | results --task ID
 af attach ID
-af cost [--task ID] [--last] [--since DATE|UNIX_TS]
+af cost [--task ID] [--last] [--since DATE|UNIX_TS] [--export PATH|-]
+af evidence --task ID [--out PATH]
 af decisions
 af clean [--dry-run]
 af recover --task ID [--attempt N] [--dry-run]
@@ -312,6 +314,15 @@ af campaign new <name> [--repos FILE] | ls [--json] | rm <name> [--force]
             | migrate <state-dir> [--name <name>]     # see "Campaign home"
 af --version | -V      # prints the build version — see "Versioning & releases"
 ```
+
+`af cost --export PATH` writes the receipts the report's filters select as
+JSON Lines instead of the report — exactly one JSON object per receipt,
+schema version 1, with a stable key set; `-` writes the records to standard
+output (the `exported <N> receipts to <PATH>` summary line then goes to
+stderr), any other path is replaced atomically.
+`af evidence --task ID [--out PATH]` prints one JSON document joining the
+task's declaration, its receipts, the journal records naming it and the git
+facts of its merge; `--out PATH` replaces the file atomically.
 
 ### Exit codes
 
@@ -938,6 +949,26 @@ to two or more workers. Here is a full two-repo / two-worker campaign.
   }
 }
 ```
+
+Both forms are valid side by side. A plain string is a path only; an
+object entry may also pin the base branch every attempt of that repository
+is cut from and merged onto:
+
+```json
+{
+  "repos": {
+    "main":  { "path": "/abs/path/to/agentflow", "branch": "main" },
+    "docs":  "/abs/path/to/docs-site"
+  }
+}
+```
+
+With a pinned branch, `af run` refuses to dispatch while the checkout is on
+another branch (`waiting: merge target on branch feature/x, pinned main`) and
+refuses to merge onto anything but the pinned branch; nothing is spent while
+it waits. Unknown keys and a missing `path` are config errors. Without a pin,
+the repository records the branch it observed when the attempt's worktree was
+created and refuses the merge if the checkout has moved off it since.
 
 ### `config/tasks.json`
 

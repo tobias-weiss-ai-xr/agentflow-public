@@ -34,6 +34,7 @@ fn done_status() -> TaskStatus {
         hint: None,
         hint_budget: None,
         cascade_top: false,
+        base_branch: None,
     }
 }
 

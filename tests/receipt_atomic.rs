@@ -45,6 +45,11 @@ fn receipt(task: &str, attempt: u32, wall: f64, ts: u64) -> Receipt {
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     }
 }
 

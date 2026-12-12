@@ -36,7 +36,19 @@ cd "${REPO_ROOT}"
 
 echo "coverage-gate: enforcing >= ${MIN}% total line coverage (from .coverage-min)"
 
-if ! cargo llvm-cov --workspace --show-missing-lines --fail-under-lines "${MIN}"; then
+# Tests run SERIALLY, exactly like the suite stage of the gate
+# (`RUST_TEST_THREADS=1 cargo test`): the cli suite mutates process-wide
+# environment variables (deprecated TF_* aliases, AF_REPO_DIR overrides)
+# and a parallel run let neighbouring tests spawn `af` children that
+# inherited them (seen 2026-12-12: `clean_sweeps_archived_rejected_branches
+# ...` saw TF_BRANCH_PREFIX=legacy). Parallel coverage runs are a flaky gate.
+RUST_TEST_THREADS=1 cargo llvm-cov --workspace --show-missing-lines --fail-under-lines "${MIN}"
+rc=$?
+if [[ "${rc}" -ne 0 ]]; then
+  if [[ "${rc}" -eq 101 ]]; then
+    echo "coverage-gate: FAILED — a test failed under coverage instrumentation (see the FAILED/panicked lines above); the coverage floor was not evaluated." >&2
+    exit "${rc}"
+  fi
   cat >&2 <<EOF
 
 coverage-gate: FAILED — total line coverage is below the ${MIN}% floor set in .coverage-min.

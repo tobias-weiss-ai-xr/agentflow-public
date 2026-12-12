@@ -1,11 +1,32 @@
 //! Acceptance gate runner: a shell command with scoped env and hard timeout.
 //! exit 0 = pass (the task's runtime contract test).
 
+use crate::state::GateProof;
 use crate::subprocess::{self, CmdOut};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 #[cfg(windows)]
 use std::sync::OnceLock;
 use std::time::Duration;
+
+/// Provenance proof of ONE gate run (spec: state/receipt-provenance): the
+/// gate process's exit status (`None` when it was killed by the timeout and
+/// never exited) plus a lowercase-hex SHA-256 and byte length of the gate's
+/// COMBINED stdout+stderr — the exact byte stream whose tail a failed
+/// receipt's `error` carries, so a proof and an `error` tail can be
+/// reconciled against the same gate output.
+pub fn gate_proof(out: &CmdOut) -> GateProof {
+    let combined = out.combined();
+    let sha256 = Sha256::digest(combined.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    GateProof {
+        exit_code: out.code,
+        sha256,
+        bytes: combined.len() as u64,
+    }
+}
 
 /// Preferred shell: `/bin/sh -c` on unix. On Windows, prefer a POSIX `sh`
 /// (git-bash) when one is on PATH so that agent tool calls and gates can be
@@ -124,5 +145,46 @@ mod tests {
             true,
         );
         assert!(out.passed(), "scoped env var reachable");
+    }
+
+    /// The proof of a hand-built `CmdOut` pins the digest: lowercase-hex
+    /// SHA-256 of `combined()` and its exact byte length. A killed gate
+    /// (`code: None`) proves as `exit_code: null`, exactly what the receipt
+    /// serializes.
+    #[test]
+    fn gate_proof_digests_the_combined_output() {
+        let out = CmdOut {
+            kind: crate::subprocess::CmdKind::NonZero,
+            code: Some(3),
+            stdout: "line1\n".to_string(),
+            stderr: "line2\n".to_string(),
+        };
+        let proof = gate_proof(&out);
+        assert_eq!(proof.exit_code, Some(3));
+        // combined() = stdout (trimmed) + "\n" + stderr = "line1\nline2\n".
+        assert_eq!(proof.bytes, 12);
+        assert_eq!(
+            proof.sha256,
+            "2751a3a2f303ad21752038085e2b8c5f98ecff61a2e4ebbd43506a941725be80"
+        );
+        // Lowercase hex, 64 digits.
+        assert!(proof
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        // A gate killed by the timeout never exited: the proof keeps null.
+        let killed = CmdOut {
+            kind: crate::subprocess::CmdKind::Timeout,
+            code: None,
+            stdout: String::new(),
+            stderr: String::new(),
+        };
+        let proof = gate_proof(&killed);
+        assert_eq!(proof.exit_code, None);
+        assert_eq!(proof.bytes, 0);
+        assert_eq!(
+            proof.sha256, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+            "the digest covers the empty combined output"
+        );
     }
 }

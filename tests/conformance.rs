@@ -42,6 +42,7 @@ fn sample_map() -> HashMap<String, TaskStatus> {
             hint: None,
             hint_budget: None,
             cascade_top: false,
+            base_branch: None,
         },
     );
     m
@@ -64,6 +65,11 @@ fn receipt(task: &str, attempt: u32, ts: u64) -> Receipt {
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     }
 }
 
@@ -292,6 +298,11 @@ fn receipts_roundtrip_turns_and_default_none_for_legacy() {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         })
         .unwrap();
     let loaded = Store::new(dir.clone()).load_receipts();

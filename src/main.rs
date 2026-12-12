@@ -14,7 +14,8 @@ USAGE:
   af status    [--json]
   af api       status [--json] | results --task ID
   af attach    ID
-  af cost      [--task ID] [--last] [--since DATE|UNIX_TS]
+  af cost      [--task ID] [--last] [--since DATE|UNIX_TS] [--export PATH|-]
+  af evidence  --task ID [--out PATH]
   af decisions decision-layer report: per question bands, top answers, realized outcomes
   af clean     [--dry-run] [--all]
   af stop      signal the running orchestrator and request a drain
@@ -39,6 +40,12 @@ COST REPORT WINDOWS (af cost):
                         timestamp. Applied before --last, so
                         `--last --since D` = the latest attempt per task
                         since D.
+  --export PATH|-       write the selected receipts as schema-v1 JSON
+                        Lines (exactly one JSON object per line, in a
+                        pinned key order) to PATH instead of printing the
+                        report; PATH is replaced atomically, `-` writes
+                        the records to standard output and the summary
+                        line to standard error.
   The windows compose with each other and with --task ID (which narrows
   the table rows); the TOTAL line and the per-worker trust block are
   always computed over the selected receipts only. Plain `af cost`
@@ -71,6 +78,13 @@ struct Args {
     repos_file: Option<PathBuf>,
     last: bool,
     since: Option<u64>,
+    /// `af cost --export PATH|-`: write the selected receipts as schema-v1
+    /// JSON Lines to PATH instead of printing the text report. `-` writes
+    /// the records to standard output.
+    export: Option<PathBuf>,
+    /// `af evidence --task ID --out PATH`: write the evidence pack to PATH
+    /// (replaced atomically) instead of printing it to standard output.
+    out: Option<PathBuf>,
     /// `--allow-dirty-base`: relax the launch preflight's dirty-merge-target
     /// hard error to a warning (dispatch parks on merge, as it did before the
     /// preflight existed).
@@ -99,6 +113,8 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         repos_file: None,
         last: false,
         since: None,
+        export: None,
+        out: None,
         allow_dirty_base: false,
         attempt: None,
         force: false,
@@ -159,6 +175,10 @@ fn parse(argv: &[String]) -> Result<Args, String> {
                 a.repos_file = Some(PathBuf::from(it.next().ok_or("--repos needs a value")?))
             }
             "--last" => a.last = true,
+            "--export" => {
+                a.export = Some(PathBuf::from(it.next().ok_or("--export needs a value")?))
+            }
+            "--out" => a.out = Some(PathBuf::from(it.next().ok_or("--out needs a value")?)),
             "--allow-dirty-base" => a.allow_dirty_base = true,
             "--force" => a.force = true,
             "--name" => a.name = Some(it.next().ok_or("--name needs a value")?.clone()),
@@ -250,8 +270,16 @@ fn load_cfg_inner(
         .unwrap_or_else(|| st.workers_file.clone());
     // §6.1: status does not need workers; if the workers file is missing,
     // fall back to an empty worker list so the operator can still inspect.
-    let workers = if allow_missing_tasks && !workers.exists() {
+    // GitHub #4: remember that the `_status` worker is af's own scaffolding,
+    // so its validation warnings (no cost basis) can be dropped below — they
+    // describe the display config, not the campaign.
+    let synth_workers = allow_missing_tasks && !workers.exists();
+    let workers = if synth_workers {
         let tmp = st.state_dir.join(".status-workers.json");
+        // A first inspection may not have a state dir yet (fresh checkout,
+        // real tasks file, no workers file): create it so the fallback file
+        // below actually lands instead of failing the load silently.
+        let _ = std::fs::create_dir_all(&st.state_dir);
         let _ = std::fs::write(
             &tmp,
             r#"{"defaults":{},"workers":[{"name":"_status","provider":"x","model":"x","enabled":true,"cli":"builtin","api_base":"http://localhost"}]}"#,
@@ -270,6 +298,7 @@ fn load_cfg_inner(
     // tasks file. When the tasks file is missing, fall back to the task IDs
     // recorded in run-state.json so the operator can inspect a running
     // campaign without supplying AF_TASKS_JSON.
+    let mut synth_tasks = false;
     let cfg = if allow_missing_tasks && !tasks.exists() {
         let rs_path = st.state_dir.join("run-state.json");
         if let Ok(body) = std::fs::read_to_string(&rs_path) {
@@ -289,6 +318,7 @@ fn load_cfg_inner(
             let cfg = config::load_full(&tmp, &workers, repos_override)?;
             let _ = std::fs::remove_file(&tmp);
             let _ = std::fs::remove_file(st.state_dir.join(".status-workers.json"));
+            synth_tasks = true;
             cfg
         } else {
             config::load_full(&tasks, &workers, repos_override)?
@@ -298,6 +328,16 @@ fn load_cfg_inner(
     };
     let repo_warns = cfg.repo_warnings(&st.repo_dir);
     let mut cfg = cfg;
+    // GitHub #4: a status run without a tasks/workers file displays a config
+    // af synthesized itself — every warning it validates into existence ("no
+    // acceptance gate" per synthetic task, "_status has no cost basis") is
+    // noise about af's own scaffolding, not a campaign defect. Drop those;
+    // warnings about the repository (real repo names) still print.
+    if synth_tasks {
+        cfg.warnings.clear();
+    } else if synth_workers {
+        cfg.warnings.retain(|w| !w.contains("_status"));
+    }
     cfg.warnings.extend(repo_warns);
     for w in &cfg.warnings {
         eprintln!("warning: {w}");
@@ -634,13 +674,57 @@ fn main() -> ExitCode {
                 last: args.last,
                 since: args.since,
             };
-            println!("{}", run::cost(&cfg, &st, &filter));
-            0
+            match &args.export {
+                Some(path) => match agentflow::export::export(&cfg, &st, &filter, path) {
+                    Ok(count) => {
+                        let summary = format!("exported {count} receipts to {}", path.display());
+                        // `-` carries the records on stdout, so its summary
+                        // line rides stderr; a file path reports on stdout.
+                        if path.as_os_str() == "-" {
+                            eprintln!("{summary}");
+                        } else {
+                            println!("{summary}");
+                        }
+                        0
+                    }
+                    Err(e) => {
+                        eprintln!("error: af cost --export: {e}");
+                        2
+                    }
+                },
+                None => {
+                    println!("{}", run::cost(&cfg, &st, &filter));
+                    0
+                }
+            }
         }
         // spec: cli/decision-report — the decision journal as a report.
         "decisions" => {
             println!("{}", agentflow::decision::report_text(&st.state_dir));
             0
+        }
+        // The evidence pack (cli delta: requirement "Evidence pack") — ONE
+        // JSON document: the task's declaration, receipts, journal and git
+        // facts. An unknown id uses the neighbour convention: non-zero
+        // exit, one stderr line naming the id, nothing on stdout.
+        "evidence" => {
+            let Some(id) = args.task.clone() else {
+                eprintln!("error: af evidence requires --task ID");
+                return ExitCode::from(2);
+            };
+            let result = match &args.out {
+                Some(path) => agentflow::evidence::pack_to_path(&cfg, &st, &id, path).map(|_| ()),
+                None => agentflow::evidence::pack(&cfg, &st, &id)
+                    .inspect(|doc| println!("{doc}"))
+                    .map(|_| ()),
+            };
+            match result {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("error: af evidence: {e}");
+                    2
+                }
+            }
         }
         "clean" => run::clean(&cfg, &st, args.dry_run, args.all),
         "stop" => run::stop_cmd(&st),
@@ -1169,6 +1253,70 @@ mod tests {
         .unwrap();
         assert!(!a.last);
         assert_eq!(a.since, Some(1_700_000_000), "bare unix timestamp");
+    }
+
+    #[test]
+    fn parse_cost_export_flag() {
+        // `--export PATH` takes its value verbatim, including `-` (which
+        // names standard output at dispatch time).
+        let a = parse(&[
+            "cost".to_string(),
+            "--export".to_string(),
+            "out.jsonl".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(a.cmd, "cost");
+        assert_eq!(a.export.as_deref(), Some(std::path::Path::new("out.jsonl")));
+        let a = parse(&["cost".to_string(), "--export".to_string(), "-".to_string()]).unwrap();
+        assert_eq!(a.export.as_deref(), Some(std::path::Path::new("-")));
+        // The flag composes with the window flags.
+        let a = parse(&[
+            "cost".to_string(),
+            "--task".to_string(),
+            "A".to_string(),
+            "--last".to_string(),
+            "--export".to_string(),
+            "-".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(a.task.as_deref(), Some("A"));
+        assert!(a.last);
+        assert_eq!(a.export.as_deref(), Some(std::path::Path::new("-")));
+        // A missing value is an error naming the flag; without the flag
+        // nothing is exported.
+        assert_eq!(
+            parse(&["cost".to_string(), "--export".to_string()]).unwrap_err(),
+            "--export needs a value"
+        );
+        assert_eq!(parse(&["cost".to_string()]).unwrap().export, None);
+    }
+
+    #[test]
+    fn parse_evidence_flags() {
+        // `--task ID` is required at dispatch; `--out PATH` is optional.
+        let a = parse(&[
+            "evidence".to_string(),
+            "--task".to_string(),
+            "A".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(a.cmd, "evidence");
+        assert_eq!(a.task.as_deref(), Some("A"));
+        assert_eq!(a.out, None);
+        let a = parse(&[
+            "evidence".to_string(),
+            "--task".to_string(),
+            "A".to_string(),
+            "--out".to_string(),
+            "pack.json".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(a.out.as_deref(), Some(std::path::Path::new("pack.json")));
+        // A missing value is an error naming the flag.
+        assert_eq!(
+            parse(&["evidence".to_string(), "--out".to_string()]).unwrap_err(),
+            "--out needs a value"
+        );
     }
 
     #[test]

@@ -6,7 +6,7 @@ use super::UNKNOWN_WORKER;
 use crate::config::{Config, Settings, TaskState};
 use crate::execute;
 use crate::gate;
-use crate::state::{AttemptPhase, Receipt, Store, TaskStatus, OUTCOME_RECOVERED};
+use crate::state::{AttemptPhase, GateProof, Receipt, Store, TaskStatus, OUTCOME_RECOVERED};
 use crate::worktree;
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -30,9 +30,18 @@ enum ReuseOutcome {
     /// The archived branch re-passed scope + gate and is now merged.
     Reused,
     /// The newest archived branch changes files the CURRENT scope forbids.
-    OutOfScope,
-    /// The newest archived branch failed the acceptance gate.
-    GateFailed,
+    /// Carries the offending paths so the decline line names them (the
+    /// requirement's scope-decline scenario).
+    OutOfScope(Vec<String>),
+    /// The newest archived branch failed the acceptance gate. Carries the
+    /// gate's evidence — its exit status and the same bounded output tail a
+    /// failed attempt stores in `last_error` (design D1: one tail, three
+    /// consumers) — so the decline can name WHY the kept work was rejected
+    /// instead of dropping the gate's output on the floor (GitHub #6).
+    GateFailed {
+        exit_code: Option<i32>,
+        tail: String,
+    },
     /// A git/worktree error prevented re-validation.
     Error(String),
 }
@@ -44,11 +53,21 @@ enum ReuseOutcome {
 /// name so `af cost` can pair it with the failed receipt it reclaims, names
 /// the failed receipt's worker and model when that receipt is still on disk
 /// (`unknown` otherwise, never inventing history), and measures 0.0s — no
-/// agent ran, so recovery spends no new time. The outcome is a NON-VERDICT:
-/// `counts_as_verdict` is false for it, so it never enters `WINS/TOTAL` or
-/// `MEAN_S`. Nothing here rewrites or deletes the failed receipt; the marker
-/// is a new, separate record and history stays append-only.
-pub(crate) fn append_recovered_receipt(store: &Store, st: &Settings, task_id: &str, branch: &str) {
+/// agent ran, so recovery spends no new time. `commit` is the merge commit
+/// the recovery performed and `gate` the proof of the gate it re-ran
+/// (`None` when the task is manual/gateless) — spec: state/receipt-
+/// provenance. The outcome is a NON-VERDICT: `counts_as_verdict` is false
+/// for it, so it never enters `WINS/TOTAL` or `MEAN_S`. Nothing here
+/// rewrites or deletes the failed receipt; the marker is a new, separate
+/// record and history stays append-only.
+pub(crate) fn append_recovered_receipt(
+    store: &Store,
+    st: &Settings,
+    task_id: &str,
+    branch: &str,
+    commit: Option<String>,
+    gate: Option<GateProof>,
+) {
     // `attempt == 0` for a legacy archive whose name carries no attempt; such
     // a marker can pair with nothing, but it is still honest about the merge.
     let attempt = worktree::parse_archived_branch(branch, &st.branch_prefix)
@@ -78,6 +97,13 @@ pub(crate) fn append_recovered_receipt(store: &Store, st: &Settings, task_id: &s
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        // Provenance (spec: state/receipt-provenance): a recovery names the
+        // merge it performed and the gate proof that re-validated the work.
+        receipt_version: 1,
+        af_version: Some(crate::version::current()),
+        base_commit: None,
+        commit,
+        gate,
     });
 }
 
@@ -102,9 +128,21 @@ fn reuse_archived_branch(
     status: &mut HashMap<String, TaskStatus>,
 ) -> ReuseOutcome {
     let repo = cfg.repo_dir_for(task, &st.repo_dir);
-    let base_branch = match worktree::current_branch(&repo) {
-        Ok(b) => b,
-        Err(e) => return ReuseOutcome::Error(e),
+    // The archived branch was cut from the base recorded for the attempt
+    // (the repository's pinned branch, or the branch observed at cut time),
+    // so that is the base it is diffed against and merged into (spec:
+    // worktree/merge-target-is-pinned-per-attempt). With no record — a
+    // branch archived by a legacy run — the repository's pin wins, else the
+    // checkout's current branch, exactly as before.
+    let base_branch = match status.get(&task.id).and_then(|s| s.base_branch.clone()) {
+        Some(b) => b,
+        None => match cfg.repo_branch(&task.repo) {
+            Some(p) => p,
+            None => match worktree::current_branch(&repo) {
+                Ok(b) => b,
+                Err(e) => return ReuseOutcome::Error(e),
+            },
+        },
     };
     let wt = match worktree::attach_existing(&repo, &st.worktree_root, &task.id, branch) {
         Ok(w) => w,
@@ -120,13 +158,15 @@ fn reuse_archived_branch(
             return ReuseOutcome::Error(e);
         }
     };
-    if !execute::scope_violations(&changed, &task.scope).is_empty() {
+    let violations = execute::scope_violations(&changed, &task.scope);
+    if !violations.is_empty() {
         worktree::remove_worktree_only(&repo, &wt);
-        return ReuseOutcome::OutOfScope;
+        return ReuseOutcome::OutOfScope(violations);
     }
     // (b) GATE: unless the task is manual, re-run the acceptance gate exactly
     // as the attempt path does (including the task's `gate_replay`). Nothing
     // is merged that the CURRENT gate does not pass.
+    let mut gate_proof: Option<GateProof> = None;
     if !task.manual {
         if let Some(accept) = &task.accept {
             let gate_out = gate::run_accept(
@@ -136,28 +176,83 @@ fn reuse_archived_branch(
                 Duration::from_secs(cfg.defaults.accept_timeout_s),
                 task.gate_replay,
             );
+            // Provenance: the proof of THIS gate run rides the recovered
+            // receipt whether the gate passes or fails.
+            gate_proof = Some(gate::gate_proof(&gate_out));
             if !gate_out.passed() {
+                // GitHub #6: the gate's evidence is IN HAND here — keep the
+                // exit status and the same bounded tail the attempt path
+                // stores in `last_error`, instead of dropping the output.
+                let exit_code = gate_out.code;
+                let tail = gate_decline_tail(&gate_out, exit_code);
                 worktree::remove_worktree_only(&repo, &wt);
-                return ReuseOutcome::GateFailed;
+                return ReuseOutcome::GateFailed { exit_code, tail };
             }
         }
     }
     // Success: merge with the standard message, mark the task done, persist,
     // and consume the archived branch (its content now lives in the base).
     let msg = format!("af: {} \u{2014} {}", task.id, task.title);
-    if let Err(e) = worktree::merge(&repo, branch, merge_locks, &msg) {
-        worktree::remove_worktree_only(&repo, &wt);
-        return ReuseOutcome::Error(e);
-    }
+    let commit = match worktree::merge_onto(&repo, branch, &base_branch, merge_locks, &msg) {
+        Ok(commit) => commit,
+        Err(e) => {
+            worktree::remove_worktree_only(&repo, &wt);
+            return ReuseOutcome::Error(e);
+        }
+    };
     let store = Store::new(st.state_dir.clone());
     let s = status.entry(task.id.clone()).or_default();
     s.state = TaskState::Done;
     s.last_error = None;
     s.phase = Some(AttemptPhase::GatePassed);
     let _ = store.save(status);
-    append_recovered_receipt(&store, st, &task.id, branch);
+    append_recovered_receipt(&store, st, &task.id, branch, Some(commit), gate_proof);
     worktree::remove(&repo, &wt);
     ReuseOutcome::Reused
+}
+
+/// The bounded gate-output tail a decline carries: the SAME helper the
+/// attempt path applies to a failed gate's `last_error` (design D1: one
+/// bounded tail, three consumers), over the gate's combined output (stdout
+/// and stderr) trimmed the way the attempt path trims it. A gate that wrote
+/// nothing gets the attempt path's no-output marker as the body.
+fn gate_decline_tail(out: &crate::subprocess::CmdOut, exit_code: Option<i32>) -> String {
+    let tail = execute::tail_of_gate_output(out.combined().trim());
+    if tail.is_empty() {
+        format!("(gate produced no output; exit {})", exit_code_s(exit_code))
+    } else {
+        tail
+    }
+}
+
+/// The gate's exit status for log/error text: `-` when the gate died without
+/// one (timeout, kill), exactly like the attempt path's rendering.
+fn exit_code_s(code: Option<i32>) -> String {
+    code.map(|c| c.to_string()).unwrap_or_else(|| "-".into())
+}
+
+/// Record the decline verdict on the READY task and persist it BEFORE the
+/// agent is dispatched (design D2): `last_error` reads
+/// `reuse rejected <branch>: gate exit <code>: <tail>`. The prefix is chosen
+/// so it (a) is distinguishable from an attempt's own
+/// `acceptance gate failed` line and (b) does NOT contain that phrase — the
+/// gate-failure fallback's trigger — so a declined reuse never burns the
+/// fresh-attempt fallback. The text flows into the dispatched prompt's
+/// previous-error section (execute.rs reads the persisted status). No
+/// receipt, no attempt: nothing was judged against the attempt budget.
+fn record_reuse_decline(
+    st: &Settings,
+    status: &mut HashMap<String, TaskStatus>,
+    task_id: &str,
+    branch: &str,
+    code: &str,
+    tail: &str,
+) {
+    status.entry(task_id.to_string()).or_default().last_error = Some(format!(
+        "{}{branch}: gate exit {code}: {tail}",
+        execute::REUSE_DECLINE_PREFIX
+    ));
+    let _ = Store::new(st.state_dir.clone()).save(status);
 }
 
 /// Pre-dispatch reuse decision for one ready task: `true` means the task's
@@ -239,18 +334,28 @@ pub(crate) fn reuse_before_dispatch(
             );
             true
         }
-        ReuseOutcome::OutOfScope => {
+        ReuseOutcome::OutOfScope(violations) => {
+            // A scope decline keeps naming the offending paths so the
+            // operator can widen the scope and let a later pass reuse the
+            // branch (the requirement's third scenario).
             println!(
-                "  \u{21ba} {} archived branch {} rejected: out of scope; dispatching agent",
-                task.id, branch
+                "  \u{21ba} {} archived branch {} rejected: out of scope: {}; dispatching agent",
+                task.id,
+                branch,
+                violations.join(", ")
             );
             false
         }
-        ReuseOutcome::GateFailed => {
+        ReuseOutcome::GateFailed { exit_code, tail } => {
+            let code = exit_code_s(exit_code);
+            // GitHub #6: the decline names the gate's evidence — exit status
+            // and bounded tail — at most once per candidate archive (the
+            // caller's `considered` set guarantees that).
             println!(
-                "  \u{21ba} {} archived branch {} rejected: gate failed; dispatching agent",
-                task.id, branch
+                "  \u{21ba} {} archived branch {} rejected: gate failed (exit {}): {}",
+                task.id, branch, code, tail
             );
+            record_reuse_decline(st, status, &task.id, &branch, &code, &tail);
             false
         }
         ReuseOutcome::Error(e) => {
@@ -260,5 +365,92 @@ pub(crate) fn reuse_before_dispatch(
             );
             false
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::subprocess::{CmdKind, CmdOut};
+
+    fn gate_out(code: Option<i32>, stdout: &str, stderr: &str) -> CmdOut {
+        CmdOut {
+            kind: if code == Some(0) {
+                CmdKind::Success
+            } else {
+                CmdKind::NonZero
+            },
+            code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+        }
+    }
+
+    #[test]
+    fn gate_decline_tail_is_the_attempt_paths_bounded_tail() {
+        // The SAME helper the attempt path applies to a failed gate, over the
+        // gate's combined output (stderr after stdout) trimmed like it trims.
+        let o = gate_out(Some(3), "building ok\n", "FAIL test_parse\n");
+        assert_eq!(
+            gate_decline_tail(&o, Some(3)),
+            "building ok\nFAIL test_parse"
+        );
+    }
+
+    #[test]
+    fn gate_decline_tail_marks_a_silent_gate_like_the_attempt_path() {
+        let silent = gate_out(Some(1), "", "");
+        assert_eq!(
+            gate_decline_tail(&silent, Some(1)),
+            "(gate produced no output; exit 1)"
+        );
+        let killed = gate_out(None, "", "");
+        assert_eq!(
+            gate_decline_tail(&killed, None),
+            "(gate produced no output; exit -)"
+        );
+    }
+
+    #[test]
+    fn exit_code_s_renders_a_dash_without_a_status() {
+        assert_eq!(exit_code_s(Some(1)), "1");
+        assert_eq!(exit_code_s(Some(137)), "137");
+        assert_eq!(exit_code_s(None), "-");
+    }
+
+    #[test]
+    fn record_reuse_decline_persists_the_verdict_without_the_fallback_phrase() {
+        // The recorded `last_error` starts with the decline prefix and never
+        // contains `acceptance gate failed` — that phrase is the gate-failure
+        // fallback's trigger, and a decline must not burn the fresh-attempt
+        // fallback. The verdict is persisted immediately (the next dispatch's
+        // prompt reads it from disk).
+        let dir = std::env::temp_dir().join(format!("af-reuse-decline-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::config::Settings {
+            state_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut status: HashMap<String, TaskStatus> = HashMap::new();
+        status.insert("A".to_string(), TaskStatus::default());
+
+        record_reuse_decline(&st, &mut status, "A", "tf/A-rejected-1-7", "1", "FAIL t");
+
+        let recorded = status["A"].last_error.clone().unwrap();
+        assert_eq!(
+            recorded,
+            "reuse rejected tf/A-rejected-1-7: gate exit 1: FAIL t"
+        );
+        assert!(
+            !recorded.contains("acceptance gate failed"),
+            "a decline never triggers the fresh-attempt fallback: {recorded}"
+        );
+        let loaded = Store::new(dir).load();
+        assert_eq!(
+            loaded["A"].last_error.as_deref(),
+            Some("reuse rejected tf/A-rejected-1-7: gate exit 1: FAIL t"),
+            "the verdict is persisted before the agent is dispatched"
+        );
     }
 }

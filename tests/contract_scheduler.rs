@@ -67,6 +67,7 @@ fn cfg_of(tasks: Vec<Task>) -> Config {
         defaults: Default::default(),
         by_id,
         repos: BTreeMap::new(),
+        repo_branches: BTreeMap::new(),
         warnings: vec![],
         module_map: None,
         goal: None,
@@ -92,6 +93,7 @@ fn status_with(pairs: &[(&str, TaskState, u32)]) -> HashMap<String, TaskStatus> 
                     hint: None,
                     hint_budget: None,
                     cascade_top: false,
+                    base_branch: None,
                 },
             )
         })
@@ -459,6 +461,11 @@ fn the_router_prefers_the_faster_worker_only_when_trust_and_cost_tie() {
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     };
     let r = Router::from_receipts(&[
         receipt("w1", 2.0, "merged"),

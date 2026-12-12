@@ -59,7 +59,26 @@ pub fn current_branch(repo: &Path) -> Result<String, String> {
     }
 }
 
+/// Cut a worktree with a fresh branch `<prefix>/<id>` from the checkout's
+/// current `HEAD` (the long-standing contract; every existing caller).
+/// See [`create_from`] for the pinned start point the attempt path uses.
 pub fn create(repo: &Path, wt_root: &Path, id: &str, prefix: &str) -> Result<Worktree, String> {
+    create_from(repo, wt_root, id, prefix, None)
+}
+
+/// Cut a worktree with a fresh branch `<prefix>/<id>` for the attempt. The
+/// branch starts at `start`: the base branch PINNED for the task's
+/// repository (`repos.json` object form) when there is one, `None` = the
+/// checkout's current `HEAD` (spec: worktree/merge-target-is-pinned-per-
+/// attempt). A pinned branch that does not exist fails here, naming the
+/// repository and the branch — the attempt's own worktree error path.
+pub fn create_from(
+    repo: &Path,
+    wt_root: &Path,
+    id: &str,
+    prefix: &str,
+    start: Option<&str>,
+) -> Result<Worktree, String> {
     if !is_repo(repo) {
         return Err(format!("{} is not a git repository", repo.display()));
     }
@@ -76,6 +95,7 @@ pub fn create(repo: &Path, wt_root: &Path, id: &str, prefix: &str) -> Result<Wor
     // which would make the branch -D below (and thus the add) fail.
     let _ = git(repo, &["worktree", "prune"]);
     let _ = git(repo, &["branch", "-D", &branch]);
+    let start = start.unwrap_or("HEAD");
     let out = git(
         repo,
         &[
@@ -84,13 +104,14 @@ pub fn create(repo: &Path, wt_root: &Path, id: &str, prefix: &str) -> Result<Wor
             "-b",
             &branch,
             path.to_str().unwrap(),
-            "HEAD",
+            start,
         ],
     );
     if !out.passed() {
         return Err(format!(
-            "worktree add failed ({:?}): {}",
+            "worktree add failed ({:?}): branch {branch} from {start} in {}: {}",
             out.kind,
+            repo.display(),
             out.combined().trim()
         ));
     }
@@ -460,23 +481,87 @@ pub fn attach_existing(
     })
 }
 
-/// Serialized merge of `branch` into the repo's current checkout branch.
+/// Serialized merge of `branch` into the repo's current checkout branch,
+/// with NO pin check — the long-standing contract every existing caller
+/// outside the attempt path relies on. The ATTEMPT merge path uses
+/// [`merge_onto`], which verifies the checkout really is the base branch
+/// the attempt was cut from before anything runs.
+///
 /// On conflict: aborts the merge and returns an error (never force-pushes).
 /// Pre-flight: a dirty merge target is refused BEFORE `git merge` runs — the
 /// operator's working tree is never touched (nothing to stash, nothing to
 /// abort) and the attempt is preserved for recovery once the tree is clean.
 /// Dirty-merge-target lesson (2026-11-24): 6 gate-passing 30-minute runs were
 /// lost to `Your local changes would be overwritten by merge`.
-pub fn merge(repo: &Path, branch: &str, locks: &MergeLocks, msg: &str) -> Result<(), String> {
+///
+/// Returns the id of the merge commit it created (`Ok(commit)`), read while
+/// the merge lock is STILL held so a concurrent merge in another repo-task
+/// cannot move HEAD between the merge and the read — receipts record this id
+/// as their `commit` (spec: state/receipt-provenance).
+pub fn merge(repo: &Path, branch: &str, locks: &MergeLocks, msg: &str) -> Result<String, String> {
+    let base = current_branch(repo)?;
+    merge_onto(repo, branch, &base, locks, msg)
+}
+
+/// Serialized merge of `branch` into the repo's checkout, which MUST be
+/// `base_branch` — the base branch the attempt was cut from (spec:
+/// worktree/merge-target-is-pinned-per-attempt). The base-branch
+/// guard runs FIRST, before the dirty check: on a checkout that has moved
+/// to another branch NOTHING runs and NOTHING is touched — no `git merge`,
+/// no abort, no working-tree change — and the error names both branches
+/// (`merge target moved: <repo> is on '<current>', this attempt was cut
+/// from '<pinned>'; check out '<pinned>' before af merges`).
+/// On conflict: aborts the merge and returns an error (never force-pushes).
+/// Pre-flight: a dirty merge target is refused BEFORE `git merge` runs — the
+/// operator's working tree is never touched (nothing to stash, nothing to
+/// abort) and the attempt is preserved for recovery once the tree is clean.
+/// Dirty-merge-target lesson (2026-11-24): 6 gate-passing 30-minute runs were
+/// lost to `Your local changes would be overwritten by merge`.
+///
+/// Returns the id of the merge commit it created (`Ok(commit)`), read while
+/// the merge lock is STILL held so a concurrent merge in another repo-task
+/// cannot move HEAD between the merge and the read — receipts record this id
+/// as their `commit` (spec: state/receipt-provenance).
+pub fn merge_onto(
+    repo: &Path,
+    branch: &str,
+    base_branch: &str,
+    locks: &MergeLocks,
+    msg: &str,
+) -> Result<String, String> {
     let _guard = locks.0.lock().unwrap_or_else(|p| p.into_inner());
+    let current = current_branch(repo)?;
+    if current != base_branch {
+        return Err(format!(
+            "merge target moved: {} is on '{current}', this attempt was cut from '{base_branch}'; check out '{base_branch}' before af merges",
+            repo.display()
+        ));
+    }
     if let Some(p) = first_dirty_path(repo)? {
         return Err(format!(
             "merge target is dirty ({p}); commit or stash before af merges"
         ));
     }
+    // Parked-checkout lesson (2026-12-11, a multi-repo campaign): the merge target is
+    // "whatever the main checkout happens to be on", and a worker can move it. When the
+    // checkout sat on the TASK branch, the merge succeeded, the post-merge ancestry check
+    // (`merge-base --is-ancestor <branch> HEAD`, with HEAD == <branch>) passed TAUTOLOGICALLY,
+    // and the campaign's base branch never advanced — `git push origin main` then reported
+    // "Everything up-to-date" while the base was a commit behind. Refuse the ambiguous case:
+    // merging a branch into ITSELF is never what a campaign meant.
+    if let Ok(head) = current_branch(repo) {
+        if head == branch {
+            return Err(format!(
+                "merge target is the task branch itself ({branch}); the main checkout of {} is \"
+                 not on the campaign base — check it out onto the base and re-run (a merge \"
+                 would land on {branch} and leave the base behind)",
+                repo.display()
+            ));
+        }
+    }
     let out = git(repo, &["merge", "--no-ff", branch, "-m", msg]);
     if out.passed() {
-        return Ok(());
+        return head_sha(repo);
     }
     let detail = out.combined().trim().to_string();
     let _ = git(repo, &["merge", "--abort"]);
@@ -581,11 +666,13 @@ pub fn rebase_attempt_onto(
 /// restores the attempt branch to its original sha, journals the
 /// `merge_retry` phase (when `store`/`id` are supplied), and returns the
 /// ORIGINAL merge error so the caller archives and cleans up exactly as
-/// today. `Ok(())` means the (possibly retried) merge succeeded.
+/// today. `Ok(commit)` means the (possibly retried) merge succeeded and
+/// names the merge commit it created.
 #[allow(clippy::too_many_arguments)] // the whole retry bundle, one call site
 pub fn merge_with_conflict_retry(
     repo: &Path,
     wt: &Worktree,
+    base_branch: &str,
     locks: &MergeLocks,
     msg: &str,
     accept: Option<&str>,
@@ -594,10 +681,10 @@ pub fn merge_with_conflict_retry(
     gate_replay: bool,
     store: Option<&crate::state::Store>,
     id: &str,
-) -> Result<(), String> {
-    let attempt_merge = || merge(repo, &wt.branch, locks, msg);
+) -> Result<String, String> {
+    let attempt_merge = || merge_onto(repo, &wt.branch, base_branch, locks, msg);
     let original = match attempt_merge() {
-        Ok(()) => return Ok(()),
+        Ok(commit) => return Ok(commit),
         Err(e) => e,
     };
     // Only a real CONFLICT is worth one rebase+gate+re-merge recovery; any
@@ -636,7 +723,7 @@ pub fn merge_with_conflict_retry(
     // Retry the merge ONCE (spec scenario `at most one retry`). A second
     // conflict (or any failure) is final, with the ORIGINAL merge error.
     match attempt_merge() {
-        Ok(()) => Ok(()),
+        Ok(commit) => Ok(commit),
         Err(_second) => {
             restore_branch(repo, &wt.branch, &pre_retry);
             Err(original)
@@ -948,6 +1035,20 @@ mod tests {
         assert!(!merge_conflict("merge target is dirty (f.txt)"));
         assert!(!merge_conflict("hook refused"));
         assert!(!merge_conflict(""));
+        // git's own untracked-collision and pre-merge hook refusals (LC_ALL=C)
+        // are BLOCKED merges, not verdicts (spec:
+        // worktree/a-blocked-merge-parks-the-attempt): a non-conflict
+        // refusal parks the attempt — it is never judged and never retried
+        // with an agent.
+        assert!(!merge_conflict(
+            "error: The following untracked working tree files would be overwritten by merge:\n\tDONE.txt\nPlease move or remove them before you merge.\nAborting\nMerge with strategy ort failed."
+        ));
+        assert!(!merge_conflict(
+            "merge of tf/A failed: The 'pre-merge-commit' hook was rejected by the 'pre-merge-commit' hook."
+        ));
+        assert!(!merge_conflict(
+            "merge target moved: /repo is on 'feature/x', this attempt was cut from 'main'; check out 'main' before af merges"
+        ));
     }
 
     /// The recovered half of the merge-conflict auto-retry (spec scenario
@@ -1092,6 +1193,7 @@ mod tests {
         merge_with_conflict_retry(
             &repo,
             &wt,
+            "main",
             &locks,
             "merge T2",
             Some("true"),
@@ -1112,7 +1214,7 @@ mod tests {
         // No retry engaged → no `merge_retry` phase journaled.
         let st = store.load();
         assert_ne!(
-            st.get("T2").and_then(|s| s.phase),
+            st.get("T2").and_then(|s| s.phase.clone()),
             Some(crate::state::AttemptPhase::MergeRetry),
             "a clean merge must not journal merge_retry"
         );
@@ -1155,6 +1257,7 @@ mod tests {
         let err = merge_with_conflict_retry(
             &repo,
             &wt,
+            "main",
             &locks,
             "merge T2",
             Some("true"),
@@ -1173,7 +1276,7 @@ mod tests {
         // journal, `merge_retry`).
         let st = store.load();
         assert_eq!(
-            st.get("T2").and_then(|s| s.phase),
+            st.get("T2").and_then(|s| s.phase.clone()),
             Some(crate::state::AttemptPhase::MergeRetry),
             "conflict retry journals the merge_retry phase"
         );
@@ -1237,6 +1340,125 @@ mod tests {
             out.status.success(),
             "attempt branch preserved for recovery"
         );
+        remove(&repo, &wt);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    // spec: worktree/merge-serialization#a-checkout-on-another-branch-never-receives-the-merge
+    // spec: worktree/merge-target-is-pinned-per-attempt
+    // The attempt-merge entry point refuses a checkout that moved off the
+    // base branch the attempt was cut from: NOTHING runs (no merge, no
+    // abort, no working-tree change) and the error names both branches. The
+    // pinned start point (`create_from`) is what makes the recorded base
+    // well-defined in the first place: the attempt is cut from the PINNED
+    // branch even while the checkout sits elsewhere.
+    #[test]
+    fn merge_onto_refuses_a_checkout_that_moved_off_the_recorded_base() {
+        let repo = scratch_repo();
+        // The checkout moves to feature/x; the attempt is still cut from main.
+        git_cmd(&repo, &["checkout", "-b", "feature/x"]);
+        let main_tip = branch_sha(&repo, "main").unwrap();
+        let wt = create_from(
+            &repo,
+            &repo.parent().unwrap().join("wt"),
+            "M1",
+            "tf",
+            Some("main"),
+        )
+        .expect("worktree from the pinned branch");
+        std::fs::write(wt.path.join("f.txt"), "work\n").unwrap();
+        git_cmd(&wt.path, &["add", "."]);
+        git_cmd(&wt.path, &["commit", "-m", "task work"]);
+        // Cut from the PIN, not from the checkout's branch: the attempt
+        // branch's parent is main's tip.
+        let parent = Command::new("git")
+            .args(["rev-parse", "tf/M1^"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&parent.stdout).trim(),
+            main_tip,
+            "the attempt branch was cut from the pinned branch"
+        );
+
+        // Merging with the recorded base refuses: nothing runs, nothing changes.
+        let locks = MergeLocks::new();
+        let err = merge_onto(&repo, &wt.branch, "main", &locks, "merge M1").unwrap_err();
+        assert!(
+            err.contains("merge target moved")
+                && err.contains("'feature/x'")
+                && err.contains("'main'")
+                && err.contains("check out 'main' before af merges"),
+            "the refusal names both branches and the fix: {err}"
+        );
+        assert_eq!(
+            branch_sha(&repo, "main").unwrap(),
+            main_tip,
+            "the branch the checkout left received no commit"
+        );
+        let status = Command::new("git")
+            .args(["status", "--porcelain"])
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&status.stdout).trim(),
+            "",
+            "the working tree was not touched"
+        );
+
+        // Back on the recorded base the same merge succeeds.
+        git_cmd(&repo, &["checkout", "main"]);
+        let commit = merge_onto(&repo, &wt.branch, "main", &locks, "merge M1").expect("merges");
+        assert!(!commit.is_empty(), "the merge commit is named");
+        assert_eq!(
+            std::fs::read_to_string(repo.join("f.txt")).unwrap().trim(),
+            "work",
+            "merged once back on the recorded base"
+        );
+
+        remove(&repo, &wt);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    // spec: worktree/merge-serialization#a-checkout-on-another-branch-never-receives-the-merge
+    // Parked-checkout lesson (2026-12-11, a multi-repo campaign): a worker left the
+    // repo's main checkout parked on `tf/<task>`. af merged into "the current checkout
+    // branch" — i.e. into the task branch itself — the post-merge HEAD ancestry check
+    // passed tautologically, and the campaign's real base never moved. `git push origin
+    // main` then reported "Everything up-to-date" a commit behind. The merge must refuse
+    // that ambiguous target instead of landing the work nowhere useful.
+    #[test]
+    fn merge_refuses_to_merge_a_branch_into_itself() {
+        let repo = scratch_repo();
+        let locks = MergeLocks::new();
+        let wt = create_ok(&repo, &repo.parent().unwrap().join("wt"), "T4");
+        // A real commit on the attempt branch, so the merge would have something to do.
+        std::fs::write(wt.path.join("work.txt"), "task work\n").unwrap();
+        let _ = git(&wt.path, &["add", "work.txt"]);
+        let _ = git(&wt.path, &["commit", "-m", "task work"]);
+        // The main checkout is parked ON the task branch — the state that broke the
+        // campaign. git refuses to check out a branch a worktree already holds, so drop
+        // the worktree's registration first (exactly what a worker that ran its own
+        // `git checkout tf/<task>` in the main repo leaves behind after af's cleanup).
+        let _ = git(
+            &repo,
+            &["worktree", "remove", "--force", wt.path.to_str().unwrap()],
+        );
+        let _ = git(&repo, &["checkout", "-B", &wt.branch, "HEAD"]);
+        assert_eq!(
+            current_branch(&repo).ok().as_deref(),
+            Some(wt.branch.as_str()),
+            "the test must reproduce the parked-checkout state"
+        );
+        let err = merge(&repo, &wt.branch, &locks, "merge T4").unwrap_err();
+        assert!(
+            err.contains("merge target is the task branch itself"),
+            "got: {err}"
+        );
+        // Nothing merged, no merge in progress, and the base branch still exists.
+        assert!(!repo.join(".git").join("MERGE_HEAD").exists());
         remove(&repo, &wt);
         let _ = std::fs::remove_dir_all(repo.parent().unwrap());
     }

@@ -24,6 +24,7 @@
 | **dry-run** | `af run --dry-run` — simulate the campaign without invoking agents; reports what would be dispatched, in which order. Exit 0 always. |
 | **Effect sandwich** | pi-durable pattern for resuming crashed processes: commit intent → perform effect → commit outcome. Makes workflows idempotently resumable. |
 | **Enabled worker** | A worker marked `"enabled": true` in `workers.json`. Only enabled workers are dispatched. The count of enabled workers caps `max_parallel`. |
+| **Evidence pack** | One JSON document per task, schema version 1 (`schema_version`, `task`, `receipts`, `journal`, `git`), emitted by `af evidence --task ID [--out PATH]`: the task's declaration, its receipts as schema-v1 export records, the decision-/director-journal records naming it, and the git facts of its merge. Missing sources degrade to empty parts, never to an error. |
 | **EnvMode** | Sandbox layer for subprocess env: `Inherit` (trusted callers like gate) or `Sandbox` (agent child — empty env + allowlist). |
 | **Gate** | Acceptance gate — shell command that must exit 0 for the attempt to pass. Runs in the task's worktree with scoped env. Re-run on recovery. |
 | **GatePassed** | `AttemptPhase::GatePassed` — the gate passed. |
@@ -44,6 +45,7 @@
 | **Recovery** | `af recover --task ID [--attempt N] [--dry-run]` — re-validate and merge an archived rejected branch without re-invoking the agent. |
 | **RECOVERED** | `OUTCOME_RECOVERED` — receipt outcome written when `af recover` or auto-reuse merges an archived branch. `wall_clock_s: 0.0`. Non-verdict. Pairs with the original failed receipt it reclaims. |
 | **Receipt** | Record of one attempt: task, attempt, worker, model, wall_clock_s, tokens, ts, outcome, error, cost_micros. Written atomically. |
+| **Receipt provenance** | Attribution every new receipt carries, all optional with serde defaults: `receipt_version` (1; `0` = legacy receipt written before the change), `af_version`, `base_commit` (merge base taken before the merge), `commit` (the merge commit, on `merged`/`recovered` receipts) and `gate` (`exit_code`, lowercase-hex `sha256` and `bytes` of the gate's combined output). Attribution only — no ledger arithmetic reads it. |
 | **Resume action** | Derived from `AttemptPhase`: `RerunAgent` (None / Spawned), `RerunGate` (AgentDone), `MergeOnly` (GatePassed). |
 | **Router** | `router.rs` — UCB1 worker selection from receipts: `score = mean + explore_term`. Tie-breaks: declared cost → mean duration → config order. |
 | **Running** | `TaskState::Running` — a task currently being attempted. |

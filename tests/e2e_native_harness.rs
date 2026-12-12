@@ -598,3 +598,163 @@ fn native_harness_capped_healthy_attempt_gets_one_fresh_continuation() {
         fails[0].error
     );
 }
+
+/// Lowercase-hex SHA-256 of `bytes` — the same digest rule the receipts'
+/// gate proof uses, spelled out here so the tests pin the exact bytes.
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Trimmed stdout of a git command in `repo` (the tests read commit ids
+/// back to compare against the receipt's provenance).
+fn git_out(repo: &std::path::Path, args: &[&str]) -> String {
+    let out = std::process::Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .output()
+        .expect("git must be available");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+// spec: state/receipt-provenance#merged-receipt-names-both-commits
+#[test]
+fn merged_receipt_names_both_commits() {
+    // A merged attempt's receipt carries receipt_version 1, the running
+    // af's af_version, a base_commit equal to the merge base taken before
+    // the merge (here: main's head the branch was cut from), a commit equal
+    // to the merge commit on the merge target, and a gate proof with exit
+    // code 0 whose digest covers the gate's output (a silent gate → the
+    // empty stream).
+    let stub = StubLlm::spawn(vec![
+        bash_turn("echo work > A.txt && git add A.txt && git commit -m w"),
+        final_turn("done"),
+    ]);
+    let f = fixture(
+        &task_json(&gate_cmd("A.txt")),
+        &native_worker_json(&stub.url, 1, 8),
+    );
+    let base_before = git_out(&f.repo, &["rev-parse", "main"]);
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(code, 0, "run should exit 0 (all done)");
+    let merged_head = git_out(&f.repo, &["rev-parse", "main"]);
+    assert_ne!(base_before, merged_head, "the merge advanced main");
+
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    let r = receipts
+        .iter()
+        .find(|r| r.task == "A" && r.outcome == "merged")
+        .expect("merged receipt");
+    assert_eq!(r.receipt_version, 1);
+    assert_eq!(
+        r.af_version.as_deref(),
+        Some(agentflow::version::current().as_str()),
+        "the receipt names the running af build, as `af --version` prints it"
+    );
+    assert_eq!(
+        r.base_commit.as_deref(),
+        Some(base_before.as_str()),
+        "base_commit is the merge-target head the attempt branch was cut from"
+    );
+    assert_eq!(
+        r.commit.as_deref(),
+        Some(merged_head.as_str()),
+        "commit is the merge commit on the merge target"
+    );
+    let gate = r.gate.as_ref().expect("a gate ran, so the proof is set");
+    assert_eq!(gate.exit_code, Some(0), "the passing gate exited 0");
+    assert_eq!(gate.bytes, 0);
+    assert_eq!(
+        gate.sha256,
+        sha256_hex(b""),
+        "the silent gate's proof digests its empty combined output"
+    );
+}
+
+// spec: state/receipt-provenance#gate-failure-carries-the-gate-proof
+#[test]
+fn gate_failure_receipt_carries_the_gate_proof() {
+    // An attempt that fails ONLY at the acceptance gate carries
+    // receipt_version 1, af_version and base_commit, a gate proof whose
+    // exit_code is the gate's non-zero status and whose digest covers the
+    // same combined output whose tail the receipt's `error` carries — and
+    // commit stays None (nothing was merged).
+    let stub = StubLlm::spawn(vec![
+        bash_turn("echo work > A.txt && git add A.txt && git commit -m w"),
+        final_turn("done"),
+    ]);
+    // A gate that always fails loudly: empty stdout, stderr `gate says no\n`.
+    let f = fixture(
+        &task_json("echo gate says no >&2; exit 7"),
+        &native_worker_json(&stub.url, 1, 8),
+    );
+    let base_before = git_out(&f.repo, &["rev-parse", "main"]);
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(code, 2, "task terminal (failed) → deadlock exit 2");
+
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    let r = receipts.iter().find(|r| r.task == "A").expect("receipt");
+    assert_eq!(r.outcome, "failed");
+    assert_eq!(r.receipt_version, 1);
+    assert_eq!(
+        r.af_version.as_deref(),
+        Some(agentflow::version::current().as_str())
+    );
+    assert_eq!(
+        r.base_commit.as_deref(),
+        Some(base_before.as_str()),
+        "a gate failure still names the branch's merge base"
+    );
+    assert_eq!(r.commit, None, "a gate failure never names a commit");
+    let gate = r.gate.as_ref().expect("the gate ran, so the proof is set");
+    assert_eq!(gate.exit_code, Some(7));
+    // combined(): empty stdout, non-empty stderr → "\n" + stderr =
+    // "\ngate says no\n" — the byte stream whose tail the error carries.
+    assert_eq!(gate.bytes, "\ngate says no\n".len() as u64);
+    assert_eq!(gate.sha256, sha256_hex(b"\ngate says no\n"));
+    let err = r.error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("acceptance gate failed (exit 7)") && err.contains("gate says no"),
+        "the error carries the tail of the SAME output the digest covers: {err}"
+    );
+}
+
+// spec: state/receipt-provenance#attempt-without-a-gate-has-no-gate-proof
+#[test]
+fn attempt_without_a_gate_has_no_gate_proof() {
+    // A task with NO accept gate never runs one: its receipt's `gate` is
+    // None — and `commit` is Some only because this attempt DID merge (the
+    // scenario's "None unless the receipt records a merge" branch).
+    let stub = StubLlm::spawn(vec![
+        bash_turn("echo work > A.txt && git add A.txt && git commit -m w"),
+        final_turn("done"),
+    ]);
+    let tasks = r#"{ "tasks": [ { "id": "A", "title": "touch a file", "scope": ["A.txt"] } ] }"#;
+    let f = fixture(tasks, &native_worker_json(&stub.url, 1, 8));
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(code, 0, "run should exit 0 (all done)");
+
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    let r = receipts
+        .iter()
+        .find(|r| r.task == "A" && r.outcome == "merged")
+        .expect("merged receipt");
+    assert_eq!(r.receipt_version, 1);
+    assert_eq!(
+        r.af_version.as_deref(),
+        Some(agentflow::version::current().as_str())
+    );
+    assert_eq!(r.gate, None, "no gate ran, so there is no gate proof");
+    assert!(
+        r.commit.is_some(),
+        "the attempt merged, so it names its merge commit"
+    );
+}

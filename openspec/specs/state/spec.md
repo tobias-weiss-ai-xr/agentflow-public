@@ -292,13 +292,16 @@ THEN it reclaims the lock and proceeds.
 
 `af` SHALL journal each attempt's furthest phase to persisted state at the
 effect boundaries — `Spawned` after the worktree exists and the agent is about
-to run, `AgentDone` after the agent's change is committed and in scope, and
-`GatePassed` after the acceptance gate passes — with the phase serialized in
+to run, `AgentDone` after the agent's change is committed and in scope, `GatePassed`
+after the acceptance gate passes, and `MergeBlocked` after a gate-passing attempt
+could not be merged for a non-conflict reason (see `worktree`: "A blocked merge
+parks the attempt instead of spending it") — with the phase serialized in
 `snake_case`. On startup, each stale `running` attempt SHALL resume from its
 journaled phase so a crash never re-runs the non-replayable agent step:
 `Spawned` (or a legacy state file with no phase) SHALL re-run the agent,
-`AgentDone` SHALL re-run only the acceptance gate then merge, and `GatePassed`
-SHALL re-run only the idempotent merge.
+`AgentDone` SHALL re-run only the acceptance gate then merge, `GatePassed` SHALL
+re-run only the idempotent merge, and `MergeBlocked` SHALL retry only the merge
+(never the agent, never the gate).
 
 #### Scenario: phase boundaries persist at every step
 
@@ -322,6 +325,11 @@ THEN it re-runs only the merge — no agent and no gate — and the merge is ide
 GIVEN a persisted running task whose state file predates the journal and has no phase field
 WHEN `af run` restarts
 THEN the phase defaults to `Spawned` and the attempt re-runs the agent.
+#### Scenario: crash while merge-blocked retries only the merge
+
+GIVEN persisted phase `merge_blocked` for a stale running task
+WHEN `af run` restarts
+THEN it retries only the merge — no agent and no gate — and the task is `done` when it lands.
 
 ### Requirement: Storage backend conformance suite
 
@@ -395,3 +403,54 @@ behavior (self-heal on startup only, no status warning).
 - GIVEN a live `af run` orchestrator pid
 - WHEN another `af run` or `af status` inspects the state
 - THEN no task state is changed by reconciliation.
+
+### Requirement: Receipt provenance
+
+Every receipt af writes SHALL carry provenance that attributes the attempt
+to the orchestrator that ran it, the exact gate run, and the exact git
+artifact:
+
+- `receipt_version` — the receipt schema version, `1` for every receipt
+  written from this change on. The field SHALL have a serde default of `0`,
+  so a receipt written before this change (which lacks the key) loads as
+  version `0`.
+- `af_version` — the running af's own version string, exactly as
+  `af --version` prints it.
+- `base_commit` — the merge-target commit the attempt branch was cut from:
+  the merge base of the attempt branch and the merge target, taken before
+  the attempt is merged. `None` when no attempt branch exists when the
+  receipt is written.
+- `commit` — the commit on the merge target that brought the attempt's work
+  in: the commit `worktree::merge` creates. Set on `merged` receipts and on
+  `recovered` bookkeeping receipts; `None` on `failed`, `verified` and
+  `interrupted` receipts.
+- `gate` — `None` when no gate ran for the attempt; otherwise an object
+  with `exit_code` (the gate process's status, `null` when it was killed by
+  the timeout), `sha256` (lowercase hex SHA-256 of the gate's combined
+  stdout and stderr — the byte stream whose tail a failed receipt's `error`
+  carries) and `bytes` (the length of that stream).
+
+Every provenance field SHALL be optional with a serde default, so receipts
+written by older af versions remain loadable. Provenance SHALL NOT alter
+ledger arithmetic: cost, trust and waste statistics SHALL be computed
+exactly as before.
+
+#### Scenario: merged receipt names both commits
+
+WHEN an attempt passes its acceptance gate and is merged
+THEN its receipt carries `receipt_version` 1, the running af's `af_version`, a `base_commit` equal to the merge base taken before the merge, a `commit` equal to the merge commit on the merge target, and a `gate` with `exit_code` 0 and the digest of the gate's output.
+
+#### Scenario: gate failure carries the gate proof
+
+WHEN an attempt fails only at the acceptance gate
+THEN the failed receipt carries `receipt_version` 1, `af_version` and `base_commit`, a `gate` whose `exit_code` is the gate's non-zero status and whose digest covers the same output whose tail is in `error`, and `commit` `None`.
+
+#### Scenario: attempt without a gate has no gate proof
+
+WHEN a receipt is written for an attempt or bookkeeping outcome for which no gate ran
+THEN `gate` is `None`, and `commit` is `None` unless the receipt records a merge.
+
+#### Scenario: legacy receipts stay loadable
+
+WHEN receipts written before this change are read
+THEN they load unchanged, read as `receipt_version` 0, and the `af cost` text report over them is byte-identical.

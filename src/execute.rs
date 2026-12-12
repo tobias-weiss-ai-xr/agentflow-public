@@ -4,9 +4,9 @@
 //! outcome.
 
 use crate::config::{Config, Settings, Worker};
-use crate::state::{now_ts, AttemptPhase, ContractVerdict, Receipt, Store};
+use crate::state::{now_ts, AttemptPhase, ContractVerdict, GateProof, ParkedMerge, Receipt, Store};
 use crate::subprocess::CmdOut;
-use crate::{gate, worktree};
+use crate::{gate, version, worktree};
 use std::fs;
 use std::io::Write;
 use std::path::Path;
@@ -17,6 +17,28 @@ pub enum Outcome {
     Merged,
     Verified,
     Failed(String),
+    /// The gate passed but the merge was refused for a NON-conflict reason
+    /// (spec: worktree/a-blocked-merge-parks-the-attempt): the attempt is
+    /// PARKED, not judged — no receipt, no attempt spent, branch + worktree
+    /// kept — and the loop retries ONLY the merge. The payload is the merge
+    /// error (git's own message where there is one).
+    MergeBlocked(String),
+}
+
+/// Provenance of ONE attempt, captured where each event happens inside
+/// `execute_attempt` and attached to the attempt's receipt by `execute_task`
+/// (spec: state/receipt-provenance). Every field starts `None`: the receipt
+/// stays honest about what never happened (no attempt branch, no gate run,
+/// no merge).
+#[derive(Default)]
+struct AttemptProvenance {
+    /// The merge-target commit the attempt branch was cut from (merge base,
+    /// taken before the merge).
+    base_commit: Option<String>,
+    /// Proof of the acceptance-gate run, when a gate ran at all.
+    gate: Option<GateProof>,
+    /// The merge commit `worktree::merge` created — merged attempts only.
+    commit: Option<String>,
 }
 
 #[derive(Clone)]
@@ -98,13 +120,20 @@ pub fn agent_env(
 /// The function returns:
 /// - `Outcome::Merged` on gate pass + successful merge
 /// - `Outcome::Failed(reason)` on any failure (scope, gate, merge, timeout, etc.)
+/// - `Outcome::MergeBlocked(reason)` when the gate passed but the merge was
+///   refused for a non-conflict reason: the attempt parks (no receipt, no
+///   attempt spent, branch + worktree kept) and only the merge is retried
+///   (spec: worktree/a-blocked-merge-parks-the-attempt)
 ///
-/// Map an `Outcome` to its persisted receipt string.
+/// Map an `Outcome` to its persisted receipt string. `MergeBlocked` never
+/// reaches a receipt — `execute_task` writes NO receipt for it (nothing was
+/// judged) — the arm exists for exhaustiveness only.
 fn outcome_name(o: &Outcome) -> &'static str {
     match o {
         Outcome::Merged => "merged",
         Outcome::Verified => "verified",
         Outcome::Failed(_) => "failed",
+        Outcome::MergeBlocked(_) => "merge_blocked",
     }
 }
 
@@ -248,7 +277,9 @@ fn gate_error_tail(error: &str) -> Option<String> {
 
 /// Last ≤200 chars of the gate's combined output, folded to whole lines.
 /// Empty input returns an empty string (the caller substitutes the marker).
-fn tail_of_gate_output(s: &str) -> String {
+/// `pub(crate)` so the pre-dispatch reuse decline carries the SAME bounded
+/// tail as a failed attempt (design D1: one tail, three consumers).
+pub(crate) fn tail_of_gate_output(s: &str) -> String {
     if s.is_empty() {
         return String::new();
     }
@@ -275,7 +306,18 @@ pub fn execute_task(
     log_path: &Path,
 ) -> Outcome {
     let start = std::time::Instant::now();
-    let (outcome, spend, contracts) = execute_attempt(ctx, worker, id, attempt, log_path);
+    let mut prov = AttemptProvenance::default();
+    let (outcome, spend, contracts) =
+        execute_attempt(ctx, worker, id, attempt, log_path, &mut prov);
+    // A BLOCKED MERGE writes NO receipt (spec:
+    // worktree/a-blocked-merge-parks-the-attempt): nothing was judged and
+    // no attempt is spent. The attempt parks — its spend and provenance
+    // were journaled WITH the `merge_blocked` phase inside
+    // `execute_attempt` and become the complete `merged` receipt when the
+    // merge-only retry lands.
+    if matches!(outcome, Outcome::MergeBlocked(_)) {
+        return outcome;
+    }
     // Receipt for EVERY attempt (merged + failed) — routing/cost substrate.
     let outcome_name = outcome_name(&outcome);
     let error = match &outcome {
@@ -287,14 +329,14 @@ pub fn execute_task(
                 .take(200)
                 .collect::<String>()
         })),
-        Outcome::Merged | Outcome::Verified => None,
+        Outcome::Merged | Outcome::Verified | Outcome::MergeBlocked(_) => None,
     };
     // Failure class (infra vs agent) from the FULL reason before truncation,
     // so the receipt and the live router (`reap`) classify the same attempt
     // identically (`classify_failure` is the single source of truth).
     let failure_class = match &outcome {
         Outcome::Failed(e) => Some(crate::execute::classify_failure(e).to_string()),
-        Outcome::Merged | Outcome::Verified => None,
+        Outcome::Merged | Outcome::Verified | Outcome::MergeBlocked(_) => None,
     };
     let _ = ctx.store.append_receipt(&Receipt {
         task: id.to_string(),
@@ -312,6 +354,14 @@ pub fn execute_task(
         cost_micros: spend.cost_micros,
         contracts,
         failure_class,
+        // Provenance (spec: state/receipt-provenance): every receipt af
+        // writes is version 1 and names the orchestrator build that ran the
+        // attempt; branch/gate/merge facts ride along when they happened.
+        receipt_version: 1,
+        af_version: Some(version::current()),
+        base_commit: prov.base_commit,
+        commit: prov.commit,
+        gate: prov.gate,
     });
     outcome
 }
@@ -334,6 +384,15 @@ fn parse_accept_report(wt_path: &Path) -> Option<Vec<ContractVerdict>> {
             .collect(),
     )
 }
+
+/// Prefix of the reuse-decline verdict the pre-dispatch reuse path
+/// (`src/run/reuse.rs`) records in a READY task's `last_error` (GitHub #6).
+/// Lives here because `run::reuse` is a private module and `run` may not
+/// gain surface; `reuse.rs` references it through `crate::execute`. The
+/// prefix deliberately does NOT contain `acceptance gate failed` — that
+/// phrase is the gate-failure fallback's trigger and a decline must never
+/// fire it.
+pub(crate) const REUSE_DECLINE_PREFIX: &str = "reuse rejected ";
 
 /// Episodic retry memory (ADR-13): prior failed attempts of this task, as a
 /// prompt block. None for first attempts. Pure for testing.
@@ -416,6 +475,20 @@ fn record_phase(ctx: &ExecCtx, id: &str, phase: AttemptPhase) {
     let _ = ctx.store.save(&m);
 }
 
+/// Persist the base branch the attempt's worktree was cut from (spec:
+/// worktree/merge-target-is-pinned-per-attempt) in the task's run-state
+/// entry, so a restart's resume merge targets exactly that branch.
+/// Load-modify-save like [`record_phase`], best effort: a failed write
+/// costs only the restart's pin memory (every reader falls back to the
+/// checkout's current branch), never the attempt. The loop-side reap
+/// reconciliation copies `base_branch` out of the persisted entries
+/// alongside `phase`, so a concurrent wholesale status save cannot drop it.
+fn record_base_branch(ctx: &ExecCtx, id: &str, branch: &str) {
+    let mut m = ctx.store.load();
+    m.entry(id.to_string()).or_default().base_branch = Some(branch.to_string());
+    let _ = ctx.store.save(&m);
+}
+
 /// What one attempt spent, lifted out of the agent CLI's JSON transcript
 /// (`None` per field in text mode, on gate-only retries, and whenever the
 /// stream yielded no telemetry — missing telemetry never fails an
@@ -439,6 +512,7 @@ fn execute_attempt(
     id: &str,
     attempt: u32,
     log_path: &Path,
+    prov: &mut AttemptProvenance,
 ) -> (Outcome, Spend, Option<Vec<ContractVerdict>>) {
     // Attempt start: the no-change failure names how long the attempt ran.
     let attempt_start = std::time::Instant::now();
@@ -464,11 +538,10 @@ fn execute_attempt(
     // continuation attempt itself: if IT hits the cap, the loop sees the
     // phase and refuses a second continuation. RerunAgent resume semantics
     // are identical for both phases.
-    let is_continuation = ctx
-        .store
-        .load()
+    let persisted = ctx.store.load();
+    let is_continuation = persisted
         .get(id)
-        .and_then(|s| s.phase)
+        .and_then(|s| s.phase.clone())
         .is_some_and(|p| p == AttemptPhase::TurnCapContinuation);
     let prior_context = if is_continuation {
         let raw = fs::read_to_string(log_path.with_extension("jsonl")).ok();
@@ -487,18 +560,63 @@ fn execute_attempt(
     // that branch and re-run just the gate. The agent is never invoked
     // again for work it already committed. A continuation is the exception:
     // it is a fresh agent run in a fresh worktree (spec).
+    // The attempt's base branch start point: the branch pinned for the
+    // task's repository (`repos.json` object form) when there is one, else
+    // the checkout's current HEAD (spec: worktree/merge-target-is-pinned-
+    // per-attempt). A pinned branch that does not exist fails the attempt
+    // right here, through the worktree error path.
+    let pinned = ctx.cfg.repo_branch(&task.repo);
     let (wt, reused) = if is_continuation {
-        match worktree::create(&repo, &ctx.st.worktree_root, id, &ctx.st.branch_prefix) {
+        match worktree::create_from(
+            &repo,
+            &ctx.st.worktree_root,
+            id,
+            &ctx.st.branch_prefix,
+            pinned.as_deref(),
+        ) {
             Ok(w) => (w, false),
             Err(e) => return (Outcome::Failed(e), Spend::default(), None),
         }
     } else {
-        match materialize_worktree(&repo, &ctx.st.worktree_root, id, &ctx.st.branch_prefix) {
+        match materialize_worktree(
+            &repo,
+            &ctx.st.worktree_root,
+            id,
+            &ctx.st.branch_prefix,
+            pinned.as_deref(),
+        ) {
             Ok(w) => w,
             Err(e) => return (Outcome::Failed(e), Spend::default(), None),
         }
     };
     let wt_path = &wt.path;
+    // Base branch of THIS attempt (spec: worktree/merge-target-is-pinned-
+    // per-attempt): the pinned branch, else the checkout's current branch
+    // observed when the worktree was cut. Recorded in the task's run-state
+    // entry (`base_branch`) BEFORE the agent spawns, so a restart's resume
+    // merge targets exactly this branch. A gate-only retry keeps the
+    // recorded value — its branch was cut from it; only the gate re-runs.
+    let base_branch = match (
+        reused,
+        ctx.store.load().get(id).and_then(|s| s.base_branch.clone()),
+    ) {
+        (true, Some(b)) => b,
+        _ => match attempt_base_branch(&ctx.cfg, task, &repo) {
+            Ok(b) => {
+                record_base_branch(ctx, id, &b);
+                b
+            }
+            Err(e) => {
+                cleanup(&repo, &wt);
+                return (Outcome::Failed(e), Spend::default(), None);
+            }
+        },
+    };
+    // Provenance (spec: state/receipt-provenance): the merge-target commit
+    // the attempt branch was cut from — the merge base, taken BEFORE the
+    // merge. Recorded whether the attempt later merges, fails at the gate,
+    // or fails earlier: the branch existed, so its base is known.
+    prov.base_commit = merge_base(wt_path, &base_branch);
     // Token usage lifted out of the agent's JSON transcript, when the
     // worker opted into json output mode. Every failure path that did not
     // run the agent reports `None`.
@@ -543,7 +661,29 @@ fn execute_attempt(
     } else {
         // 1) Render + write prompt.
         let mut prompt = {
-            let context = failure_context(&ctx.store.load_receipts(), id, attempt);
+            let mut context = failure_context(&ctx.store.load_receipts(), id, attempt);
+            // Reuse-decline verdict (GitHub #6): a pre-dispatch reuse that
+            // declines the archived branch records its evidence — gate exit
+            // status + bounded tail — in the READY task's `last_error` with
+            // the `reuse rejected` prefix and NO receipt (no attempt was
+            // spent). Surface that recorded verdict in the dispatched
+            // prompt's previous-error section, so the agent that replaces
+            // the declined archive sees WHY the kept work was rejected.
+            // Receipt-derived context wins when an earlier attempt already
+            // provides the block; the decline then rides the next render.
+            if context.is_none() {
+                if let Some(declined) = ctx
+                    .store
+                    .load()
+                    .get(id)
+                    .and_then(|s| s.last_error.as_deref())
+                    .filter(|e| e.starts_with(REUSE_DECLINE_PREFIX))
+                {
+                    context = Some(format!(
+                        "\n\n## Why the archived work was declined\n{declined}\n"
+                    ));
+                }
+            }
             render_prompt(
                 &ctx.st,
                 task,
@@ -637,7 +777,8 @@ fn execute_attempt(
                     out
                 }
                 Err(reason) => {
-                    let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+                    let kept =
+                        preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
                     cleanup_after_preserved(&repo, &wt, &kept);
                     return (
                         Outcome::Failed(format!("remote host: {reason}{kept}")),
@@ -715,7 +856,7 @@ fn execute_attempt(
         // re-pays the agent. The legacy `agent exited …` message below stays
         // byte-identical for CLI workers.
         if native && !agent_out.passed() {
-            let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+            let kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
             cleanup_after_preserved(&repo, &wt, &kept);
             let reason = if agent_out.stderr.is_empty() {
                 format!("harness failed ({:?})", agent_out.kind)
@@ -754,11 +895,11 @@ fn execute_attempt(
             // zero-commit exit is a real failure. Committed work falls
             // through to the normal commit_all/ahead/scope/gate/merge path
             // below; a gate failure then keeps the branch for a gate-only
-            // retry (existing behaviour), so nothing is lost.
-            let base_branch = worktree::current_branch(&repo).ok();
-            let committed_ahead = base_branch
-                .as_deref()
-                .and_then(|b| worktree::commits_ahead(&repo, b, &wt.branch).ok())
+            // retry (existing behaviour), so nothing is lost. The base is
+            // the attempt's own (`base_branch`), not whatever the checkout
+            // is on now.
+            let committed_ahead = worktree::commits_ahead(&repo, &base_branch, &wt.branch)
+                .ok()
                 .unwrap_or(0)
                 > 0;
             if !committed_ahead {
@@ -767,7 +908,7 @@ fn execute_attempt(
                 // the total timeout, and any non-zero exit land here, and a
                 // worker that committed before it stalled must not lose its
                 // work. Best-effort — `None` leaves the message unchanged.
-                let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+                let kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
                 cleanup(&repo, &wt);
                 // Same single failure path, distinct diagnosis: a stall names
                 // the configured window (it is a different disease than "ran
@@ -820,7 +961,7 @@ fn execute_attempt(
     // archive path before cleanup.
     if task.readonly {
         append("-- readonly task: agent stopped normally; done without gate or merge --");
-        let _ = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+        let _ = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
         cleanup(&repo, &wt);
         return (Outcome::Merged, spend, None);
     }
@@ -839,17 +980,11 @@ fn execute_attempt(
     // committed tree instead of the gate judging the worktree while the
     // merge carries nothing. The same fix closes the scope-enforcement
     // bypass: an uncommitted out-of-scope edit is now visible to the check.
+    // The base every check measures against is the ATTEMPT's base branch
+    // (pinned, or observed at worktree-cut time) — never whatever the
+    // checkout happens to be on now (spec: worktree/merge-target-is-pinned-
+    // per-attempt).
     {
-        let base_branch = match worktree::current_branch(&repo) {
-            Ok(b) => b,
-            Err(e) => {
-                // The agent already ran: preserve whatever it committed (and
-                // any dirty edit) before cleanup removes the branch.
-                let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
-                cleanup(&repo, &wt);
-                return (Outcome::Failed(format!("{e}{kept}")), spend, None);
-            }
-        };
         // Durable first. A commit failure (e.g. a pre-commit hook rejected
         // the work) fails the attempt rather than judging a tree we could
         // not make durable. No `--no-verify`: the operator's hooks are
@@ -858,7 +993,7 @@ fn execute_attempt(
             wt_path,
             &format!("af: {id} attempt {attempt} — agent left uncommitted work"),
         ) {
-            let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+            let kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
             cleanup(&repo, &wt);
             return (
                 Outcome::Failed(format!(
@@ -870,36 +1005,76 @@ fn execute_attempt(
         }
         // NO CHANGE IS NOT SUCCESS. `Merged` is the harness's claim that the
         // base now contains the agent's work; with zero commits beyond the
-        // base there is nothing to contain. A task that genuinely needs no
-        // change is a `manual: true` task; the "already merged by an earlier
-        // attempt whose Done was lost" case is handled by the resume
-        // machinery before a fresh agent attempt, so it never reaches here.
+        // base there is nothing to contain. Whether the goal is ALREADY
+        // satisfied is the acceptance gate's call, not the commit count's —
+        // the zero-commit arm below runs it in the untouched worktree (spec:
+        // lifecycle/an-attempt-that-produces-no-change-is-not-merged). A task
+        // that genuinely needs no change is a `manual: true` task; the
+        // "already merged by an earlier attempt whose Done was lost" case
+        // with the work IN the base is additionally caught before dispatch
+        // (the loop's already-landed check), so it usually never reaches
+        // here at all.
         let ahead = match worktree::commits_ahead(&repo, &base_branch, &wt.branch) {
             Ok(n) => n,
             Err(e) => {
-                let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+                let kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
                 cleanup(&repo, &wt);
                 return (Outcome::Failed(format!("{e}{kept}")), spend, None);
             }
         };
-        if ahead == 0 {
-            // A verify task treats the gate as the sole deliverable: it may
-            // pass with zero commits ahead (the gate is checked in the
-            // worktree below). Non-verify tasks still treat no-change as a
-            // failure.
-            if !task.verify {
-                let secs = attempt_start.elapsed().as_secs();
-                append(&format!(
-                    "-- agent produced no change: 0 commits ahead of {base_branch} after {secs}s"
-                ));
-                cleanup(&repo, &wt);
-                return (
-                    Outcome::Failed(format!(
-                        "agent produced no change: 0 commits ahead of {base_branch} after {secs}s"
-                    )),
-                    spend,
-                    None,
-                );
+        if ahead == 0 && !task.verify {
+            // NO CHANGE IS NOT SUCCESS — but the GATE, not the commit count,
+            // decides whether the goal is already satisfied (spec:
+            // lifecycle/an-attempt-that-produces-no-change-is-not-merged).
+            // The untouched worktree is byte-identical to the base, so the
+            // gate judged here judges the BASE. Pass: the task is done
+            // WITHOUT a merge — outcome `Verified` (a `verified` receipt
+            // with `commit: None` and the gate proof) and a log line naming
+            // the base as already satisfied. Fail: the zero-commit reason
+            // followed by the gate's failure tail, exactly like an ordinary
+            // gate failure. A gateless task (manual, or no `accept`) keeps
+            // the historical no-change failure — there is nothing left to
+            // verify the base with.
+            record_phase(ctx, id, AttemptPhase::AgentDone);
+            let zero_commit = format!(
+                "agent produced no change: 0 commits ahead of {base_branch} after {}s",
+                attempt_start.elapsed().as_secs()
+            );
+            append(&format!("-- {zero_commit}"));
+            match run_acceptance_gate(ctx, task, wt_path, prov, &mut append) {
+                Some(gate_out) if gate_out.passed() => {
+                    append(&format!(
+                        "-- agent produced no change: gate passes on {base_branch} — already satisfied"
+                    ));
+                    // Effect sandwich, boundary 3: the gate passed; nothing
+                    // is merged (there is nothing TO merge), so this is the
+                    // last boundary before the `Verified` outcome.
+                    record_phase(ctx, id, AttemptPhase::GatePassed);
+                    cleanup(&repo, &wt);
+                    return (Outcome::Verified, spend, None);
+                }
+                Some(gate_out) => {
+                    cleanup(&repo, &wt);
+                    return (
+                        Outcome::Failed(format!(
+                            "{zero_commit}; acceptance gate failed (exit {}): {}",
+                            gate_out
+                                .code
+                                .map(|c| c.to_string())
+                                .unwrap_or_else(|| "-".into()),
+                            gate_out.combined().trim()
+                        )),
+                        spend,
+                        None,
+                    );
+                }
+                // No gate to run (manual / gateless task): a zero-commit
+                // attempt cannot prove the goal satisfied — the
+                // historical failure stands.
+                None => {
+                    cleanup(&repo, &wt);
+                    return (Outcome::Failed(zero_commit), spend, None);
+                }
             }
         }
     }
@@ -910,20 +1085,13 @@ fn execute_attempt(
     // Checked BEFORE the durable AgentDone boundary and BEFORE merge, so a
     // violating change can never reach the base branch AND a crash after the
     // check cannot resume into a merge that skips it. Runs on BOTH paths —
-    // reused work must re-prove its scope before it can merge.
+    // reused work must re-prove its scope before it can merge. Diffed
+    // against the ATTEMPT's base branch (pinned, or observed at cut time).
     {
-        let base_branch = match worktree::current_branch(&repo) {
-            Ok(b) => b,
-            Err(e) => {
-                let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
-                cleanup(&repo, &wt);
-                return (Outcome::Failed(format!("{e}{kept}")), spend, None);
-            }
-        };
         let changed = match changed_paths(wt_path, &base_branch) {
             Ok(c) => c,
             Err(e) => {
-                let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+                let kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
                 cleanup(&repo, &wt);
                 return (Outcome::Failed(format!("{e}{kept}")), spend, None);
             }
@@ -939,7 +1107,7 @@ fn execute_attempt(
             // before the cleanup that follows this failure — the receipt
             // names exactly what was saved. Archiving is a courtesy: when it
             // yields `None` the message is unchanged.
-            let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+            let kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
             cleanup(&repo, &wt);
             return (
                 Outcome::Failed(format!(
@@ -959,58 +1127,44 @@ fn execute_attempt(
     record_phase(ctx, id, AttemptPhase::AgentDone);
 
     // 3) Acceptance gate (skipped for manual tasks).
-    if !task.manual {
-        if let Some(accept) = &task.accept {
-            append("-- gate --");
-            let gate_out = gate::run_accept(
-                accept,
-                wt_path,
-                &ctx.st.gate_env,
-                Duration::from_secs(ctx.cfg.defaults.accept_timeout_s),
-                task.gate_replay,
+    if let Some(gate_out) = run_acceptance_gate(ctx, task, wt_path, prov, &mut append) {
+        if !gate_out.passed() {
+            let mut kept = String::new();
+            if reused {
+                // The reused agent work failed the gate a SECOND time:
+                // drop the branch so the NEXT attempt is a full agent
+                // run. This bounds the optimisation to at most one
+                // cheap gate re-run, so genuinely wrong agent work is
+                // still recoverable. The work the retry was built to
+                // preserve is archived BEFORE it is dropped — the
+                // receipt names exactly where it survives.
+                kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
+                cleanup(&repo, &wt);
+            } else {
+                // The agent succeeded and its change is committed
+                // (AgentDone above); a gate failure may be a flake.
+                // Remove ONLY the worktree dir — the branch keeps the
+                // paid-for work durable for a gate-only retry.
+                append("-- gate failed; keeping committed branch for gate-only retry --");
+                worktree::remove_worktree_only(&repo, &wt);
+            }
+            return (
+                Outcome::Failed(format!(
+                    "acceptance gate failed (exit {}): {}{kept}",
+                    gate_out
+                        .code
+                        .map(|c| c.to_string())
+                        .unwrap_or_else(|| "-".into()),
+                    gate_out.combined().trim()
+                )),
+                spend,
+                None,
             );
-            let out_lines = gate_out.combined();
-            if !out_lines.is_empty() {
-                append(&out_lines);
-            }
-            if !gate_out.passed() {
-                let mut kept = String::new();
-                if reused {
-                    // The reused agent work failed the gate a SECOND time:
-                    // drop the branch so the NEXT attempt is a full agent
-                    // run. This bounds the optimisation to at most one
-                    // cheap gate re-run, so genuinely wrong agent work is
-                    // still recoverable. The work the retry was built to
-                    // preserve is archived BEFORE it is dropped — the
-                    // receipt names exactly where it survives.
-                    kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
-                    cleanup(&repo, &wt);
-                } else {
-                    // The agent succeeded and its change is committed
-                    // (AgentDone above); a gate failure may be a flake.
-                    // Remove ONLY the worktree dir — the branch keeps the
-                    // paid-for work durable for a gate-only retry.
-                    append("-- gate failed; keeping committed branch for gate-only retry --");
-                    worktree::remove_worktree_only(&repo, &wt);
-                }
-                return (
-                    Outcome::Failed(format!(
-                        "acceptance gate failed (exit {}): {}{kept}",
-                        gate_out
-                            .code
-                            .map(|c| c.to_string())
-                            .unwrap_or_else(|| "-".into()),
-                        gate_out.combined().trim()
-                    )),
-                    spend,
-                    None,
-                );
-            }
-            // Effect sandwich, boundary 3 (commit outcome AFTER the gate
-            // effect): only the merge remains — resume re-runs it
-            // idempotently without touching agent or gate.
-            record_phase(ctx, id, AttemptPhase::GatePassed);
         }
+        // Effect sandwich, boundary 3 (commit outcome AFTER the gate
+        // effect): only the merge remains — resume re-runs it
+        // idempotently without touching agent or gate.
+        record_phase(ctx, id, AttemptPhase::GatePassed);
     }
 
     // 4) Merge (serialized per repo; never force-push).
@@ -1032,21 +1186,66 @@ fn execute_attempt(
                     .join(", ")
             ));
         }
-        let _ = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+        let _ = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
         cleanup(&repo, &wt);
         return (Outcome::Verified, spend, contracts);
     }
     let msg = format!("af: {} — {}", task.id, task.title);
-    if let Err(e) = worktree::merge(&repo, &wt.branch, &ctx.merge_locks, &msg) {
-        append(&format!("-- merge failed: {e}"));
-        // The agent's committed work is real even though the merge failed;
-        // keep a copy under an archived name before the cleanup removes the
-        // branch. The receipt names exactly what was preserved. Archiving is
-        // a courtesy: when it yields `None` the message is unchanged.
-        let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
-        cleanup(&repo, &wt);
-        return (Outcome::Failed(format!("{e}{kept}")), spend, None);
-    }
+    let merge_commit =
+        match worktree::merge_onto(&repo, &wt.branch, &base_branch, &ctx.merge_locks, &msg) {
+            Ok(commit) => commit,
+            Err(e) => {
+                if !worktree::merge_conflict(&e) {
+                    // BLOCKED MERGE (spec:
+                    // worktree/a-blocked-merge-parks-the-attempt): a
+                    // non-conflict refusal — dirty target, checkout on
+                    // another branch, untracked collision, hook refusal —
+                    // is not a verdict on the work. Park it: journal the
+                    // phase WITH the park payload (worker, model, spend,
+                    // wall clock, provenance, per-contract verdicts —
+                    // everything the eventual `merged` receipt needs, in
+                    // ONE atomic save), keep branch AND worktree under
+                    // their own names (no `rejected-` archive, no
+                    // cleanup), spend no attempt. `execute_task` writes NO
+                    // receipt; the loop retries ONLY the merge.
+                    let contracts = parse_accept_report(wt_path);
+                    record_phase(
+                        ctx,
+                        id,
+                        AttemptPhase::MergeBlocked(Box::new(ParkedMerge {
+                            worker: worker.name.clone(),
+                            model: worker.model.clone(),
+                            tokens: spend.tokens,
+                            turns: spend.turns,
+                            prompt_tokens: spend.prompt_tokens,
+                            completion_tokens: spend.completion_tokens,
+                            cost_micros: spend.cost_micros,
+                            wall_clock_s: attempt_start.elapsed().as_secs_f64(),
+                            base_commit: prov.base_commit.clone(),
+                            gate: prov.gate.clone(),
+                            contracts,
+                            reason: e.clone(),
+                            // The merge retry is due no earlier than
+                            // `retry_delay_s` after THIS try (the loop
+                            // refreshes the due time at every re-park).
+                            due_ts: now_ts().saturating_add(ctx.cfg.defaults.retry_delay_s),
+                        })),
+                    );
+                    append(&format!(
+                        "-- merge blocked: {e}; parked — no attempt spent, merge is retried"
+                    ));
+                    return (Outcome::MergeBlocked(e), spend, None);
+                }
+                append(&format!("-- merge failed: {e}"));
+                // The agent's committed work is real even though the merge failed;
+                // keep a copy under an archived name before the cleanup removes the
+                // branch. The receipt names exactly what was preserved. Archiving is
+                // a courtesy: when it yields `None` the message is unchanged.
+                let kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
+                cleanup(&repo, &wt);
+                return (Outcome::Failed(format!("{e}{kept}")), spend, None);
+            }
+        };
     // BELT AND BRACES (r13): `Merged` is a claim that the base contains the
     // attempt's work. Prove the branch tip really is an ancestor of the
     // base before making the claim; a discrepancy is reported as a failure
@@ -1054,7 +1253,7 @@ fn execute_attempt(
     // which deletes the branch being checked. The branch still carries the
     // work, so it is preserved exactly like every other failure path.
     if !crate::run::branch_merged_into_head(&repo, &wt.branch) {
-        let kept = preserve_and_note(&repo, &wt, id, attempt, &mut append);
+        let kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
         cleanup(&repo, &wt);
         return (
             Outcome::Failed(format!(
@@ -1065,7 +1264,30 @@ fn execute_attempt(
             None,
         );
     }
+    // The check above compares against HEAD, which is only meaningful when HEAD is a
+    // branch OTHER than the task's own. Parked-checkout lesson (2026-12-11): a worker left
+    // the main checkout on `tf/<task>`, so HEAD == the merged branch, the ancestor check
+    // passed tautologically, and the campaign's real base never advanced — an operator
+    // later saw `git push origin main` report "Everything up-to-date". Say so plainly
+    // instead of claiming a merge the base did not receive.
+    if crate::run::branch_is_task_branch(&repo, &wt.branch) {
+        let kept = preserve_and_note(&repo, &wt, &base_branch, id, attempt, &mut append);
+        cleanup(&repo, &wt);
+        return (
+            Outcome::Failed(format!(
+                "merged into the checkout's own task branch {} — the main checkout is not on \
+                 the campaign base, so the base did NOT advance and a later `git push` of it \
+                 would report up-to-date. Check the checkout onto the base and re-run.{kept}",
+                wt.branch
+            )),
+            spend,
+            None,
+        );
+    }
     append("-- merged --");
+    // Provenance (spec: state/receipt-provenance): the merge commit that
+    // brought the attempt's work into the merge target.
+    prov.commit = Some(merge_commit);
     // Per-contract verdicts ride the merged receipt too: the gate wrote
     // accept_report.json in the worktree root; read it BEFORE cleanup (which
     // deletes the worktree dir). Absent/unparseable report -> None, exactly
@@ -1120,10 +1342,11 @@ fn dispatch_remote_worker(
         .filter(|v| !v.trim().is_empty())
         .or_else(|| worker.api_base.clone())
         .unwrap_or_default();
-    // The base the host builds its worktree from: the orchestrator's current
-    // checkout branch (the same ref the local worktree forked from).
-    let base =
-        worktree::current_branch(repo).map_err(|e| format!("cannot determine base branch: {e}"))?;
+    // The base the host builds its worktree from: the branch pinned for the
+    // task's repository when there is one, else the orchestrator's current
+    // checkout branch (the same ref the local worktree would fork from).
+    let base = attempt_base_branch(&ctx.cfg, task, repo)
+        .map_err(|e| format!("cannot determine base branch: {e}"))?;
 
     // The ssh argv: `ssh [prefix] <host> af remote-work --task ...`. ssh_cmd is
     // a whitespace-split prefix (for non-default ports/keys); the prompt rides
@@ -1355,6 +1578,45 @@ fn dispatch_remote_worker(
     ))
 }
 
+/// Run the task's acceptance gate in `wt_path` — the ONE place that knows
+/// the env (`st.gate_env`), the timeout (`accept_timeout_s`) and the replay
+/// flag. Shared by the post-agent gate and the zero-commit
+/// already-satisfied check so both judge the worktree identically (spec:
+/// lifecycle/an-attempt-that-produces-no-change-is-not-merged). Logs
+/// `-- gate --` plus the gate's combined output through `append`, and
+/// records the proof of THIS gate run on `prov` (spec:
+/// state/receipt-provenance) whether the gate passes or fails. Returns
+/// `None` when the task has no gate to run (`manual`, or no `accept`
+/// command): the caller keeps its no-gate behaviour.
+fn run_acceptance_gate(
+    ctx: &ExecCtx,
+    task: &crate::config::Task,
+    wt_path: &Path,
+    prov: &mut AttemptProvenance,
+    append: &mut dyn FnMut(&str),
+) -> Option<CmdOut> {
+    if task.manual {
+        return None;
+    }
+    let accept = task.accept.as_deref()?;
+    append("-- gate --");
+    let gate_out = gate::run_accept(
+        accept,
+        wt_path,
+        &ctx.st.gate_env,
+        Duration::from_secs(ctx.cfg.defaults.accept_timeout_s),
+        task.gate_replay,
+    );
+    // Provenance (spec: state/receipt-provenance): the proof of THIS gate
+    // run rides the receipt whether the gate passes or fails.
+    prov.gate = Some(gate::gate_proof(&gate_out));
+    let out_lines = gate_out.combined();
+    if !out_lines.is_empty() {
+        append(&out_lines);
+    }
+    Some(gate_out)
+}
+
 fn cleanup(repo: &Path, wt: &worktree::Worktree) {
     worktree::remove(repo, wt);
 }
@@ -1387,13 +1649,21 @@ fn cleanup_after_preserved(repo: &Path, wt: &worktree::Worktree, kept: &str) {
 /// git refuses. Best-effort by construction: a failure here never replaces the
 /// attempt's own failure reason. Shared by every failure arm so "the work
 /// survives" holds on all of them.
-fn preserve_work(repo: &Path, wt: &worktree::Worktree, id: &str, attempt: u32) -> Option<String> {
+fn preserve_work(
+    repo: &Path,
+    wt: &worktree::Worktree,
+    base_branch: &str,
+    id: &str,
+    attempt: u32,
+) -> Option<String> {
     let _ = worktree::commit_all(
         &wt.path,
         &format!("af: {id} attempt {attempt} — work preserved before cleanup"),
     );
-    let base = worktree::current_branch(repo).ok()?;
-    if !matches!(worktree::commits_ahead(repo, &base, &wt.branch), Ok(n) if n > 0) {
+    if !matches!(
+        worktree::commits_ahead(repo, base_branch, &wt.branch),
+        Ok(n) if n > 0
+    ) {
         return None;
     }
     worktree::archive_branch(repo, &wt.branch, Some(attempt), now_ts())
@@ -1407,11 +1677,12 @@ fn preserve_work(repo: &Path, wt: &worktree::Worktree, id: &str, attempt: u32) -
 fn preserve_and_note(
     repo: &Path,
     wt: &worktree::Worktree,
+    base_branch: &str,
     id: &str,
     attempt: u32,
     append: &mut impl FnMut(&str),
 ) -> String {
-    match preserve_work(repo, wt, id, attempt) {
+    match preserve_work(repo, wt, base_branch, id, attempt) {
         Some(name) => {
             append(&format!("-- work kept on branch {name}"));
             format!("; work kept on branch {name}")
@@ -1457,27 +1728,79 @@ fn materialize_worktree(
     wt_root: &Path,
     id: &str,
     prefix: &str,
+    pinned: Option<&str>,
 ) -> Result<(worktree::Worktree, bool), String> {
-    if attempt_branch_is_durable(repo, prefix, id) {
+    if attempt_branch_is_durable(repo, prefix, id, pinned) {
         return worktree::attach(repo, wt_root, id, prefix).map(|w| (w, true));
     }
-    worktree::create(repo, wt_root, id, prefix).map(|w| (w, false))
+    worktree::create_from(repo, wt_root, id, prefix, pinned).map(|w| (w, false))
+}
+
+/// The base branch a fresh attempt is cut from (spec:
+/// worktree/merge-target-is-pinned-per-attempt): the branch pinned for the
+/// task's repository in `repos.json` when there is one, else the checkout's
+/// current branch observed right here. `Err` = the attempt fails through
+/// the worktree error path (an unpinned checkout on a detached HEAD has no
+/// nameable base to record or merge into).
+fn attempt_base_branch(
+    cfg: &crate::config::Config,
+    task: &crate::config::Task,
+    repo: &Path,
+) -> Result<String, String> {
+    match cfg.repo_branch(&task.repo) {
+        Some(b) => Ok(b),
+        None => worktree::current_branch(repo),
+    }
 }
 
 /// Does the task's attempt branch carry committed work (exists and is ahead
 /// of the base)? Then the next attempt is a gate-only retry on that work
 /// (`materialize_worktree` attaches instead of creating) — and no agent
-/// runs, so decision-layer routing never applies to it (ADR-18).
-pub(crate) fn attempt_branch_is_durable(repo: &Path, prefix: &str, id: &str) -> bool {
+/// runs, so decision-layer routing never applies to it (ADR-18). The base
+/// is the attempt's own: the repository's pinned branch when there is one,
+/// else the checkout's current branch.
+pub(crate) fn attempt_branch_is_durable(
+    repo: &Path,
+    prefix: &str,
+    id: &str,
+    pinned: Option<&str>,
+) -> bool {
     let branch = format!("{prefix}/{id}");
-    match worktree::current_branch(repo) {
-        Ok(base) => {
-            worktree::branch_exists(repo, &branch)
-                && matches!(worktree::commits_ahead(repo, &base, &branch), Ok(n) if n > 0)
-        }
+    let base = match pinned {
+        Some(b) => b.to_string(),
         // Cannot even name the base branch → prove nothing, run the agent.
-        Err(_) => false,
+        None => match worktree::current_branch(repo) {
+            Ok(b) => b,
+            Err(_) => return false,
+        },
+    };
+    worktree::branch_exists(repo, &branch)
+        && matches!(worktree::commits_ahead(repo, &base, &branch), Ok(n) if n > 0)
+}
+
+/// The merge-target commit the attempt branch was cut from: `git
+/// merge-base <merge target> HEAD`, run in the attempt worktree BEFORE the
+/// merge (spec: state/receipt-provenance). Trusted git op (af's own), so
+/// the full environment is inherited — same invocation style as
+/// [`changed_paths`]. `None` when git cannot answer (the receipt stays
+/// honest rather than inventing a commit).
+fn merge_base(wt_path: &Path, base_branch: &str) -> Option<String> {
+    let out = crate::subprocess::run(
+        "git",
+        &[
+            "merge-base".to_string(),
+            base_branch.to_string(),
+            "HEAD".to_string(),
+        ],
+        Some(wt_path),
+        &[],
+        crate::subprocess::EnvMode::Inherit,
+        Duration::from_secs(300),
+    );
+    if !out.passed() {
+        return None;
     }
+    Some(out.stdout.trim().to_string())
 }
 
 /// Paths changed on the attempt branch relative to the base branch's
@@ -2166,6 +2489,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         }
     }
 
@@ -2284,6 +2612,11 @@ mod tests {
                     .collect(),
             ),
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         }
     }
 

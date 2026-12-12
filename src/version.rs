@@ -58,6 +58,23 @@ pub fn compose(
     version
 }
 
+/// The running af's own version string, exactly as `af --version` prints it:
+/// the build script composed it from git (via [`compose`]) and handed it to
+/// the crate as `AF_BUILD_VERSION`; without that env (a build whose script
+/// never ran) it falls back to the plain crate version, the same fallback
+/// the `--version` handler uses. Receipts record it as their `af_version`,
+/// so every attempt is attributed to the orchestrator build that ran it.
+///
+/// `allow(dead_code)` is for the `build.rs` compilation of this file (it is
+/// `include!`d verbatim there and does not call this function); the library
+/// itself calls it, so the crate sees it live.
+#[allow(dead_code)]
+pub fn current() -> String {
+    option_env!("AF_BUILD_VERSION")
+        .unwrap_or(env!("CARGO_PKG_VERSION"))
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -116,5 +133,16 @@ mod tests {
             compose("0.1.0", Some("0.2"), "42", "abc1234", false),
             "0.1.0+42.abc1234"
         );
+    }
+
+    #[test]
+    fn current_is_the_printed_version_string() {
+        // The string receipts record as their af_version is exactly what
+        // `af --version` prints: non-empty, trimmed, and stable across the
+        // process lifetime (one build = one version).
+        let v = current();
+        assert!(!v.is_empty());
+        assert_eq!(v.trim(), v);
+        assert_eq!(current(), v);
     }
 }

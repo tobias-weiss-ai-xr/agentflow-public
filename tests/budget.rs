@@ -147,6 +147,11 @@ fn seed_receipt(st: &Settings, task: &str, wall_clock_s: f64) {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         })
         .unwrap();
 }
@@ -171,6 +176,11 @@ fn seed_receipt_with_tokens(st: &Settings, task: &str, wall_clock_s: f64, tokens
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         })
         .unwrap();
 }

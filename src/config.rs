@@ -525,6 +525,13 @@ pub struct Config {
     /// Named repositories (multi-repo mode, optional). Missing/empty map =
     /// single-repo mode: every task targets `AF_REPO_DIR`.
     pub repos: BTreeMap<String, PathBuf>,
+    /// The base branch PINNED for a named repository (`repos.json` object
+    /// form `{"path": …, "branch": …}`, spec:
+    /// config/optional-repos-json-defines-named-repositories): every task
+    /// on that repository is cut from the branch and merged back into it,
+    /// never into whatever branch the checkout has checked out. Empty =
+    /// nothing pinned (the string form and single-repo mode pin nothing).
+    pub repo_branches: BTreeMap<String, String>,
     /// ADR-16: the declared module map, resolved against the tasks file's
     /// parent directory. `None` means "feature off" — the field is absent
     /// (silent) or declared-but-unreadable (a warning is pushed, never a
@@ -653,6 +660,7 @@ pub fn load(tasks_path: &Path, workers_path: &Path) -> Result<Config, String> {
 
     Ok(Config {
         repos: BTreeMap::new(),
+        repo_branches: BTreeMap::new(),
         module_map,
         tasks: tf.tasks,
         workers: wf.workers,
@@ -1639,20 +1647,42 @@ pub fn load_full(
             .map(|p| p.join("repos.json"))
             .unwrap_or_else(|| PathBuf::from("repos.json"))
     });
-    cfg.repos = load_repos(&repos_path)?;
+    let repos = parse_repos(&repos_path)?;
+    cfg.repos = repos.paths;
+    cfg.repo_branches = repos.branches;
     Ok(cfg)
 }
 
-pub fn load_repos(repos_path: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
+/// One parsed `repos.json`: the named repositories and, for the object
+/// form, their pinned base branches. `paths` holds EVERY entry (string and
+/// object form); `branches` only the pinned ones (object entries).
+#[derive(Debug, Clone, Default)]
+pub struct Repos {
+    /// name → repository path (both forms).
+    pub paths: BTreeMap<String, PathBuf>,
+    /// name → pinned base branch (object form only).
+    pub branches: BTreeMap<String, String>,
+}
+
+/// Parse `repos.json`:
+/// `{"repos": {"<name>": "<path>"}}` (unpinned) or
+/// `{"repos": {"<name>": {"path": "<path>", "branch": "<branch>"}}}`
+/// (pinned). Missing file → empty maps (single-repo mode). Relative paths
+/// resolve against the repos.json file's directory. An object entry must
+/// carry exactly the keys `path` and `branch`, both strings; any other key,
+/// a missing key or a non-string value is an error naming the repository
+/// and the offending key (spec: config/optional-repos-json-defines-named-
+/// repositories#a-malformed-object-entry-is-a-config-error).
+pub fn parse_repos(repos_path: &Path) -> Result<Repos, String> {
     let json = match std::fs::read_to_string(repos_path) {
         Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(BTreeMap::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Repos::default()),
         Err(e) => return Err(format!("read {}: {e}", repos_path.display())),
     };
     #[derive(Deserialize)]
     struct ReposFile {
         #[serde(default)]
-        repos: BTreeMap<String, String>,
+        repos: BTreeMap<String, serde_json::Value>,
     }
     let rf: ReposFile =
         serde_json::from_str(&json).map_err(|e| format!("parse {}: {e}", repos_path.display()))?;
@@ -1660,15 +1690,73 @@ pub fn load_repos(repos_path: &Path) -> Result<BTreeMap<String, PathBuf>, String
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from("."));
-    Ok(rf
-        .repos
-        .into_iter()
-        .map(|(name, path)| {
-            let p = PathBuf::from(&path);
-            let joined = if p.is_absolute() { p } else { base.join(p) };
-            (name, normalize_path(joined))
-        })
-        .collect())
+    let mut out = Repos::default();
+    for (name, entry) in rf.repos {
+        let (path, branch) = match entry {
+            // String form: `"<name>": "<path>"` — registered, pins nothing.
+            serde_json::Value::String(p) => (p, None),
+            serde_json::Value::Object(map) => {
+                for key in map.keys() {
+                    if key != "path" && key != "branch" {
+                        return Err(format!("repos.json: repo {name:?}: unknown key {key:?}"));
+                    }
+                }
+                let path = match map.get("path") {
+                    Some(serde_json::Value::String(p)) => p.clone(),
+                    Some(_) => {
+                        return Err(format!(
+                            "repos.json: repo {name:?}: key \"path\" must be a string"
+                        ))
+                    }
+                    None => return Err(format!("repos.json: repo {name:?}: missing key \"path\"")),
+                };
+                let branch = match map.get("branch") {
+                    Some(serde_json::Value::String(b)) => b.clone(),
+                    Some(_) => {
+                        return Err(format!(
+                            "repos.json: repo {name:?}: key \"branch\" must be a string"
+                        ))
+                    }
+                    None => {
+                        return Err(format!("repos.json: repo {name:?}: missing key \"branch\""))
+                    }
+                };
+                (path, Some(branch))
+            }
+            other => {
+                return Err(format!(
+                    "repos.json: repo {name:?}: entry must be a path string or an object, got {other:?}"
+                ))
+            }
+        };
+        let p = PathBuf::from(&path);
+        let joined = if p.is_absolute() { p } else { base.join(p) };
+        out.paths.insert(name.clone(), normalize_path(joined));
+        if let Some(b) = branch {
+            out.branches.insert(name, b);
+        }
+    }
+    Ok(out)
+}
+
+/// The named repositories only (the shape `Config.repos` and most callers
+/// speak); see [`parse_repos`] for the pinned branches too.
+pub fn load_repos(repos_path: &Path) -> Result<BTreeMap<String, PathBuf>, String> {
+    parse_repos(repos_path).map(|r| r.paths)
+}
+
+/// The base branch PINNED for the repository named `repo` (spec:
+/// config/optional-repos-json-defines-named-repositories): the `branch` of
+/// its `repos.json` object entry, loaded onto [`Config::repo_branches`].
+/// The default repository (empty name) is never pinned; a named repository
+/// is pinned only when its own entry carries a `branch`.
+impl Config {
+    pub fn repo_branch(&self, repo: &str) -> Option<String> {
+        if repo.is_empty() {
+            return None;
+        }
+        self.repo_branches.get(repo).cloned()
+    }
 }
 
 /// Lexical normalization (`a/b/../c` → `a/c`) so logs and warnings show clean
@@ -1739,6 +1827,7 @@ pub fn load_workers_str(json: &str) -> Result<Config, String> {
         defaults: wf.defaults,
         by_id: HashMap::new(),
         repos: BTreeMap::new(),
+        repo_branches: BTreeMap::new(),
         module_map: None,
         warnings,
         goal: None,
@@ -2987,6 +3076,166 @@ mod repo_tests {
         assert_eq!(map["abs"], PathBuf::from(abs));
     }
 
+    // spec: config/optional-repos-json-defines-named-repositories#an-object-entry-pins-the-base-branch
+    #[test]
+    fn an_object_entry_pins_the_base_branch() {
+        let base = std::env::temp_dir().join(format!("af-repos-pin-{}", std::process::id()));
+        let p = write(
+            &base.join("config"),
+            "repos.json",
+            r#"{"repos": {"site": {"path": "../site", "branch": "main"}}}"#,
+        );
+        let repos = parse_repos(&p).unwrap();
+        assert_eq!(repos.paths["site"], base.join("site"));
+        assert_eq!(repos.branches["site"], "main");
+        // A pinned repo and an unpinned one coexist; `Config::repo_branch`
+        // answers
+        // per repository exactly like `repo_dir_for` answers paths, against
+        // the campaign's tasks file (the sibling repos.json is the one read).
+        let p2 = write(
+            &base.join("config2"),
+            "repos.json",
+            r#"{"repos": {"site": {"path": "../site", "branch": "main"}, "docs": "../docs"}}"#,
+        );
+        let repos = parse_repos(&p2).unwrap();
+        assert_eq!(repos.branches.len(), 1, "string entries pin nothing");
+        // The per-repository lookup answers off the Config the campaign
+        // loaded (the sibling repos.json is read once at load), exactly like
+        // `repo_dir_for` answers paths.
+        let cfg = Config {
+            repo_branches: repos.branches,
+            ..Default::default()
+        };
+        assert_eq!(cfg.repo_branch("site").as_deref(), Some("main"));
+        assert_eq!(cfg.repo_branch("docs"), None);
+        assert_eq!(cfg.repo_branch(""), None, "default repo unpinned");
+    }
+
+    // spec: config/optional-repos-json-defines-named-repositories
+    // A malformed repos.json is a LOAD error: `load_full` refuses the
+    // campaign (the operator's typo surfaces at startup, not at the first
+    // dispatch). A missing repos.json still loads as single-repo mode.
+    #[test]
+    fn load_full_populates_pins_and_refuses_a_malformed_file() {
+        let base = std::env::temp_dir().join(format!("af-repos-load-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let config = base.join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        std::fs::write(
+            config.join("tasks.json"),
+            r#"{"tasks": [{"id":"A","title":"t","accept":"true"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            config.join("workers.json"),
+            r#"{"workers": [{"name":"w1","provider":"p","model":"m"}]}"#,
+        )
+        .unwrap();
+        // Missing repos.json: loads, pins nothing.
+        let cfg = load_full(
+            &config.join("tasks.json"),
+            &config.join("workers.json"),
+            None,
+        )
+        .unwrap();
+        assert!(
+            cfg.repo_branches.is_empty(),
+            "single-repo mode pins nothing"
+        );
+        // Object entry: the pin rides the Config.
+        std::fs::write(
+            config.join("repos.json"),
+            r#"{"repos": {"site": {"path": "../site", "branch": "main"}}}"#,
+        )
+        .unwrap();
+        let cfg = load_full(
+            &config.join("tasks.json"),
+            &config.join("workers.json"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(cfg.repo_branch("site").as_deref(), Some("main"));
+        // Malformed repos.json: the load fails.
+        std::fs::write(
+            config.join("repos.json"),
+            r#"{"repos": {"site": {"path": "../site", "branch": main}}}"#,
+        )
+        .unwrap();
+        assert!(
+            load_full(
+                &config.join("tasks.json"),
+                &config.join("workers.json"),
+                None
+            )
+            .is_err(),
+            "a malformed repos.json is a config error"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: config/optional-repos-json-defines-named-repositories#a-malformed-object-entry-is-a-config-error
+    #[test]
+    fn a_malformed_object_entry_is_a_config_error() {
+        let base = std::env::temp_dir().join(format!("af-repos-bad-{}", std::process::id()));
+        // An unknown key is rejected, naming the repository AND the key.
+        let p = write(
+            &base.join("a"),
+            "repos.json",
+            r#"{"repos": {"site": {"path": "../site", "branch": "main", "extra": 1}}}"#,
+        );
+        let err = parse_repos(&p).unwrap_err();
+        assert!(
+            err.contains("site") && err.contains("extra"),
+            "error names repo and key: {err}"
+        );
+        // A missing `path` is rejected too.
+        let p = write(
+            &base.join("b"),
+            "repos.json",
+            r#"{"repos": {"site": {"branch": "main"}}}"#,
+        );
+        let err = parse_repos(&p).unwrap_err();
+        assert!(
+            err.contains("site") && err.contains("path"),
+            "error names repo and key: {err}"
+        );
+        // A non-string value is rejected, naming the offending key.
+        let p = write(
+            &base.join("c"),
+            "repos.json",
+            r#"{"repos": {"site": {"path": "../site", "branch": 3}}}"#,
+        );
+        let err = parse_repos(&p).unwrap_err();
+        assert!(
+            err.contains("site") && err.contains("branch"),
+            "error names repo and key: {err}"
+        );
+        // A scalar entry is neither form.
+        let p = write(&base.join("d"), "repos.json", r#"{"repos": {"site": 3}}"#);
+        assert!(parse_repos(&p).is_err(), "scalar entry is an error");
+    }
+
+    // spec: config/optional-repos-json-defines-named-repositories#string-entries-are-unchanged
+    #[test]
+    fn string_entries_are_unchanged_and_pin_nothing() {
+        let base = std::env::temp_dir().join(format!("af-repos-str-{}", std::process::id()));
+        let p = write(
+            &base.join("config"),
+            "repos.json",
+            r#"{"repos": {"main": "..", "docs": "../docs-site"}}"#,
+        );
+        let repos = parse_repos(&p).unwrap();
+        assert_eq!(repos.paths["docs"], base.join("docs-site"));
+        assert!(
+            repos.branches.is_empty(),
+            "the string form pins nothing: {:?}",
+            repos.branches
+        );
+        // load_repos keeps its shape for existing callers.
+        let map = load_repos(&p).unwrap();
+        assert_eq!(map["main"], base);
+    }
+
     #[test]
     fn repo_dir_for_resolution_matrix() {
         let default = PathBuf::from("/default/repo");
@@ -2996,6 +3245,7 @@ mod repo_tests {
             defaults: WorkerDefaults::default(),
             by_id: HashMap::new(),
             repos: BTreeMap::new(),
+            repo_branches: BTreeMap::new(),
             module_map: None,
             warnings: vec![],
             goal: None,
@@ -3053,6 +3303,7 @@ mod repo_tests {
             defaults: WorkerDefaults::default(),
             by_id: HashMap::new(),
             repos: BTreeMap::new(),
+            repo_branches: BTreeMap::new(),
             module_map: None,
             warnings: vec![],
             goal: None,

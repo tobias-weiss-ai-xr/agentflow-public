@@ -127,6 +127,11 @@ fn receipt(task: &str, attempt: u32, worker: &str, outcome: &str, ts: u64) -> Re
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     }
 }
 
@@ -185,6 +190,7 @@ fn a_killed_attempt_is_recorded_as_interrupted_and_excluded_from_trust() {
             hint: None,
             hint_budget: None,
             cascade_top: false,
+            base_branch: None,
         },
     );
     store.save(&status).unwrap();
@@ -347,6 +353,7 @@ fn the_healed_receipt_names_the_worker_and_an_upper_bound_duration() {
             hint: None,
             hint_budget: None,
             cascade_top: false,
+            base_branch: None,
         },
     );
     store.save(&status).unwrap();
@@ -427,6 +434,7 @@ fn a_state_without_attempt_identity_heals_as_before() {
             hint: None,
             hint_budget: None,
             cascade_top: false,
+            base_branch: None,
         },
     );
     store.save(&status).unwrap();

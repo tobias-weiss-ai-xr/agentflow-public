@@ -38,7 +38,7 @@ sequenceDiagram
       alt gate passed & scope ok & merge ok
         E->>WT: git merge to base branch (serialized per repo)
         E->>WT: verify branch tip is ancestor of HEAD
-        E->>ST: status done + receipt (outcome: merged)
+        E->>ST: status done + receipt (outcome: merged, provenance + gate proof)
       else any failure
         E->>WT: archive branch as <branch>-rejected-[<attempt>-]<ts>
         E->>ST: status failed, attempt++, receipt (outcome: failed/interrupted)
@@ -54,6 +54,23 @@ sequenceDiagram
 ```
 
 ![Runtime view — af run](assets/06-runtime.png)
+
+**What a receipt records at merge time (receipt provenance).** Every
+receipt af writes carries `receipt_version` `1` and attribution:
+`af_version` (exactly what `af --version` prints), `base_commit` (the merge
+base of the attempt branch and the merge target, taken BEFORE the merge —
+so a receipt names the base even when the attempt fails at the gate) and,
+on `merged` and `recovered` receipts, the `commit` `worktree::merge`
+created (the merge reads its own commit id while the merge lock is still
+held). Whenever an acceptance gate
+ran for the attempt, the receipt also carries its proof: `gate` with
+`exit_code` (`null` when the timeout killed the gate), and the lowercase-hex
+SHA-256 plus byte length of the gate's combined stdout and stderr — the same
+byte stream whose tail a failed receipt's `error` carries, so a merged
+receipt can show which gate output approved it without storing it verbatim.
+Every provenance field is optional with a serde default: receipts written
+before the change load unchanged and read as `receipt_version` `0`, and
+provenance never alters ledger arithmetic (cost, trust, waste).
 
 ## 6.2 Auto-reuse (round 13)
 
@@ -133,6 +150,21 @@ ever save money.
   skipped). Absent/false `mcp` keeps the legacy surface byte-for-byte; for
   `cli: "pi"` with `"mcp": false`, af appends pi's documented `--no-mcp`
   kill switch (other CLIs untouched).
+
+**Blocked merges do not retry the agent.** A gate-passing attempt whose merge
+is refused for a non-content reason (dirty target, checkout on another
+branch, untracked files git would overwrite, hook refusal) parks in phase
+`merge_blocked`: no receipt, no attempt spent, git's message in
+`last_error`. The dispatch loop retries the merge alone — no agent, no gate —
+no earlier than `retry_delay_s`; a restart resumes merge-only. Only a content
+conflict is a verdict on the work (one rebase-and-regate retry, then failed).
+The merge target itself is pinned per attempt (`repos.json` object entry,
+else the branch observed at worktree creation); a checkout that moved off the
+pin parks the dispatch and the merge until it is back. When the pre-dispatch
+reuse gate declines an archived branch, the decline line carries the gate's
+exit status and bounded tail (`rejected: gate failed (exit <code>): <tail>`)
+and the task's `last_error` starts with `reuse rejected <branch>:`, so the
+next agent sees why the kept work was not merged.
 
 ## 6.5 Recovery scenario (`af recover`)
 

@@ -491,6 +491,11 @@ impl Control {
             cost_micros: res.cost_micros,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         });
         self.refresh_spend(&store.load_receipts());
 
@@ -858,6 +863,11 @@ mod tests {
             cost_micros: micros,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         }
     }
 

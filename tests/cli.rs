@@ -47,12 +47,24 @@ impl Cli {
     }
 
     /// Run `af` like [`Cli::af`], layered with extra environment variables
-    /// (used to exercise the `AF_NO_REUSE=1` escape hatch). The child still
-    /// inherits the test process env for everything not overridden here.
+    /// (used to exercise the `AF_NO_REUSE=1` escape hatch).
+    ///
+    /// Hermetic child (campaign af-evidence): every inherited `AF_*`/`TF_*`
+    /// variable is scrubbed first — a running orchestrator exports
+    /// `AF_REPOS_JSON`/`AF_STATE_DIR`, and a parallel neighbouring test may
+    /// still hold a foreign `TF_BRANCH_PREFIX` in this process — then this
+    /// Cli's scratch config is layered on top, then the caller's `env`
+    /// entries. A test that deliberately adds a variable passes it here and
+    /// wins over the scrub (later `.env` beats an earlier `.env_remove`).
     fn af_env(&self, args: &[&str], env: &[(&str, &str)]) -> (i32, String) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_af"));
-        cmd.args(args)
-            .env("AF_TASKS_JSON", self.dir.join("config").join("tasks.json"))
+        cmd.args(args);
+        for (k, _) in std::env::vars() {
+            if k.starts_with("AF_") || k.starts_with("TF_") {
+                cmd.env_remove(&k);
+            }
+        }
+        cmd.env("AF_TASKS_JSON", self.dir.join("config").join("tasks.json"))
             .env(
                 "AF_WORKERS_JSON",
                 self.dir.join("config").join("workers.json"),
@@ -145,6 +157,11 @@ impl Cli {
                 cost_micros: None,
                 contracts: None,
                 failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             })
             .unwrap();
     }
@@ -153,6 +170,42 @@ impl Cli {
 impl Drop for Cli {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Process-wide lock + RAII restore for tests that mutate process-global env
+/// (campaign af-evidence): under `RUST_TEST_THREADS>1` a foreign value held
+/// across an await point or left behind by a panic leaks into neighbouring
+/// tests — and their spawned `af` children. Hold the lock while the value is
+/// set; on drop, put every key back to exactly its previous state.
+static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct EnvGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+    prev: Vec<(String, Option<String>)>,
+}
+
+impl EnvGuard {
+    fn hold(keys: &[&str]) -> EnvGuard {
+        let _lock = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        EnvGuard {
+            _lock,
+            prev: keys
+                .iter()
+                .map(|k| ((*k).to_string(), std::env::var(k).ok()))
+                .collect(),
+        }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in &self.prev {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 }
 
@@ -209,6 +262,102 @@ fn status_and_api_status_render_board() {
     let (code, out) = cli.af(&["api", "status", "--json"]);
     assert_eq!(code, 0);
     assert!(out.contains("\"A\""));
+}
+
+// spec: cli/status-and-inspection-commands#status-without-a-campaign-config-prints-no-synthetic-warnings
+#[test]
+fn status_without_campaign_config_prints_no_synthetic_warnings() {
+    // GitHub #4: no tasks.json / workers.json supplied — af synthesizes its
+    // display config from run-state.json. That scaffolding validates into
+    // "no acceptance gate" (one per synthetic task) and "_status has no cost
+    // basis"; neither is a campaign defect, so neither may print.
+    let cli = Cli::new();
+    // The board's data source here: run-state.json names one task.
+    cli.seed_done_task("syn-only");
+    // AF_REPO_DIR lands at a scratch git repo, like a real inspection.
+    let repo = cli.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let init = Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .args(["init", "-b", "main"])
+        .current_dir(&repo)
+        .output()
+        .expect("git init runs");
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // Deliberate env (passes af_env's scrub): point the config paths at
+    // files that do not exist so the synthetic fallback engages, while
+    // AF_STATE_DIR (cli.dir/state, seeded above) is the scratch dir.
+    let no_tasks = cli.dir.join("config").join("no-such-tasks.json");
+    let no_workers = cli.dir.join("config").join("no-such-workers.json");
+    let (code, out) = cli.af_env(
+        &["status"],
+        &[
+            ("AF_TASKS_JSON", no_tasks.to_str().unwrap()),
+            ("AF_WORKERS_JSON", no_workers.to_str().unwrap()),
+        ],
+    );
+    assert_eq!(code, 0, "status exits 0 on the synthetic config: {out}");
+    assert!(
+        out.contains("syn-only") && out.contains("Done"),
+        "board still shows the run-state task: {out}"
+    );
+    assert!(
+        !out.contains("no acceptance gate"),
+        "synthetic tasks must not warn about a missing gate: {out}"
+    );
+    assert!(
+        !out.contains("no cost basis"),
+        "the synthetic _status worker must not warn about its cost basis: {out}"
+    );
+}
+
+// Control for the silence above: a REAL config's warnings are the campaign's
+// and must still print.
+#[test]
+fn status_with_a_real_gateless_config_still_warns() {
+    // No accept gate, not manual: validation warns per task. A worker without
+    // a cost basis warns too — this workers file is real, so it prints.
+    let tasks = r#"{ "tasks": [ { "id": "real", "title": "t" } ] }"#;
+    let workers = r#"{ "workers": [ { "name": "w9", "provider": "p", "model": "m", "enabled": true, "cli": "unused" } ] }"#;
+    let cli = Cli::new_with(tasks, workers);
+    let (code, out) = cli.af(&["status"]);
+    assert_eq!(code, 0, "status exits 0: {out}");
+    assert!(
+        out.contains("task 'real': no acceptance gate"),
+        "a real gate-less task still warns: {out}"
+    );
+    assert!(
+        out.contains("w9") && out.contains("no cost basis"),
+        "a real worker without a cost basis still warns: {out}"
+    );
+}
+
+// Mixed fallback: real tasks file, missing workers file. The real task's
+// warning stays (it is the campaign's); the synthetic `_status` worker's
+// cost-basis warning is dropped (it is af's scaffolding).
+#[test]
+fn status_with_real_tasks_but_no_workers_drops_only_the_status_worker_warning() {
+    let tasks = r#"{ "tasks": [ { "id": "real", "title": "t" } ] }"#;
+    let cli = Cli::new_with_tasks(tasks);
+    let no_workers = cli.dir.join("config").join("no-such-workers.json");
+    let (code, out) = cli.af_env(
+        &["status"],
+        &[("AF_WORKERS_JSON", no_workers.to_str().unwrap())],
+    );
+    assert_eq!(code, 0, "status exits 0: {out}");
+    assert!(
+        out.contains("task 'real': no acceptance gate"),
+        "the real task's warning survives: {out}"
+    );
+    assert!(
+        !out.contains("no cost basis"),
+        "the synthetic _status warning is dropped: {out}"
+    );
 }
 
 #[test]
@@ -328,6 +477,11 @@ fn cost_last_shows_the_latest_attempt_per_task() {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
     for r in [
         receipt("A", 1, 1_000, 30.0, "w1", "failed"),
@@ -413,6 +567,11 @@ fn cost_since_filters_receipts_by_time() {
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     };
     for r in [
         receipt(1, 1_600_000_000, 100.0, "w1", "failed"), // 2020-09-13
@@ -504,6 +663,11 @@ fn cost_report_surfaces_wasted_spend() {
                 cost_micros: None,
                 contracts: None,
                 failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             }
         };
     for r in [
@@ -620,6 +784,11 @@ fn cost_report_shows_relative_expense_when_no_provider_reports_a_price() {
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     };
     store
         .append_receipt(&receipt("A", 1_000, 1.0, "w1", Some(1_000_000)))
@@ -725,6 +894,11 @@ fn a_declared_price_beats_the_params_proxy_in_the_cost_report() {
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     };
     // w1: 500k tokens at $2/Mtok = $1.0000.
     store
@@ -825,6 +999,11 @@ fn cost_report_shows_a_declared_rate_even_when_no_tokens_were_recorded() {
                 cost_micros: None,
                 contracts: None,
                 failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             })
             .unwrap();
     }
@@ -898,6 +1077,11 @@ fn receipts_naming_an_absent_worker_are_footnoted_not_fatal() {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
     store
         .append_receipt(&receipt("A", 1, 1_000, 1.0, "ghost", 1_000_000))
@@ -998,6 +1182,11 @@ fn the_cost_report_prefers_a_measured_cost_over_a_declared_one() {
         cost_micros: cost,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     };
     // A: one MEASURED attempt on the priced worker — the measurement wins.
     store
@@ -1126,6 +1315,11 @@ fn the_cost_report_shows_the_duration_the_router_reads() {
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     };
     // w1: two verdict attempts (2.0s + 6.0s) → MEAN_S 4.0. w2: one (3.0s).
     store
@@ -1444,6 +1638,52 @@ fn clean_sweeps_archived_rejected_branches_and_keeps_running_ones() {
     );
 }
 
+// Campaign af-evidence regression: a running orchestrator exports
+// AF_REPOS_JSON/AF_STATE_DIR, and a parallel test may still hold a foreign
+// TF_BRANCH_PREFIX in this process. `Cli::af` must scrub every inherited
+// AF_*/TF_* variable so the child inspects only the scratch dirs this test
+// names: a nonexistent AF_REPOS_JSON would fail the config load outright,
+// and TF_BRANCH_PREFIX=legacy would re-own the tf/ ref as `legacy/…`.
+#[test]
+fn af_env_scrubs_inherited_af_and_tf_variables() {
+    let cli =
+        Cli::new_with_tasks(r#"{ "tasks": [ { "id": "dead", "title": "d", "accept": "true" } ] }"#);
+    let repo = cli.dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("git runs");
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["commit", "--allow-empty", "-m", "init"]);
+    run_git(&["branch", "tf/dead-rejected-111"]);
+
+    // Poison the parent process the way the campaign environment does. The
+    // guard holds ENV_LOCK for the whole window and restores both keys.
+    let _env = EnvGuard::hold(&["AF_REPOS_JSON", "TF_BRANCH_PREFIX"]);
+    std::env::set_var("AF_REPOS_JSON", cli.dir.join("no-such-repos.json"));
+    std::env::set_var("TF_BRANCH_PREFIX", "legacy");
+
+    let (code, out) = cli.af(&["clean", "--dry-run"]);
+    assert_eq!(
+        code, 0,
+        "child must not inherit AF_REPOS_JSON (the nonexistent repos file would fail the load): {out}"
+    );
+    assert!(
+        out.contains("would remove branch tf/dead-rejected-111"),
+        "child must not inherit TF_BRANCH_PREFIX=legacy (the tf/ ref is ours to sweep): {out}"
+    );
+}
+
 #[test]
 fn dry_run_reflects_persisted_state_in_readiness() {
     // A done from a previous run → B becomes ready; terminal states surface
@@ -1543,6 +1783,45 @@ fn recover_merges_an_archived_branch_after_revalidating_scope_and_gate() {
     assert!(
         !branch_exists(&repo, "tf/C-rejected-1791259017"),
         "archived branch removed after recovery"
+    );
+    // Provenance: the recovered receipt names the merge it performed (the
+    // commit now heading main) and the proof of the gate it re-ran (a
+    // silent pass → exit 0, digest of the empty combined output).
+    let head = Command::new("git")
+        .args([
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@t",
+            "rev-parse",
+            "main",
+        ])
+        .current_dir(&repo)
+        .output()
+        .expect("git runs");
+    assert!(head.status.success());
+    let head = String::from_utf8_lossy(&head.stdout).trim().to_string();
+    let receipts = Store::new(st.state_dir.clone()).load_receipts();
+    let recovered = receipts
+        .iter()
+        .find(|r| r.outcome == "recovered")
+        .unwrap_or_else(|| panic!("recover writes a recovered receipt: {receipts:?}"));
+    assert_eq!(recovered.receipt_version, 1);
+    assert_eq!(
+        recovered.af_version.as_deref(),
+        Some(agentflow::version::current().as_str())
+    );
+    assert_eq!(
+        recovered.commit.as_deref(),
+        Some(head.as_str()),
+        "the recovered receipt names the merge commit it performed"
+    );
+    let gate = recovered.gate.as_ref().expect("the gate re-ran: proof set");
+    assert_eq!(gate.exit_code, Some(0));
+    assert_eq!(gate.bytes, 0);
+    assert_eq!(
+        gate.sha256,
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
     );
 }
 
@@ -1821,6 +2100,11 @@ fn recover_writes_a_recovered_receipt() {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         })
         .unwrap();
 
@@ -2301,6 +2585,11 @@ fn cost_prints_per_worker_trust_section() {
                 cost_micros: None,
                 contracts: None,
                 failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             })
             .unwrap();
     }
@@ -2433,11 +2722,28 @@ fn config_worker_schema_loads_enabled_workers() {
 // spec: config/environment-overrides#legacy-tf-names-still-apply-with-a-warning
 #[test]
 fn settings_from_env_honors_af_overrides_and_defaults() {
-    // Mutates process-global env; every other test in this binary spawns
-    // `af` with explicit .env() overrides (or never reads these vars), so
-    // the window is safe. Both prefixes are cleared again before the default
-    // arm, and the legacy names are cleared too so a host export cannot leak
-    // in through the fallback.
+    // Mutates process-global env under ENV_LOCK: every set key is restored to
+    // its previous value on drop, so a parallel test (or its spawned `af`
+    // child) never sees a foreign AF_*/TF_* value mid-flight (campaign
+    // af-evidence). Both prefixes are cleared before the default arm, and the
+    // legacy names are cleared too so a host export cannot leak in through
+    // the fallback.
+    let _env = EnvGuard::hold(&[
+        "AF_REPO_DIR",
+        "AF_STATE_DIR",
+        "AF_MAX_PARALLEL",
+        "AF_BRANCH_PREFIX",
+        "AF_POLL",
+        "AF_GATE_ENV",
+        "AF_MAX_WALL_CLOCK_S",
+        "AF_MAX_TOKENS",
+        "TF_REPO_DIR",
+        "TF_STATE_DIR",
+        "TF_MAX_PARALLEL",
+        "TF_BRANCH_PREFIX",
+        "TF_POLL",
+        "TF_GATE_ENV",
+    ]);
     for k in [
         "AF_REPO_DIR",
         "AF_STATE_DIR",
@@ -2496,25 +2802,7 @@ fn settings_from_env_honors_af_overrides_and_defaults() {
     std::env::set_var("AF_POLL", "8");
     let st = Settings::from_env();
     assert_eq!(st.poll_secs, 8, "AF_POLL takes precedence over TF_POLL");
-
-    for k in [
-        "AF_REPO_DIR",
-        "AF_STATE_DIR",
-        "AF_MAX_PARALLEL",
-        "AF_BRANCH_PREFIX",
-        "AF_POLL",
-        "AF_GATE_ENV",
-        "AF_MAX_WALL_CLOCK_S",
-        "AF_MAX_TOKENS",
-        "TF_REPO_DIR",
-        "TF_STATE_DIR",
-        "TF_MAX_PARALLEL",
-        "TF_BRANCH_PREFIX",
-        "TF_POLL",
-        "TF_GATE_ENV",
-    ] {
-        std::env::remove_var(k);
-    }
+    // EnvGuard restores every key above; no trailing removal loop.
 }
 
 // spec: config/environment-overrides#legacy-tf-names-still-apply-with-a-warning
@@ -3231,12 +3519,22 @@ fn cost_report_names_infra_drift_and_recovered_and_interrupted() {
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     };
     // One infra-classified failure: the footnote names the worker and error.
     store
         .append_receipt(&Receipt {
             outcome: "failed".into(),
             failure_class: Some("infra".into()),
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
             error: Some("provider transport dropped".into()),
             worker: "w1".into(),
             ..base("failed")

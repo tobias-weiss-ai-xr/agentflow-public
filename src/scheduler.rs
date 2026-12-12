@@ -287,6 +287,7 @@ mod tests {
                         hint: None,
                         hint_budget: None,
                         cascade_top: false,
+                        base_branch: None,
                     },
                 )
             })
@@ -567,6 +568,7 @@ mod tests {
                         hint: None,
                         hint_budget: None,
                         cascade_top: false,
+                        base_branch: None,
                     },
                 );
             }

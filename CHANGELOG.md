@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-12
+
 ### Added
 
 - **run-hygiene behaviors** keep campaigns healthy across failures and
@@ -34,8 +36,68 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     attempt gets exactly one rebase-onto-target-head + gate re-run before
     the attempt is judged failed; success retries the merge, and the
     receipt journals a `merge_retry` phase.
+- **Evidence export** makes the ledger attributable and consumable —
+  receipt provenance, stable JSON Lines export, per-task evidence pack:
+  - **Receipt provenance**: every receipt written from now on carries
+    `receipt_version` (1; legacy receipts load unchanged as 0),
+    `af_version` (exactly what `af --version` prints), `base_commit` (the
+    merge-target commit the attempt branch was cut from, taken before the
+    merge), `commit` (the merge commit `worktree::merge` now returns) and
+    `gate` (`exit_code` plus the lowercase-hex `sha256` and byte length of
+    the gate's combined output — the stream whose tail a failed receipt's
+    `error` carries). All fields are optional with serde defaults, so
+    ledger arithmetic and the `af cost` text report are byte-identical.
+  - **`af cost --export PATH`**: writes the receipts the `--task`,
+    `--last` and `--since` filters select as schema-v1 JSON Lines — one
+    complete JSON object per receipt, pinned key order, deterministic —
+    to `PATH` (replaced atomically); `-` writes the records to standard
+    output and the summary line to stderr. Torn receipts print the same
+    `warning:` line as the text report and never block the export.
+  - **`af evidence --task ID [--out PATH]`**: emits exactly one JSON
+    document — the task's declaration, its receipts as schema-v1 records,
+    the decision- and director-journal records naming it, and the git
+    facts of its merge (`base_commit`, `commit` and the `git diff --stat`
+    between them). A missing or unreadable source degrades to an empty
+    part of the pack, never to an error; an unknown id exits non-zero
+    naming it, and `--out` replaces the file atomically.
 
 ### Fixed
+
+- **Merge target pinned per attempt (#5)**: a `repos.json` entry may pin a
+  base branch (`{"path": "/abs/repo", "branch": "main"}`); the string form
+  still pins nothing. An attempt is cut from and merged onto that branch
+  only — the checkout's ambient HEAD no longer decides where work lands.
+  An unpinned repository records the branch it observed at worktree
+  creation and refuses to merge once the checkout has moved off it. The
+  dispatch pre-flight parks a pinned task whose checkout is on another
+  branch (`waiting: merge target on branch …`, no attempt spent) and
+  resumes by itself once the checkout is back; the pin survives a restart.
+- **A blocked merge parks the attempt instead of spending it (#5)**: when
+  a gate-passing attempt cannot be merged for any reason other than a
+  content conflict — dirty target, checkout on another branch, git
+  refusing to overwrite untracked files, a hook refusal — the attempt is
+  parked in phase `merge_blocked` with no receipt and no attempt spent;
+  git's own message is in `last_error` and on the board. The loop retries
+  only the merge (no agent, no gate) no earlier than `retry_delay_s`, and
+  a restart resumes merge-only.
+- **An already-satisfied base is done, not failed (#2, #1)**: a non-verify
+  attempt that produced no change runs the acceptance gate in the
+  untouched worktree — pass → `done` (never merged), fail → the attempt is
+  spent. Before every dispatch the task's branch tip is compared with the
+  base: a tip that is an ancestor of the base, or a task whose merge commit
+  is already in the base, is `done` without an agent (heals a crash between
+  merge and `done`); a branch with unlanded commits still dispatches.
+- **A declined reuse names the gate's evidence (#6)**: when the
+  pre-dispatch reuse gate rejects an archived branch, the run-log line
+  reads `↺ <id> archived branch <branch> rejected: gate failed (exit
+  <code>): <tail>` — the same bounded tail a failed attempt stores — and
+  the task's `last_error` starts with `reuse rejected <branch>: gate exit
+  <code>: <tail>`, so the next agent's prompt carries the reason too. A
+  scope decline names the path; a silent gate is named as `no output`.
+- **`af status` prints no validation warnings about its own synthetic
+  display config (#4)**: the board renders exactly what the state dir
+  records — no per-task "no acceptance gate" and no `_status` cost-basis
+  warnings.
 
 - **`scripts/dist` builds no longer ship stale binaries**: `build-x64.sh` /
   `build-arm64.sh` build from the local checkout (`git archive HEAD`), run

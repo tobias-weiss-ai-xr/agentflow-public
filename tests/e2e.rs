@@ -886,6 +886,9 @@ fn multi_repo_campaign_merges_into_each_repo() {
     .unwrap();
     let cfg = config::Config {
         repos: agentflow::config::load_repos(&config_dir.join("repos.json")).unwrap(),
+        repo_branches: agentflow::config::parse_repos(&config_dir.join("repos.json"))
+            .unwrap()
+            .branches,
         ..cfg
     };
     assert_eq!(run::run_loop(&cfg, &f.st, &RunOptions::default()), 0);
@@ -1073,6 +1076,9 @@ fn task_on_broken_repo_fails_cleanly() {
     .unwrap();
     let cfg = config::Config {
         repos: agentflow::config::load_repos(&config_dir.join("repos.json")).unwrap(),
+        repo_branches: agentflow::config::parse_repos(&config_dir.join("repos.json"))
+            .unwrap()
+            .branches,
         ..cfg
     };
     assert_eq!(run::run_loop(&cfg, &f.st, &RunOptions::default()), 2);
@@ -1082,6 +1088,105 @@ fn task_on_broken_repo_fails_cleanly() {
     assert!(
         err.contains("not a git repository"),
         "reason surfaced: {err}"
+    );
+}
+
+/// Same situation, PINNED: a repository whose object entry pins a branch but
+/// whose path is not a git repo is NOT parked by the pre-flight (an
+/// unreadable branch is the attempt's own error) — the attempt dispatches
+/// and fails cleanly through the worktree error path, naming the repository.
+// spec: lifecycle/dispatch-waits-for-a-clean-merge-target#an-unreadable-target-is-the-attempt-s-error-not-a-park
+#[test]
+fn a_pinned_task_on_a_broken_repo_is_dispatched_not_parked() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"x","repo":"broken","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(1),
+    );
+    // "broken" exists but was never git-inited; the object entry pins a
+    // branch the repo cannot even have.
+    std::fs::create_dir_all(f.dir.join("broken")).unwrap();
+    let config_dir = f.dir.join("config");
+    let bp = f.dir.join("broken").to_string_lossy().replace('\\', "/");
+    std::fs::write(
+        config_dir.join("repos.json"),
+        format!(r#"{{"repos": {{"broken": {{"path": "{bp}", "branch": "main"}}}}}}"#),
+    )
+    .unwrap();
+    let cfg = config::load(
+        &config_dir.join("tasks.json"),
+        &config_dir.join("workers.json"),
+    )
+    .unwrap();
+    let cfg = config::Config {
+        repos: agentflow::config::load_repos(&config_dir.join("repos.json")).unwrap(),
+        repo_branches: agentflow::config::parse_repos(&config_dir.join("repos.json"))
+            .unwrap()
+            .branches,
+        ..cfg
+    };
+    assert_eq!(run::run_loop(&cfg, &f.st, &RunOptions::default()), 2);
+    let st = Store::new(f.st.state_dir.clone()).load();
+    assert_eq!(st["A"].state, TaskState::Failed);
+    assert_eq!(st["A"].attempts, 1, "the attempt was spent, not parked");
+    let err = st["A"].last_error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("not a git repository") && err.contains("broken"),
+        "reason names the repository: {err}"
+    );
+}
+
+/// A pinned branch that does not exist in the repository fails the attempt
+/// through the worktree error path, naming the repository AND the branch —
+/// the operator's typo surfaces on the first dispatch, not after an agent
+/// ran.
+// spec: worktree/merge-target-is-pinned-per-attempt
+// spec: config/optional-repos-json-defines-named-repositories
+#[test]
+fn a_pinned_branch_that_does_not_exist_fails_the_attempt_naming_both() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"x","repo":"site","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(1),
+    );
+    // The `site` repo exists on `main`, but repos.json pins `nope`.
+    let site = f.dir.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    git(&site, &["init", "-b", "main"]);
+    git(&site, &["commit", "--allow-empty", "-m", "init"]);
+    let config_dir = f.dir.join("config");
+    std::fs::write(
+        config_dir.join("repos.json"),
+        format!(
+            r#"{{"repos": {{"site": {{"path": "{}", "branch": "nope"}}}}}}"#,
+            site.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    let repos = config::parse_repos(&config_dir.join("repos.json")).unwrap();
+    let cfg = config::Config {
+        repos: repos.paths,
+        repo_branches: repos.branches,
+        ..f.cfg
+    };
+    assert_eq!(run::run_loop(&cfg, &f.st, &RunOptions::default()), 2);
+    let st = Store::new(f.st.state_dir.clone()).load();
+    assert_eq!(st["A"].state, TaskState::Failed);
+    assert_eq!(st["A"].attempts, 1, "the worktree error spends the attempt");
+    let err = st["A"].last_error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("worktree add failed") && err.contains("nope") && err.contains("site"),
+        "the failure names the repository and the missing branch: {err}"
     );
 }
 
@@ -1271,6 +1376,9 @@ fn self_heal_removes_stale_worktrees_across_repos() {
     .unwrap();
     let cfg = config::Config {
         repos: agentflow::config::load_repos(&config_dir.join("repos.json")).unwrap(),
+        repo_branches: agentflow::config::parse_repos(&config_dir.join("repos.json"))
+            .unwrap()
+            .branches,
         ..cfg
     };
 
@@ -2002,12 +2110,14 @@ fn a_merge_conflict_keeps_the_agents_work_on_an_archived_branch() {
 }
 
 /// The FALSE GREEN this round exists to kill: an agent that exits 0 while
-/// producing no change at all must NOT be reported as merged. Before the
-/// fix, the gate passed in a worktree the merge did not carry (the branch
-/// tip IS the base, so `git merge --no-ff` answered "Already up to date")
-/// and the task was recorded Done with nothing in the base.
+/// producing no change at all must NOT be reported as merged. With zero
+/// commits ahead the gate — not the commit count — decides: the gate runs in
+/// the untouched worktree (byte-identical to the base), and when it PASSES
+/// the base already satisfies the goal, so the task is `done` with a
+/// `verified` receipt (`commit: None`, gate proof) and NO merge — the base
+/// gains no commit and the empty attempt branch is cleaned up.
 // spec: lifecycle/an-attempt-that-produces-no-change-is-not-merged
-// spec: lifecycle/an-attempt-that-produces-no-change-is-not-merged#zero-commit-attempt-fails-never-merged
+// spec: lifecycle/an-attempt-that-produces-no-change-is-not-merged#zero-commit-attempt-whose-gate-passes-is-done-never-merged
 // spec: worktree/the-attempt-s-work-is-committed-before-it-is-merged#a-no-op-merge-is-not-reported
 #[test]
 fn an_attempt_that_produces_no_change_never_reports_merged() {
@@ -2035,31 +2145,38 @@ fn an_attempt_that_produces_no_change_never_reports_merged() {
     let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
 
     let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
-    assert_eq!(code, 2, "a no-change attempt must fail the run");
+    assert_eq!(
+        code, 0,
+        "a no-change attempt whose gate passes means the base already satisfied the goal"
+    );
 
     let st = Store::new(f.st.state_dir.clone()).load();
-    assert_ne!(st["A"].state, TaskState::Done, "must not reach done");
-    assert_eq!(st["A"].state, TaskState::Failed);
-    let err = st["A"].last_error.clone().unwrap_or_default();
-    assert!(
-        err.contains("produced no change") && err.contains("0 commits ahead"),
-        "reason names the zero-commit condition: {err}"
-    );
+    assert_eq!(st["A"].state, TaskState::Done, "gate passed: done");
+    assert!(st["A"].last_error.is_none(), "done without an error");
 
-    // The receipt is the routing substrate and must not claim a merge.
+    // The receipt is the routing substrate: `verified`, never `merged`,
+    // with `commit: null` (nothing was merged) and the gate proof.
     let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
-    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
     assert_eq!(
-        receipts[0].outcome, "failed",
+        receipts[0].outcome, "verified",
         "no-change attempt must not report merged: {receipts:?}"
     );
-    assert!(receipts[0]
-        .error
-        .as_deref()
-        .unwrap_or("")
-        .contains("0 commits ahead"));
+    assert!(
+        receipts[0].commit.is_none(),
+        "nothing was merged, so the receipt names no merge commit: {receipts:?}"
+    );
+    let proof = receipts[0]
+        .gate
+        .as_ref()
+        .expect("gate proof on the receipt");
+    assert_eq!(
+        proof.exit_code,
+        Some(0),
+        "the passing gate's proof: {proof:?}"
+    );
 
-    // The base is untouched: no new commit.
+    // The base is untouched: no new commit (the pass was the BASE's gate).
     let after = std::process::Command::new("git")
         .args(["rev-list", "--count", "main"])
         .current_dir(&f.repo)
@@ -2071,8 +2188,215 @@ fn an_attempt_that_produces_no_change_never_reports_merged() {
         "base must gain no commit from a no-change attempt"
     );
 
+    // The empty attempt branch and its worktree are cleaned up.
+    let branch = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "refs/heads/tf/A"])
+        .current_dir(&f.repo)
+        .output()
+        .expect("git runs");
+    assert!(
+        !branch.status.success(),
+        "zero-commit attempt branch must be cleaned up"
+    );
+    assert!(
+        !f.st.worktree_root.join("A").exists(),
+        "zero-commit attempt worktree must be cleaned up"
+    );
+
+    // The attempt log states that the base already satisfies the gate.
+    let log = std::fs::read_to_string(f.st.state_dir.join("logs").join("A.log"))
+        .expect("attempt log exists");
+    assert!(
+        log.contains("-- agent produced no change: 0 commits ahead of main after"),
+        "log names the zero-commit condition: {log}"
+    );
+    assert!(
+        log.contains("-- agent produced no change: gate passes on main — already satisfied"),
+        "log states the base already satisfies the gate: {log}"
+    );
+
     std::env::remove_var("FAKE_AGENT_TOUCH");
     std::env::remove_var("FAKE_AGENT_OUT");
+}
+
+/// The gate-fails twin: a zero-commit attempt whose gate does NOT pass fails
+/// exactly like an ordinary gate failure — the task does not reach done and
+/// the reason carries BOTH the zero-commit condition and the gate's failure.
+// spec: lifecycle/an-attempt-that-produces-no-change-is-not-merged#zero-commit-attempt-fails-never-merged
+#[test]
+fn zero_commit_attempt_with_failing_gate_fails_never_merged() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_NO_COMMIT");
+    // No git change again (byte-identical rewrite of the seeded file), but
+    // this gate wants a file that does not exist — it fails on the base.
+    std::env::set_var("FAKE_AGENT_TOUCH", "README.md");
+    std::env::set_var("FAKE_AGENT_OUT", "# scratch");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"no change, gate fails","scope":["README.md"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(1),
+    );
+    let before = std::process::Command::new("git")
+        .args(["rev-list", "--count", "main"])
+        .current_dir(&f.repo)
+        .output()
+        .expect("git runs");
+    let before = String::from_utf8_lossy(&before.stdout).trim().to_string();
+
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(
+        code, 2,
+        "a zero-commit attempt whose gate fails must fail the run"
+    );
+
+    let st = Store::new(f.st.state_dir.clone()).load();
+    assert_eq!(st["A"].state, TaskState::Failed, "must not reach done");
+    let err = st["A"].last_error.clone().unwrap_or_default();
+    assert!(
+        err.contains("agent produced no change: 0 commits ahead of main"),
+        "reason keeps the zero-commit prefix: {err}"
+    );
+    assert!(
+        err.contains("acceptance gate failed (exit"),
+        "reason carries the gate's failure tail: {err}"
+    );
+
+    // The receipt reports the failed attempt — never a merge.
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    assert_eq!(receipts.len(), 1);
+    assert_eq!(receipts[0].outcome, "failed", "{receipts:?}");
+    assert!(receipts[0].commit.is_none());
+    // The failing gate's proof rides the receipt too.
+    let proof = receipts[0]
+        .gate
+        .as_ref()
+        .expect("gate proof on the receipt");
+    assert_eq!(proof.exit_code, Some(1), "{proof:?}");
+
+    // The base is untouched: no new commit, the gate failure merged nothing.
+    let after = std::process::Command::new("git")
+        .args(["rev-list", "--count", "main"])
+        .current_dir(&f.repo)
+        .output()
+        .expect("git runs");
+    assert_eq!(String::from_utf8_lossy(&after.stdout).trim(), before);
+
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    std::env::remove_var("FAKE_AGENT_OUT");
+}
+
+/// A task whose attempt branch is ALREADY landed — the branch tip is an
+/// ancestor of the base — is done without an agent, gate, receipt or spent
+/// attempt: the stale attempt branch and worktree are removed and the agent
+/// is never re-run (armed FAKE_AGENT_EXIT=7 would fail any accidental
+/// dispatch). The merge here is a plain manual one (NOT an `af: A —`
+/// commit), so only the branch-tip-ancestor condition can fire.
+// spec: lifecycle/a-task-already-landed-on-the-base-is-done-without-an-agent#a-landed-branch-is-not-re-dispatched
+#[test]
+fn a_landed_branch_is_not_redispatched() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    // Any accidental agent dispatch must be observable: the stub exits 7.
+    std::env::set_var("FAKE_AGENT_EXIT", "7");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"already landed","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(3),
+    );
+    // The attempt's work is already IN the base: seed the attempt branch and
+    // merge it into main, leaving the branch behind. The merge is a plain
+    // manual one (NOT an `af: A —` commit), so ONLY the branch-tip-ancestor
+    // condition can fire. No stale worktree is seeded on purpose: a worktree
+    // dir present at startup is dead-run residue and the startup heal
+    // (`worktree::heal`) removes it together with the branch before any
+    // dispatch can look at it.
+    git(&f.repo, &["checkout", "-b", "tf/A"]);
+    std::fs::write(f.repo.join("DONE.txt"), "landed work\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "landed attempt work"]);
+    git(&f.repo, &["checkout", "main"]);
+    git(
+        &f.repo,
+        &[
+            "merge",
+            "--no-ff",
+            "tf/A",
+            "-m",
+            "manual merge of landed work",
+        ],
+    );
+
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(code, 0, "a landed task is done without an agent");
+
+    let st = Store::new(f.st.state_dir.clone()).load();
+    assert_eq!(st["A"].state, TaskState::Done);
+    assert!(st["A"].last_error.is_none());
+    assert_eq!(st["A"].attempts, 0, "no attempt was spent");
+    assert!(
+        Store::new(f.st.state_dir.clone())
+            .load_receipts()
+            .is_empty(),
+        "no receipt — no agent, no gate ran"
+    );
+    // The stale attempt branch is removed (no worktree existed; the check's
+    // worktree removal is best-effort on the same path).
+    let branch = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "--quiet", "refs/heads/tf/A"])
+        .current_dir(&f.repo)
+        .output()
+        .expect("git runs");
+    assert!(
+        !branch.status.success(),
+        "landed attempt branch must be removed"
+    );
+
+    std::env::remove_var("FAKE_AGENT_EXIT");
+}
+
+/// A branch with commits that are NOT on the base is not "landed": the task
+/// dispatches normally and its committed work reaches the base through that
+/// dispatch (the durable branch attaches and is gated + merged, as always).
+// spec: lifecycle/a-task-already-landed-on-the-base-is-done-without-an-agent#a-branch-with-unlanded-commits-still-dispatches
+#[test]
+fn a_branch_with_unlanded_commits_still_dispatches() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"unlanded","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(1),
+    );
+    // One commit on the attempt branch that the base does NOT contain.
+    git(&f.repo, &["checkout", "-b", "tf/A"]);
+    std::fs::write(f.repo.join("DONE.txt"), "unlanded work\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "unlanded attempt work"]);
+    git(&f.repo, &["checkout", "main"]);
+    assert!(!f.repo.join("DONE.txt").exists());
+
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(code, 0, "unlanded commits dispatch normally and still land");
+
+    let st = Store::new(f.st.state_dir.clone()).load();
+    assert_eq!(st["A"].state, TaskState::Done);
+    // The dispatch really ran: exactly one attempt receipt.
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    assert_eq!(receipts.len(), 1, "{receipts:?}");
+    assert_eq!(receipts[0].outcome, "merged");
+    // The unlanded work reached the base through that dispatch.
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("DONE.txt")).unwrap(),
+        "unlanded work\n"
+    );
 }
 
 /// DURABLE FIRST: an agent that exits 0 leaving its edit UNCOMMITTED must
@@ -2565,10 +2889,24 @@ fn reuse_writes_a_recovered_receipt() {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         })
         .unwrap();
 
     assert_eq!(run::run_loop(&f.cfg, &f.st, &RunOptions::default()), 0);
+    let merged_head = {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "main"])
+            .current_dir(&f.repo)
+            .output()
+            .expect("git must be available");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
 
     let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
     let recovered = receipts
@@ -2581,10 +2919,323 @@ fn reuse_writes_a_recovered_receipt() {
     assert_eq!(recovered.model, "gpt-4o");
     assert_eq!(recovered.wall_clock_s, 0.0, "no agent ran");
     assert!(!recovered.counts_as_verdict());
+    // Provenance: the recovery records the merge it performed (the commit
+    // now heading main) and the proof of the gate it re-ran (silent pass →
+    // exit 0, digest of the empty output).
+    assert_eq!(recovered.receipt_version, 1);
+    assert_eq!(
+        recovered.af_version.as_deref(),
+        Some(agentflow::version::current().as_str())
+    );
+    assert_eq!(
+        recovered.commit.as_deref(),
+        Some(merged_head.as_str()),
+        "the recovered receipt names the merge commit it performed"
+    );
+    let gate = recovered
+        .gate
+        .as_ref()
+        .expect("reuse re-ran the gate, so the proof is set");
+    assert_eq!(gate.exit_code, Some(0));
+    assert_eq!(gate.bytes, 0);
+    assert_eq!(
+        gate.sha256, "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        "the silent gate's proof digests its empty combined output"
+    );
     // The agent was NEVER invoked (reuse reached no spawn marker).
     let log =
         std::fs::read_to_string(f.st.state_dir.join("logs").join("A.log")).unwrap_or_default();
     assert_eq!(log.matches("-- agent --").count(), 0, "no agent: {log}");
+}
+
+// ---------------------------------------------------------------------------
+// GitHub #6 — a declined pre-dispatch reuse names the gate's evidence
+// (requirement "A declined reuse names the gate's evidence"). One test per
+// scenario, next to the reuse tests above.
+// ---------------------------------------------------------------------------
+
+/// An acceptance gate that fails with a NAMED test while DONE.txt holds the
+/// wrong content, and passes once the stub agent's summary lands. POSIX sh —
+/// the gate runner's shell on every platform af supports (gate::shell).
+fn gate_cmd_named_test() -> &'static str {
+    "grep -q 'task complete' DONE.txt || { echo 'FAIL test_done_says_task_complete'; exit 1; }"
+}
+
+/// The decline line's tail for that gate: the gate's bounded output.
+const NAMED_TEST_TAIL: &str = "FAIL test_done_says_task_complete";
+
+/// Spawn the REAL `af` binary against the fixture and return (exit code,
+/// combined output) — the same env-var layering as tests/cli.rs. The run log
+/// is the loop's stdout, so this is the only way a test can read the decline
+/// line; an in-process `run_loop` cannot capture its own `println!`s.
+fn run_af_binary(f: &Fixture, args: &[&str]) -> (i32, String) {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_af"));
+    cmd.args(args);
+    // Hermetic child: scrub every inherited AF_*/TF_* variable first, then
+    // layer this fixture's config on top (the fixture's absolute paths win).
+    for (k, _) in std::env::vars() {
+        if k.starts_with("AF_") || k.starts_with("TF_") {
+            cmd.env_remove(&k);
+        }
+    }
+    cmd.env("AF_TASKS_JSON", &f.st.tasks_file)
+        .env("AF_WORKERS_JSON", &f.st.workers_file)
+        .env("AF_STATE_DIR", &f.st.state_dir)
+        .env("AF_REPO_DIR", &f.st.repo_dir)
+        .env("AF_WORKTREE_ROOT", &f.st.worktree_root);
+    let out = cmd.output().expect("spawn af");
+    (
+        out.status.code().unwrap_or(-1),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+/// The `reuse rejected <branch>: ...` line a gate decline records, as the
+/// dispatched agent receives it: read out of the attempt prompt (the prompt
+/// is rendered from the PERSISTED status, so finding the line there proves
+/// the verdict was persisted before the agent was dispatched).
+fn decline_line_in_prompt(state_dir: &Path, id: &str) -> String {
+    let prompt = std::fs::read_to_string(state_dir.join("prompts").join(format!("{id}.md")))
+        .expect("dispatched prompt exists");
+    prompt
+        .lines()
+        .find(|l| l.starts_with("reuse rejected "))
+        .unwrap_or_else(|| panic!("decline line in prompt:\n{prompt}"))
+        .to_string()
+}
+
+/// GitHub #6, scenario "a gate decline prints the failing test": a
+/// pre-dispatch reuse that re-gates an archived branch and loses names the
+/// gate's evidence in the run log — the branch, the exit status and the
+/// failing test — exactly once per candidate archive, and the recorded
+/// `last_error` starts with `reuse rejected <branch>:`. The archived branch
+/// stays, no attempt is spent by the decline, and no receipt is written for
+/// it. Runs the real binary because the run log is the loop's stdout.
+// spec: lifecycle/a-declined-reuse-names-the-gate-s-evidence#a-gate-decline-prints-the-failing-test
+#[test]
+fn a_gate_decline_prints_the_failing_test() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    std::env::remove_var("FAKE_AGENT_OUT");
+    std::env::remove_var("AF_NO_REUSE");
+    std::env::remove_var("TF_NO_REUSE");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"decline me","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd_named_test()
+        ),
+        &worker_json(1),
+    );
+    // The archive is IN scope but its DONE.txt holds the wrong content, so
+    // the re-run gate fails naming the test that failed.
+    seed_archived_branch(&f.repo, "A", 1791259017, "DONE.txt", "wrong content\n");
+
+    let (code, out) = run_af_binary(&f, &["run"]);
+
+    // The fresh agent satisfies the goal, so the run itself is green.
+    assert_eq!(code, 0, "the dispatched agent lands the work: {out}");
+    // THE line: branch + gate exit status + failing test, exactly once.
+    let expected = format!(
+        "archived branch tf/A-rejected-1791259017 rejected: gate failed (exit 1): {NAMED_TEST_TAIL}"
+    );
+    assert_eq!(
+        out.matches(expected.as_str()).count(),
+        1,
+        "one evidence-bearing decline per candidate archive: {out}"
+    );
+    assert!(
+        !out.contains("rejected: gate failed; dispatching agent"),
+        "the decline names evidence, not a bare category: {out}"
+    );
+    // The decline spent no attempt: the agent dispatches as attempt 1.
+    assert!(
+        out.contains("A dispatch on w1 (gpt-4o) [attempt 1]"),
+        "decline spent no attempt: {out}"
+    );
+    // The declined archive stays for a later recover/clean; the recovery
+    // ledger gains nothing (nothing was merged by the decline).
+    assert_eq!(
+        archived_refs(&f.repo).len(),
+        1,
+        "declined archive left in place: {:?}",
+        archived_refs(&f.repo)
+    );
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    assert_eq!(
+        receipts.len(),
+        1,
+        "no receipt for the decline: {receipts:?}"
+    );
+    assert_eq!(receipts[0].outcome, "merged", "{receipts:?}");
+    // The recorded verdict: `last_error` starts with the decline prefix and
+    // carries the same evidence the log line named (read through the
+    // dispatched agent's prompt, which renders the persisted status).
+    let declined = decline_line_in_prompt(&f.st.state_dir, "A");
+    assert!(
+        declined.starts_with("reuse rejected tf/A-rejected-1791259017:"),
+        "decline prefix: {declined}"
+    );
+    assert!(
+        declined.contains("gate exit 1: ") && declined.contains(NAMED_TEST_TAIL),
+        "decline names the gate's evidence: {declined}"
+    );
+}
+
+/// GitHub #6, scenario "the dispatched agent sees why the archive was
+/// declined": the decline recorded in the READY task's `last_error` flows
+/// into the dispatched prompt's previous-error section — and the prefix is
+/// distinguishable from an attempt's own gate-failure line, so it never
+/// contains the phrase that triggers the fresh-attempt fallback.
+// spec: lifecycle/a-declined-reuse-names-the-gate-s-evidence#the-dispatched-agent-sees-why-the-archive-was-declined
+#[test]
+fn the_dispatched_agent_sees_why_the_archive_was_declined() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    std::env::remove_var("FAKE_AGENT_OUT");
+    std::env::remove_var("AF_NO_REUSE");
+    std::env::remove_var("TF_NO_REUSE");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"decline me","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd_named_test()
+        ),
+        &worker_json(1),
+    );
+    seed_archived_branch(&f.repo, "A", 1791259017, "DONE.txt", "wrong content\n");
+
+    assert_eq!(run::run_loop(&f.cfg, &f.st, &RunOptions::default()), 0);
+
+    let declined = decline_line_in_prompt(&f.st.state_dir, "A");
+    assert_eq!(
+        declined,
+        format!("reuse rejected tf/A-rejected-1791259017: gate exit 1: {NAMED_TEST_TAIL}"),
+        "the previous-error section carries the decline verdict verbatim"
+    );
+    // The prefix is distinguishable from an attempt's own gate-failure line:
+    // it must NOT contain the phrase the gate-failure fallback matches.
+    assert!(
+        !declined.contains("acceptance gate failed"),
+        "a decline never triggers the fresh-attempt fallback: {declined}"
+    );
+    // The decline spent no attempt and wrote no receipt of its own: the run
+    // is one agent attempt that merged, and the archive is still on disk.
+    let st = Store::new(f.st.state_dir.clone()).load();
+    assert_eq!(st["A"].state, TaskState::Done);
+    assert_eq!(st["A"].attempts, 1, "the decline spent no attempt");
+    let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
+    assert_eq!(
+        receipts.len(),
+        1,
+        "no receipt for the decline: {receipts:?}"
+    );
+    assert_eq!(receipts[0].outcome, "merged", "{receipts:?}");
+    assert_eq!(
+        archived_refs(&f.repo).len(),
+        1,
+        "declined archive left in place: {:?}",
+        archived_refs(&f.repo)
+    );
+}
+
+/// GitHub #6, scenario "a scope decline still names the paths": an archive
+/// that changes a path outside the task's CURRENT scope is declined with
+/// that path in the run-log line, and the decline spends no attempt.
+// spec: lifecycle/a-declined-reuse-names-the-gate-s-evidence#a-scope-decline-still-names-the-paths
+#[test]
+fn a_scope_decline_still_names_the_paths() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    std::env::remove_var("FAKE_AGENT_OUT");
+    std::env::remove_var("AF_NO_REUSE");
+    std::env::remove_var("TF_NO_REUSE");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"widen me","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(1),
+    );
+    // The archive changes OUT.txt, which the task's CURRENT scope forbids.
+    seed_archived_branch(&f.repo, "A", 1791259018, "OUT.txt", "foreign change\n");
+
+    let (code, out) = run_af_binary(&f, &["run"]);
+
+    assert_eq!(code, 0, "the dispatched agent lands in-scope work: {out}");
+    // The scope decline names the offending path, exactly once.
+    let expected =
+        "archived branch tf/A-rejected-1791259018 rejected: out of scope: OUT.txt".to_string();
+    assert_eq!(
+        out.matches(expected.as_str()).count(),
+        1,
+        "scope decline names the path: {out}"
+    );
+    // The decline spent no attempt: the agent dispatches as attempt 1.
+    assert!(
+        out.contains("A dispatch on w1 (gpt-4o) [attempt 1]"),
+        "decline spent no attempt: {out}"
+    );
+    // Nothing from the archive was merged, and the archive stays.
+    assert!(
+        !f.repo.join("OUT.txt").exists(),
+        "out-of-scope change not merged"
+    );
+    assert_eq!(
+        archived_refs(&f.repo).len(),
+        1,
+        "declined archive left in place: {:?}",
+        archived_refs(&f.repo)
+    );
+}
+
+/// The silent-gate twin (required behaviour): a gate that produces NO output
+/// gives the attempt path's `(gate produced no output; exit <code>)` body,
+/// and a gate that dies without an exit status (a timeout kill) renders the
+/// status as `-` — in the log line and in `last_error` alike.
+#[test]
+fn a_silent_gate_decline_names_the_no_output_marker() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    std::env::remove_var("FAKE_AGENT_OUT");
+    std::env::remove_var("AF_NO_REUSE");
+    std::env::remove_var("TF_NO_REUSE");
+    // A 1s accept timeout so the gate's `sleep 5` dies without output and
+    // without an exit status; once the agent's work lands, the gate passes
+    // without sleeping.
+    let agent_escaped = AGENT.replace('\\', "\\\\");
+    let workers = format!(
+        r#"{{ "defaults": {{ "max_attempts": 1, "accept_timeout_s": 1 }},
+            "workers": [ {{ "name": "w1", "provider": "openai", "model": "gpt-4o",
+                            "enabled": true, "cli": "{agent_escaped}" }} ] }}"#
+    );
+    let f = fixture(
+        r#"{ "tasks": [ { "id": "A", "title": "slow gate", "scope": ["DONE.txt"],
+            "accept": "grep -q 'task complete' DONE.txt || sleep 5" } ] }"#,
+        &workers,
+    );
+    seed_archived_branch(&f.repo, "A", 1791259019, "DONE.txt", "wrong content\n");
+
+    let (code, out) = run_af_binary(&f, &["run"]);
+
+    assert_eq!(code, 0, "the agent's work passes the fast gate: {out}");
+    let expected = "archived branch tf/A-rejected-1791259019 rejected: gate failed (exit -): (gate produced no output; exit -)";
+    assert_eq!(
+        out.matches(expected).count(),
+        1,
+        "silent gate decline names the no-output marker with exit -: {out}"
+    );
+    assert_eq!(
+        decline_line_in_prompt(&f.st.state_dir, "A"),
+        "reuse rejected tf/A-rejected-1791259019: gate exit -: (gate produced no output; exit -)",
+        "last_error carries the marker body and the `-` status"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -3050,4 +3701,658 @@ fn max_in_flight_two_runs_two_attempts_on_one_worker() {
     );
     assert_eq!(final_state["A"].state, TaskState::Done);
     assert_eq!(final_state["B"].state, TaskState::Done);
+}
+
+// ---------------------------------------------------------------------------
+// Pinned merge target (spec: worktree/merge-target-is-pinned-per-attempt,
+// lifecycle/dispatch-waits-for-a-clean-merge-target, worktree/merge-
+// serialization#a-checkout-on-another-branch-never-receives-the-merge).
+// ---------------------------------------------------------------------------
+
+/// A scratch second repo `site` registered in repos.json as an OBJECT entry
+/// pinning branch `main`, while its checkout sits on `feature/x` (which
+/// carries a marker file `main` does not have — so a worktree wrongly cut
+/// from the checkout's branch would drag that marker into the merge).
+fn pinned_site_fixture(tasks_json: &str, workers_json: &str) -> (Fixture, PathBuf) {
+    let f = fixture(tasks_json, workers_json);
+    let site = f.dir.join("site");
+    std::fs::create_dir_all(&site).unwrap();
+    git(&site, &["init", "-b", "main"]);
+    git(&site, &["commit", "--allow-empty", "-m", "init"]);
+    // feature/x carries a marker main must never receive; the checkout STAYS
+    // on feature/x — that is the situation under test.
+    git(&site, &["checkout", "-b", "feature/x"]);
+    std::fs::write(site.join("from-feature.txt"), "wrong base\n").unwrap();
+    git(&site, &["add", "."]);
+    git(&site, &["commit", "-m", "feature work"]);
+    let config_dir = f.dir.join("config");
+    std::fs::write(
+        config_dir.join("repos.json"),
+        format!(
+            r#"{{"repos": {{"site": {{"path": "{}", "branch": "main"}}}}}}"#,
+            site.to_string_lossy().replace('\\', "\\\\")
+        ),
+    )
+    .unwrap();
+    // The pin rides the Config (`repo_branches`, populated by `load_full`
+    // from the tasks file's sibling repos.json); AF_REPOS_JSON is also set
+    // so the loop's hot reload resolves the same file for the repos map.
+    std::env::set_var("AF_REPOS_JSON", config_dir.join("repos.json"));
+    let repos = config::parse_repos(&config_dir.join("repos.json")).unwrap();
+    let cfg = config::Config {
+        repos: repos.paths,
+        repo_branches: repos.branches,
+        ..f.cfg
+    };
+    (Fixture { cfg, ..f }, site)
+}
+
+/// A pinned repo whose checkout is on another branch parks the dispatch —
+/// no agent, no attempt, no receipt — and once the checkout is back on the
+/// pinned branch the attempt runs, is cut from the PINNED branch (the
+/// feature branch's marker never arrives), and merges into it.
+// spec: lifecycle/dispatch-waits-for-a-clean-merge-target#a-checkout-on-another-branch-parks-a-pinned-task
+// spec: worktree/merge-target-is-pinned-per-attempt#a-pinned-repo-cuts-and-merges-on-the-pinned-branch
+#[test]
+fn a_pinned_repo_parks_dispatch_until_the_checkout_is_back_on_the_pinned_branch() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::set_var("FAKE_AGENT_TOUCH", "DONE.txt");
+    let (f, site) = pinned_site_fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"x","repo":"site","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(2),
+    );
+    let st = Store::new(f.st.state_dir.clone());
+    // One dispatch cycle: parked, nothing spent.
+    let _ = run::run_loop(
+        &f.cfg,
+        &f.st,
+        &RunOptions {
+            once: true,
+            ..RunOptions::default()
+        },
+    );
+    assert_eq!(
+        st.load_receipts().len(),
+        0,
+        "no receipt: no attempt was spent on a moved checkout"
+    );
+    let parked_map = st.load();
+    let parked = parked_map.get("A").expect("parked status is persisted");
+    assert_eq!(parked.state, TaskState::Ready);
+    assert_eq!(parked.attempts, 0, "parking costs no attempt");
+    let msg = parked.last_error.as_deref().unwrap_or("");
+    assert!(
+        msg.contains("waiting: merge target on branch 'feature/x'")
+            && msg.contains("campaign base is 'main'"),
+        "status names both branches: {msg}"
+    );
+    assert!(
+        !site.join("DONE.txt").exists(),
+        "nothing was built or merged while parked"
+    );
+
+    // Operator checks the pinned branch back out → dispatch resumes, the
+    // worktree is cut from `main` and the merge lands on `main`.
+    git(&site, &["checkout", "main"]);
+    assert_eq!(run::run_loop(&f.cfg, &f.st, &RunOptions::default()), 0);
+    let done_map = st.load();
+    let done = done_map.get("A").expect("status after the run");
+    assert_eq!(done.state, TaskState::Done);
+    assert_eq!(
+        done.base_branch.as_deref(),
+        Some("main"),
+        "the attempt's base branch is the pin, recorded for a restart"
+    );
+    assert!(
+        site.join("DONE.txt").exists(),
+        "merged into the pinned branch"
+    );
+    assert!(
+        !site.join("from-feature.txt").exists(),
+        "the worktree was cut from main, not from the branch the checkout is on"
+    );
+    assert_eq!(st.load_receipts().len(), 1, "exactly one attempt");
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    std::env::remove_var("AF_REPOS_JSON");
+}
+
+/// An UNPINNED repository dispatches on whatever branch the checkout has:
+/// no parking, the worktree is cut from the observed branch and merges back
+/// into it — and the observed branch is recorded in the run-state entry.
+// spec: lifecycle/dispatch-waits-for-a-clean-merge-target#an-unpinned-repository-dispatches-on-whatever-branch-is-checked-out
+// spec: worktree/merge-target-is-pinned-per-attempt#an-unpinned-repo-records-the-branch-it-observed
+#[test]
+fn an_unpinned_repo_dispatches_on_the_branch_it_observes_and_records_it() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::set_var("FAKE_AGENT_TOUCH", "DONE.txt");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"x","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(1),
+    );
+    // No repos.json at all: single-repo mode, nothing pinned. The checkout
+    // sits on a feature branch — the attempt must build on THAT.
+    git(&f.repo, &["checkout", "-b", "feature/x"]);
+    assert_eq!(run::run_loop(&f.cfg, &f.st, &RunOptions::default()), 0);
+    let st = Store::new(f.st.state_dir.clone()).load();
+    assert_eq!(st["A"].state, TaskState::Done);
+    assert_eq!(
+        st["A"].base_branch.as_deref(),
+        Some("feature/x"),
+        "the observed branch is recorded as the attempt's base"
+    );
+    assert!(
+        f.repo.join("DONE.txt").exists(),
+        "merged into the branch the checkout is on"
+    );
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+}
+
+/// The pin survives a restart: a run-state entry with persisted
+/// `base_branch: "main"` resumes merge-only, and when the checkout has since
+/// moved to `feature/x` the merge is REFUSED — `git merge` never runs, the
+/// other branch receives no commit, the error names both branches, and the
+/// attempt's branch (the paid-for work) survives for recovery.
+// spec: worktree/merge-target-is-pinned-per-attempt#the-pin-survives-a-restart
+// spec: worktree/merge-serialization#a-checkout-on-another-branch-never-receives-the-merge
+#[test]
+fn a_restarted_attempt_refuses_to_merge_when_the_checkout_moved_off_the_pinned_base() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::set_var("FAKE_AGENT_EXIT", "7"); // any agent re-run would fail loudly
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+    let f = fixture(
+        &format!(
+            r#"{{ "tasks": [ {{"id":"A","title":"x","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+            g = gate_cmd("DONE.txt")
+        ),
+        &worker_json(2),
+    );
+    // The dead attempt's committed work on tf/A, cut from main.
+    git(&f.repo, &["checkout", "-b", "tf/A"]);
+    std::fs::write(f.repo.join("DONE.txt"), "work from the dead attempt\n").unwrap();
+    git(&f.repo, &["add", "."]);
+    git(&f.repo, &["commit", "-m", "attempt work"]);
+    git(&f.repo, &["checkout", "main"]);
+    // Restart state: gate passed (resume = merge-only), the attempt's base
+    // branch recorded as main, budget spent.
+    std::fs::create_dir_all(&f.st.state_dir).unwrap();
+    std::fs::write(
+        f.st.state_dir.join("run-state.json"),
+        r#"{ "A": { "state": "running", "attempts": 2, "dispatched_attempt": 2,
+                    "last_error": null, "phase": "gate_passed",
+                    "base_branch": "main" } }"#,
+    )
+    .unwrap();
+    // The checkout has since moved to another branch.
+    git(&f.repo, &["checkout", "-b", "feature/x"]);
+
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(code, 2, "the task cannot land while the checkout moved");
+    let st = Store::new(f.st.state_dir.clone()).load();
+    assert_eq!(st["A"].state, TaskState::Failed);
+    let err = st["A"].last_error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("merge target moved")
+            && err.contains("feature/x")
+            && err.contains("'main'")
+            && err.contains("check out 'main' before af merges"),
+        "the refusal names both branches and the fix: {err}"
+    );
+    assert!(
+        !f.repo.join("DONE.txt").exists(),
+        "feature/x received no commit — the merge never ran"
+    );
+    assert!(
+        !f.repo.join("notes.txt").exists(),
+        "the working tree was not touched"
+    );
+    // The attempt's work survives on its own branch (no receipt, no retry:
+    // exactly nothing was spent on the refusal).
+    let verify = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "tf/A"])
+        .current_dir(&f.repo)
+        .output()
+        .expect("git runs");
+    assert!(verify.status.success(), "tf/A still holds the work");
+    assert!(
+        Store::new(f.st.state_dir.clone())
+            .load_receipts()
+            .is_empty(),
+        "a refused merge spends nothing"
+    );
+    std::env::remove_var("FAKE_AGENT_EXIT");
+}
+
+/// The merge-time guard itself (the backstop behind the pre-flight): with
+/// the checkout on another branch, `worktree::merge` runs NOTHING — no merge
+/// commit, no working-tree change — and returns the error naming both
+/// branches. And `worktree::create` cuts from the PINNED start point even
+/// while the checkout sits elsewhere.
+// spec: worktree/merge-serialization#a-checkout-on-another-branch-never-receives-the-merge
+#[test]
+fn merge_onto_a_moved_checkout_is_refused_before_anything_runs() {
+    use agentflow::worktree::{self, MergeLocks};
+
+    static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("af-e2e-pinmerge-{}-{n}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let repo = dir.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git(&repo, &["init", "-b", "main"]);
+    // Identity repo-locally so the merge commit `merge_onto` creates has an
+    // author, independent of the process environment.
+    git(&repo, &["config", "user.name", "af test"]);
+    git(&repo, &["config", "user.email", "af@test"]);
+    git(&repo, &["commit", "--allow-empty", "-m", "init"]);
+    let main_tip = |repo: &Path| {
+        let out = std::process::Command::new("git")
+            .args(["rev-parse", "HEAD"])
+            .current_dir(repo)
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let main_before = main_tip(&repo);
+
+    // The checkout moves to feature/x; the pinned attempt is still cut from
+    // main and lands its commit there.
+    git(&repo, &["checkout", "-b", "feature/x"]);
+    let wt_root = dir.join("wt");
+    let wt = worktree::create_from(&repo, &wt_root, "T", "tf", Some("main")).expect("worktree");
+    std::fs::write(wt.path.join("DONE.txt"), "work\n").unwrap();
+    git(&wt.path, &["add", "."]);
+    git(&wt.path, &["commit", "-m", "task work"]);
+    let parent = std::process::Command::new("git")
+        .args(["rev-parse", "tf/T^"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&parent.stdout).trim(),
+        main_before,
+        "the attempt branch was cut from the pinned branch, not the checkout's"
+    );
+
+    // Merging with the recorded base refuses: nothing runs, nothing changes.
+    let locks = MergeLocks::new();
+    let err = worktree::merge_onto(&repo, &wt.branch, "main", &locks, "merge T").unwrap_err();
+    assert!(
+        err.contains("merge target moved")
+            && err.contains("'feature/x'")
+            && err.contains("'main'")
+            && err.contains("check out 'main' before af merges"),
+        "error names both branches and the fix: {err}"
+    );
+    assert_eq!(main_tip(&repo), main_before, "feature/x got no commit");
+    let status = std::process::Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&repo)
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&status.stdout).trim(),
+        "",
+        "the working tree was not touched"
+    );
+
+    // Back on the recorded base, the same merge succeeds.
+    git(&repo, &["checkout", "main"]);
+    let commit =
+        worktree::merge_onto(&repo, &wt.branch, "main", &locks, "merge T").expect("merges");
+    assert!(!commit.is_empty(), "the merge commit is named");
+    assert!(repo.join("DONE.txt").exists(), "merged once back on base");
+
+    worktree::remove(&repo, &wt);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// Blocked merges park instead of spending attempts (spec:
+// worktree/a-blocked-merge-parks-the-attempt). The simplest way to block a
+// merge mid-attempt is an acceptance gate that writes into the MAIN checkout
+// (the tasks.json carries the checkout path): the gate runs after the agent
+// and before the merge, so the attempt reaches the merge with a dirty
+// target.
+// ---------------------------------------------------------------------------
+
+/// First-parent commit count of `main` in `repo`.
+fn main_commit_count(repo: &Path) -> usize {
+    let out = std::process::Command::new("git")
+        .args(["rev-list", "--count", "main"])
+        .current_dir(repo)
+        .output()
+        .expect("git runs");
+    String::from_utf8_lossy(&out.stdout).trim().parse().unwrap()
+}
+
+/// A gate that passes on the attempt's work AND dirties the main checkout
+/// (an untracked `notes.txt` there) — the merge is then refused with
+/// `merge target is dirty (notes.txt)`.
+fn dirtying_gate(file: &str, repo: &Path) -> String {
+    let notes = repo.join("notes.txt");
+    #[cfg(windows)]
+    {
+        let n = notes.to_string_lossy().replace('/', "\\");
+        format!("if exist {file} (echo dirty>>\"{n}\") else (exit 1)")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = file;
+        format!(
+            "test -f {file} && echo dirty >> {notes}",
+            notes = notes.display()
+        )
+    }
+}
+
+/// Wait until the state file shows task A parked with phase
+/// `merge_blocked` (polling, bounded). Returns the persisted status.
+fn wait_until_parked(f: &Fixture) -> agentflow::state::TaskStatus {
+    let store = Store::new(f.st.state_dir.clone());
+    for _ in 0..600 {
+        if let Some(s) = store.load().get("A") {
+            let parked = matches!(
+                s.phase,
+                Some(agentflow::state::AttemptPhase::MergeBlocked(_))
+            );
+            if parked {
+                return s.clone();
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    panic!("task A never parked with phase merge_blocked");
+}
+
+/// A gate-passing attempt whose checkout was dirtied mid-attempt (by the
+/// gate itself, here) is PARKED, not failed: no receipt, the attempt count
+/// stands, the phase journals `merge_blocked` naming the dirty path, and
+/// the attempt branch + worktree stay under their own names (no
+/// `rejected-` archive, no merge commit).
+// spec: worktree/a-blocked-merge-parks-the-attempt#target-dirtied-mid-attempt-parks-instead-of-failing
+// spec: worktree/merge-serialization#dirty-merge-target-never-loses-the-attempt
+// spec: worktree/a-blocked-merge-parks-the-attempt-instead-of-spending-it#target-dirtied-mid-attempt-parks-instead-of-failing
+#[test]
+fn a_merge_blocked_mid_attempt_parks_instead_of_failing() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::set_var("FAKE_AGENT_TOUCH", "DONE.txt");
+    let f = fixture(
+        r#"{ "tasks": [ {"id":"A","title":"x","scope":["DONE.txt"],"accept":"PLACEHOLDER"} ] }"#,
+        &worker_json(1),
+    );
+    // The gate command needs the checkout's REAL path, which only exists
+    // once the fixture does — rebuild the config with it.
+    let cfg = rebuild_cfg_with_gate(&f, &dirtying_gate("DONE.txt", &f.repo));
+    let f = Fixture { cfg, ..f };
+
+    let before = main_commit_count(&f.repo);
+    let _ = run::run_loop(
+        &f.cfg,
+        &f.st,
+        &RunOptions {
+            once: true,
+            ..RunOptions::default()
+        },
+    );
+    let st = Store::new(f.st.state_dir.clone());
+    let s = st.load()["A"].clone();
+    assert_eq!(
+        s.state,
+        TaskState::Running,
+        "a parked attempt is not judged: the task stays running"
+    );
+    let Some(agentflow::state::AttemptPhase::MergeBlocked(p)) = &s.phase else {
+        panic!("phase must be merge_blocked, got {:?}", s.phase);
+    };
+    assert!(
+        p.reason.contains("merge target is dirty") && p.reason.contains("notes.txt"),
+        "the park payload names the dirty path: {}",
+        p.reason
+    );
+    let err = s.last_error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("waiting: merge blocked") && err.contains("notes.txt"),
+        "af status names the dirty path: {err}"
+    );
+    assert!(
+        st.load_receipts().is_empty(),
+        "no receipt: a blocked merge writes none and spends nothing"
+    );
+    assert_eq!(s.attempts, 1, "the park itself spends no attempt");
+    assert_eq!(
+        main_commit_count(&f.repo),
+        before,
+        "the merge never ran: main has no new commit"
+    );
+    assert!(
+        !f.repo.join("DONE.txt").exists(),
+        "the work never reached the base branch"
+    );
+    // The attempt branch + worktree stay under their OWN names.
+    let branch = std::process::Command::new("git")
+        .args(["rev-parse", "--verify", "tf/A"])
+        .current_dir(&f.repo)
+        .output()
+        .expect("git runs");
+    assert!(branch.status.success(), "tf/A keeps the committed work");
+    assert!(
+        f.st.worktree_root.join("A").exists(),
+        "the worktree is kept for the merge-only retry"
+    );
+    assert!(
+        archived_refs(&f.repo).is_empty(),
+        "a parked attempt is never archived as rejected"
+    );
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+}
+
+/// Rebuild the fixture's config with `gate` as task A's accept command (the
+/// tasks.json on disk is rewritten too, so a hot reload sees the same).
+fn rebuild_cfg_with_gate(f: &Fixture, gate: &str) -> config::Config {
+    let tasks_json = format!(
+        r#"{{ "tasks": [ {{"id":"A","title":"x","scope":["DONE.txt"],"accept":"{g}"}} ] }}"#,
+        g = gate.replace('\\', "\\\\").replace('"', "\\\"")
+    );
+    std::fs::write(f.st.tasks_file.clone(), tasks_json).unwrap();
+    config::load(&f.st.tasks_file, &f.st.workers_file).unwrap()
+}
+
+/// THE payoff: a parked attempt lands BY ITSELF. Once the operator removes
+/// the blocking edit, a later loop cycle merges the branch — no agent run,
+/// no gate run — and the task completes exactly like a first-time merge:
+/// `merged` receipt with the persisted spend and provenance, worktree and
+/// branch cleaned up.
+// spec: worktree/a-blocked-merge-parks-the-attempt#the-parked-merge-lands-by-itself
+// spec: worktree/a-blocked-merge-parks-the-attempt-instead-of-spending-it#the-parked-merge-lands-by-itself
+#[test]
+fn a_parked_merge_lands_by_itself() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::set_var("FAKE_AGENT_TOUCH", "DONE.txt");
+    let f = fixture(
+        r#"{ "tasks": [ {"id":"A","title":"x","scope":["DONE.txt"],"accept":"PLACEHOLDER"} ] }"#,
+        &worker_json(1),
+    );
+    let cfg = rebuild_cfg_with_gate(&f, &dirtying_gate("DONE.txt", &f.repo));
+    let f = Fixture { cfg, ..f };
+
+    // The operator un-blocks the merge the moment the attempt parks.
+    let cleaner_repo = f.repo.clone();
+    let cleaner_state = f.st.state_dir.clone();
+    let cleaner = std::thread::spawn(move || {
+        let store = Store::new(cleaner_state);
+        for _ in 0..600 {
+            if let Some(s) = store.load().get("A") {
+                if matches!(
+                    s.phase,
+                    Some(agentflow::state::AttemptPhase::MergeBlocked(_))
+                ) {
+                    let _ = std::fs::remove_file(cleaner_repo.join("notes.txt"));
+                    return;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    });
+
+    assert_eq!(
+        run::run_loop(&f.cfg, &f.st, &RunOptions::default()),
+        0,
+        "the parked merge lands by itself: the run completes"
+    );
+    cleaner.join().unwrap();
+    let st = Store::new(f.st.state_dir.clone());
+    let s = st.load()["A"].clone();
+    assert_eq!(s.state, TaskState::Done);
+    assert_eq!(s.attempts, 1, "the merge-only retry spent no attempt");
+    let receipts = st.load_receipts();
+    assert_eq!(receipts.len(), 1, "exactly the landing attempt's receipt");
+    let r = &receipts[0];
+    assert_eq!(r.outcome, "merged");
+    assert_eq!(
+        r.worker, "w1",
+        "the receipt names the parked attempt's worker"
+    );
+    assert_eq!(r.model, "gpt-4o", "the receipt names its model");
+    assert!(
+        r.gate.is_some(),
+        "the gate proof captured before the park rides the merged receipt"
+    );
+    assert!(
+        r.commit.as_deref().is_some_and(|c| !c.is_empty()),
+        "the receipt names the merge commit the retry created"
+    );
+    assert!(
+        r.base_commit.is_some(),
+        "the merge base captured before the park rides the receipt"
+    );
+    assert!(
+        r.wall_clock_s > 0.0,
+        "the attempt's wall clock survived the park"
+    );
+    assert!(
+        f.repo.join("DONE.txt").exists(),
+        "the work landed on the base branch"
+    );
+    assert!(
+        !f.repo.join("notes.txt").exists(),
+        "the blocking edit is gone and nothing re-created it (no gate re-run)"
+    );
+    assert!(
+        !f.st.worktree_root.join("A").exists() && archived_refs(&f.repo).is_empty(),
+        "the landing cleans up worktree and branch, exactly like a first-time merge"
+    );
+    std::env::remove_var("FAKE_AGENT_TOUCH");
+}
+
+/// An untracked collision (the checkout holds an untracked file at a path
+/// the attempt branch writes) is REPORTED, not retried with an agent: the
+/// refusal lands in `last_error`, the attempt stays parked across retry
+/// cycles (each re-park moves the due time back), no receipt is ever
+/// written, and the agent is never re-dispatched.
+///
+/// Layering note: af's dirty-target guard (`merge_onto`'s porcelain check,
+/// spec: worktree/merge-serialization) runs BEFORE `git merge`, so an
+/// untracked file at a colliding path — porcelain `?? DONE.txt` — surfaces
+/// as af's `merge target is dirty (DONE.txt)` refusal, not git's `untracked
+/// working tree files would be overwritten`. Same park either way (both are
+/// non-conflict refusals — see `worktree.rs`'s `merge_conflict` unit tests,
+/// which classify git's own collision/hook messages as non-conflict); the
+/// collision never reaches git, which is the point of the guard.
+// spec: worktree/a-blocked-merge-parks-the-attempt#an-untracked-collision-is-reported-not-retried-with-an-agent
+// spec: worktree/a-blocked-merge-parks-the-attempt-instead-of-spending-it#an-untracked-collision-is-reported-not-retried-with-an-agent
+#[test]
+fn an_untracked_collision_is_reported_not_retried_with_an_agent() {
+    let _g = ENV_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+    std::env::remove_var("FAKE_AGENT_EXIT");
+    std::env::set_var("FAKE_AGENT_TOUCH", "DONE.txt");
+    let f = fixture(
+        r#"{ "tasks": [ {"id":"A","title":"x","scope":["DONE.txt"],"accept":"PLACEHOLDER"} ] }"#,
+        // retry_delay_s 1 (a workers.json `defaults` field): pace the
+        // re-parks so the test can observe one.
+        &format!(
+            r#"{{ "defaults": {{ "max_attempts": 1, "accept_timeout_s": 10, "retry_delay_s": 1 }},
+                "workers": [ {{ "name": "w1", "provider": "openai", "model": "gpt-4o",
+                                "enabled": true, "cli": "{agent_escaped}" }} ] }}"#,
+            agent_escaped = AGENT.replace('\\', "\\\\")
+        ),
+    );
+    // The collision: the GATE (which runs after the agent, before the merge)
+    // plants an untracked file at the exact path the attempt branch writes —
+    // the operator's in-flight edit, from the merge's point of view. It must
+    // appear mid-attempt: a collision present BEFORE dispatch would be a
+    // pre-flight park (the dispatch never happens), not a blocked merge.
+    let cfg = rebuild_cfg_with_gate(
+        &f,
+        &format!(
+            "test -f DONE.txt && echo operator >> {repo}/DONE.txt",
+            repo = f.repo.display()
+        ),
+    );
+    let f = Fixture { cfg, ..f };
+
+    let handle = {
+        let cfg = f.cfg.clone();
+        let st = f.st.clone();
+        std::thread::spawn(move || run::run_loop(&cfg, &st, &RunOptions::default()))
+    };
+    // First park: the refusal (naming the collision path) in last_error.
+    let first = wait_until_parked(&f);
+    let due1 = match &first.phase {
+        Some(agentflow::state::AttemptPhase::MergeBlocked(p)) => p.due_ts,
+        other => panic!("expected merge_blocked, got {other:?}"),
+    };
+    let err = first.last_error.as_deref().unwrap_or("");
+    assert!(
+        err.contains("waiting: merge blocked") && err.contains("DONE.txt"),
+        "the collision refusal is in last_error: {err}"
+    );
+    // Give the loop time for at least one re-park cycle, then stop it.
+    std::thread::sleep(std::time::Duration::from_millis(2500));
+    let second = wait_until_parked(&f);
+    let due2 = match &second.phase {
+        Some(agentflow::state::AttemptPhase::MergeBlocked(p)) => p.due_ts,
+        other => panic!("expected merge_blocked, got {other:?}"),
+    };
+    assert!(
+        due2 > due1,
+        "each retry cycle re-parks with a NEW due time ({due1} → {due2})"
+    );
+    std::fs::write(f.st.state_dir.join("stop"), "").unwrap();
+    assert_eq!(
+        handle.join().unwrap(),
+        3,
+        "the run stops cleanly while the task stays parked"
+    );
+
+    let st = Store::new(f.st.state_dir.clone());
+    let s = st.load()["A"].clone();
+    assert!(
+        st.load_receipts().is_empty(),
+        "no receipt ever: the agent was not re-run and nothing was judged"
+    );
+    assert_eq!(s.attempts, 1, "no attempt spent across the retry cycles");
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("DONE.txt")).unwrap(),
+        "operator\n",
+        "the colliding file is exactly what the gate wrote — no retry touched it"
+    );
+    // Exactly ONE agent attempt ran (the log carries one attempt banner).
+    let log =
+        std::fs::read_to_string(f.st.state_dir.join("logs").join("A.log")).unwrap_or_default();
+    assert_eq!(
+        log.matches("== attempt ").count(),
+        1,
+        "the agent is not re-run for a parked attempt: {log}"
+    );
+    std::env::remove_var("FAKE_AGENT_TOUCH");
 }

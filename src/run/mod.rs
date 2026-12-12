@@ -33,7 +33,9 @@ pub use self::recover::recover;
 pub use self::results::{attach, results};
 pub use self::status::{status_board, status_json, stop_cmd};
 
-pub(crate) use self::recover::branch_merged_into_head;
+pub(crate) use self::recover::{
+    branch_is_task_branch, branch_merged_into_head, merge_commit_in_base,
+};
 
 // ---------------------------------------------------------------------------
 // Launch preflight (spec: config/launch-preflight)
@@ -147,7 +149,6 @@ pub fn preflight(cfg: &Config, st: &Settings, allow_dirty: bool) -> Result<(), S
 
 #[cfg(test)]
 mod tests {
-    use super::branch_merged_into_head;
     use super::cost::{
         basis_line, basis_of, cost, mean_duration_cell, measured_task_cell, measured_worker_cell,
         parse_since, task_cost_cell, waste_cause, worker_cost_cell, CostFilter,
@@ -162,6 +163,7 @@ mod tests {
         reconcile_stale_run,
     };
     use super::status::{board_of, status_board, status_json, stop_cmd};
+    use super::{branch_is_task_branch, branch_merged_into_head};
     use crate::config::{Config, Settings, Task, TaskState, WorkerDefaults};
     use crate::cost::Basis;
     use crate::router::Router;
@@ -253,6 +255,32 @@ mod tests {
         cleanup(&repo);
     }
 
+    /// Parked-checkout lesson (2026-12-11, a multi-repo campaign): the check above is
+    /// HEAD-relative, so it is TAUTOLOGICAL when the main checkout is parked on the very
+    /// branch being merged — HEAD == branch, the work is trivially "contained", and the
+    /// campaign's real base never advances. `branch_is_task_branch` is the guard that
+    /// detects that state so the caller can refuse instead of claiming a merge.
+    // spec: lifecycle/merge-target-is-not-the-task-branch
+    #[test]
+    fn branch_is_task_branch_detects_the_parked_checkout() {
+        let repo = scratch_repo();
+        assert!(
+            !branch_is_task_branch(&repo, "tf/T"),
+            "a base checkout is not parked on the task branch"
+        );
+        git_cmd(&repo, &["checkout", "-b", "tf/T"]);
+        assert!(
+            branch_is_task_branch(&repo, "tf/T"),
+            "a checkout on the task branch IS the degenerate state"
+        );
+        git_cmd(&repo, &["checkout", "main"]);
+        assert!(
+            !branch_is_task_branch(&repo, "tf/T"),
+            "back on the base, the guard is quiet again"
+        );
+        cleanup(&repo);
+    }
+
     fn task(id: &str) -> Task {
         Task {
             id: id.into(),
@@ -276,6 +304,7 @@ mod tests {
             defaults: WorkerDefaults::default(),
             by_id,
             repos: BTreeMap::new(),
+            repo_branches: BTreeMap::new(),
             warnings: vec![],
             module_map: None,
             goal: None,
@@ -324,6 +353,7 @@ mod tests {
             hint: None,
             hint_budget: None,
             cascade_top: false,
+            base_branch: None,
         }
     }
 
@@ -403,6 +433,7 @@ mod tests {
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
+                base_branch: None,
             },
         );
         status.insert(
@@ -418,6 +449,7 @@ mod tests {
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
+                base_branch: None,
             },
         );
         let board = board_of(&cfg, &status);
@@ -464,6 +496,7 @@ mod tests {
                 hint: None,
                 hint_budget: None,
                 cascade_top: false,
+                base_branch: None,
             },
         );
         Store::new(st.state_dir.clone()).save(&status).unwrap();
@@ -487,6 +520,11 @@ mod tests {
                     verdict: "pass".into(),
                 }]),
                 failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             })
             .unwrap();
 
@@ -544,6 +582,11 @@ mod tests {
                 cost_micros: None,
                 contracts: None,
                 failure_class: Some("infra".into()),
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             })
             .unwrap();
 
@@ -1110,6 +1153,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         store.append_receipt(&receipt("A", 10.0, "merged")).unwrap();
         store.append_receipt(&receipt("A", 5.5, "failed")).unwrap();
@@ -1168,6 +1216,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: Some("infra".into()),
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         let merged_receipt = |task: &str, worker: &str| Receipt {
             task: task.into(),
@@ -1185,6 +1238,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         // w1: 2 merged + 3 infra failures; w2: 1 merged, no infra.
         store.append_receipt(&merged_receipt("A", "w1")).unwrap();
@@ -1251,6 +1309,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         store.append_receipt(&receipt("merged")).unwrap();
         store.append_receipt(&receipt("failed")).unwrap();
@@ -1291,6 +1354,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: Some("infra".into()),
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         let merged_receipt = |worker: &str| Receipt {
             task: "A".into(),
@@ -1308,6 +1376,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         store.append_receipt(&merged_receipt("w1")).unwrap();
         store
@@ -1356,6 +1429,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         // No error on the receipt → the literal key.
         assert_eq!(waste_cause(&r(None)), "unknown");
@@ -1453,6 +1531,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: Some("agent".into()),
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         }
     }
 
@@ -1698,6 +1781,11 @@ mod tests {
                 cost_micros: None,
                 contracts: None,
                 failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
             };
         // A: a failed retry then a merge on another worker. B: a same-ts
         // tie between attempts 1/2 — the greater attempt must win. C: two
@@ -1816,6 +1904,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         store
             .append_receipt(&rcpt(1, 1_600_000_000, 100.0, "w1", "failed"))
@@ -1901,6 +1994,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         // The mean over the verdict attempts, one decimal.
         let merged = rcpt(2.0, "merged");
@@ -1980,6 +2078,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         // Every attempt Priced: the dollars SUM (500k + 250k at $2/Mtok).
         let r1 = rcpt("pw", Some(500_000));
@@ -2073,6 +2176,11 @@ mod tests {
             cost_micros: cost,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         // One measured + one price-estimated attempt → named source plus
         // the estimate count, exactly the shape the report prints.
@@ -2130,6 +2238,11 @@ mod tests {
             cost_micros: cost,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         };
         // Measured beats declared: 500k tokens at $2/Mtok would estimate to
         // $1.0000, but the provider reported $0.0123 — the measurement wins

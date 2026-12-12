@@ -7,7 +7,8 @@ use crate::config::{Config, Settings, TaskState};
 use crate::execute;
 use crate::gate;
 use crate::state::{
-    resume_action, AttemptPhase, Receipt, ResumeAction, Store, TaskStatus, OUTCOME_INTERRUPTED,
+    resume_action, AttemptPhase, ParkedMerge, Receipt, ResumeAction, Store, TaskStatus,
+    OUTCOME_INTERRUPTED,
 };
 use crate::subprocess::{self, EnvMode};
 use crate::worktree;
@@ -48,8 +49,22 @@ pub(crate) fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// `pub(crate)` so `execute_attempt`'s belt-and-braces merge verification
 /// ("only report merged when the base really contains the work") reuses the
 /// exact same ancestor check as the resume machinery.
+///
+/// CAVEAT (parked checkout, 2026-12-11): this answers "is the work in HEAD", NOT "is the
+/// work in the campaign base". When the main checkout is parked on the TASK branch
+/// itself, HEAD == branch and the check passes TAUTOLOGICALLY while the base never
+/// moved. Use [`branch_merged_into_branch`] for the base-contains-the-work claim.
 pub(crate) fn branch_merged_into_head(repo: &Path, branch: &str) -> bool {
     git_run(repo, &["merge-base", "--is-ancestor", branch, "HEAD"]).passed()
+}
+
+/// Is the repo's main checkout currently sitting on `branch` itself? That is the state
+/// in which every HEAD-relative check degenerates (HEAD == the thing being merged into),
+/// so callers use it to refuse or to warn rather than to conclude anything about the base.
+pub(crate) fn branch_is_task_branch(repo: &Path, branch: &str) -> bool {
+    crate::worktree::current_branch(repo)
+        .map(|h| h == branch)
+        .unwrap_or(false)
 }
 
 /// Is this task's af merge commit already in the base's history? Covers the
@@ -139,12 +154,19 @@ fn finish_resume_verify(
     // beyond the base (same commit-ahead guard `preserve_work` uses), so the
     // paid-for agent work survives the cleanup that follows. `None` attempt
     // keeps the legacy `<branch>-rejected-<now>` name, exactly like the
-    // startup-heal archiving in `worktree::clean`.
-    let kept = match worktree::current_branch(repo).ok() {
-        Some(base) if matches!(worktree::commits_ahead(repo, &base, branch), Ok(n) if n > 0) => {
-            worktree::archive_branch(repo, branch, None, crate::state::now_ts())
-        }
-        _ => None,
+    // startup-heal archiving in `worktree::clean`. The base is the attempt's
+    // own (the value recorded when the worktree was cut), falling back to
+    // the checkout's current branch for legacy runs with no record.
+    let base = match status.get(id).and_then(|s| s.base_branch.clone()) {
+        Some(b) => b,
+        None => worktree::current_branch(repo).unwrap_or_default(),
+    };
+    let kept = match matches!(
+        worktree::commits_ahead(repo, &base, branch),
+        Ok(n) if n > 0
+    ) {
+        true => worktree::archive_branch(repo, branch, None, crate::state::now_ts()),
+        false => None,
     };
     if let Some(name) = &kept {
         println!("  ✓ {id} resumed to done (verify archived on {name}, agent not re-run)");
@@ -184,6 +206,11 @@ fn finish_resume_verify(
         cost_micros: None,
         contracts: None,
         failure_class: None,
+        receipt_version: 1,
+        af_version: None,
+        base_commit: None,
+        commit: None,
+        gate: None,
     });
     true
 }
@@ -193,6 +220,19 @@ fn finish_resume_verify(
 /// an ancestor / the task's merge commit is already in the base), mark the
 /// task Done, and drop the attempt's worktree + branch. Returns false only
 /// when the task is unknown (caller falls back to RerunAgent).
+///
+/// `parked` selects the failure handling (spec:
+/// worktree/a-blocked-merge-parks-the-attempt): the STARTUP HEAL of a
+/// `gate_passed` attempt keeps marking a still-failing merge as a failure
+/// exactly as today, while a PARKED attempt (`merge_blocked` — the loop's
+/// merge-only retry, or a restart of a parked run) RE-PARKS with the new
+/// reason and a fresh due time — a blocked merge is not a verdict, so the
+/// attempt is never failed and never re-dispatched. A parked success also
+/// writes the `merged` receipt from the spend persisted at park time (the
+/// parked attempt never got one); a healed success keeps recording no
+/// receipt (the interrupted attempt already received its `interrupted`
+/// receipt).
+#[allow(clippy::too_many_arguments)] // the resume's whole bookkeeping state, in one place
 fn finish_resume_merge(
     cfg: &Config,
     st: &Settings,
@@ -201,6 +241,7 @@ fn finish_resume_merge(
     max_attempts: u32,
     repo: &Path,
     branch: &str,
+    parked: bool,
 ) -> bool {
     let Some(task) = cfg.by_id.get(id) else {
         return false;
@@ -211,23 +252,52 @@ fn finish_resume_merge(
     if task.verify {
         return finish_resume_verify(st, status, id, repo, branch);
     }
+    // The merge target is the attempt's own base branch (spec:
+    // worktree/merge-target-is-pinned-per-attempt): the value recorded when
+    // the worktree was cut. A legacy run without a record falls back to the
+    // checkout's current branch, exactly as before the pin existed.
+    let base = match status.get(id).and_then(|s| s.base_branch.clone()) {
+        Some(b) => b,
+        None => worktree::current_branch(repo).unwrap_or_default(),
+    };
     let already_merged = branch_merged_into_head(repo, branch) || merge_commit_in_base(repo, id);
     let merged = if already_merged {
-        Ok(()) // idempotent: record merged without a second merge
+        // Idempotent: record merged without a second merge — there is no NEW
+        // commit to name (`worktree::merge` would have returned one).
+        Ok(String::new())
     } else {
-        worktree::merge(
+        worktree::merge_onto(
             repo,
             branch,
+            &base,
             &worktree::MergeLocks::new(),
             &format!("af: {} — {}", task.id, task.title),
         )
     };
+    let parked_state = if parked {
+        match status.get(id).and_then(|s| s.phase.clone()) {
+            Some(AttemptPhase::MergeBlocked(p)) => Some(p),
+            _ => None,
+        }
+    } else {
+        None
+    };
     match merged {
-        Ok(()) => {
+        Ok(merge_commit) => {
             if let Some(s) = status.get_mut(id) {
                 s.state = TaskState::Done;
                 s.last_error = None;
                 s.phase = Some(AttemptPhase::GatePassed);
+            }
+            if let Some(p) = parked_state {
+                // The parked attempt never got a receipt (a blocked merge
+                // writes none) — write the complete `merged` receipt from
+                // the spend + provenance persisted at park time, exactly as
+                // a first-time merge would have.
+                write_parked_merged_receipt(st, status, id, &merge_commit, *p);
+                println!("  ✓ {id} done (parked merge landed; agent not re-run)");
+            } else {
+                println!("  ✓ {id} resumed to done (agent not re-run)");
             }
             // Merge consumed the attempt — drop its worktree + branch
             // (best-effort, exactly like execute_attempt's cleanup).
@@ -238,19 +308,102 @@ fn finish_resume_merge(
                     branch: branch.to_string(),
                 },
             );
-            println!("  ✓ {id} resumed to done (agent not re-run)");
             true
         }
         Err(e) => {
-            mark_resumed_failure(
-                status,
-                id,
-                max_attempts,
-                &format!("resume merge failed: {e}"),
-            );
+            if parked {
+                repark_parked_merge(cfg, status, id, &e);
+            } else {
+                mark_resumed_failure(
+                    status,
+                    id,
+                    max_attempts,
+                    &format!("resume merge failed: {e}"),
+                );
+            }
             true
         }
     }
+}
+
+/// Re-park a parked attempt whose merge retry is STILL blocked (spec:
+/// worktree/a-blocked-merge-parks-the-attempt): the task stays `running`
+/// with phase `merge_blocked`, the new reason replaces the old one in the
+/// phase payload and `last_error`, and the retry's due time moves back by
+/// `retry_delay_s`. Nothing is spent, nothing is re-dispatched; the loop
+/// logs each distinct reason once.
+fn repark_parked_merge(
+    cfg: &Config,
+    status: &mut HashMap<String, TaskStatus>,
+    id: &str,
+    reason: &str,
+) {
+    if let Some(s) = status.get_mut(id) {
+        s.state = TaskState::Running;
+        s.last_error = Some(format!("waiting: merge blocked ({reason})"));
+        let mut p = match s.phase.take() {
+            Some(AttemptPhase::MergeBlocked(p)) => p,
+            _ => Box::new(ParkedMerge::default()),
+        };
+        p.reason = reason.to_string();
+        p.due_ts = crate::state::now_ts().saturating_add(cfg.defaults.retry_delay_s);
+        s.phase = Some(AttemptPhase::MergeBlocked(p));
+    }
+}
+
+/// Write the `merged` receipt for an attempt that landed through a parked
+/// merge retry (spec: worktree/a-blocked-merge-parks-the-attempt). The
+/// spend + provenance persisted at park time (`p`, captured from the phase
+/// payload before the Done update) become the complete receipt — worker,
+/// model, tokens, turns, wall clock, cost, gate proof, merge base — exactly
+/// as if the merge had succeeded the first time. `merge_commit` is the
+/// commit the retry created (`None` when the work was already merged and
+/// the retry only recorded it).
+fn write_parked_merged_receipt(
+    st: &Settings,
+    status: &mut HashMap<String, TaskStatus>,
+    id: &str,
+    merge_commit: &str,
+    p: ParkedMerge,
+) {
+    let attempt = status.get(id).map(|s| s.attempts).unwrap_or(0);
+    let worker = if p.worker.is_empty() {
+        UNKNOWN_WORKER.to_string()
+    } else {
+        p.worker.clone()
+    };
+    let model = if p.model.is_empty() {
+        UNKNOWN_WORKER.to_string()
+    } else {
+        p.model.clone()
+    };
+    let store = Store::new(st.state_dir.clone());
+    let _ = store.append_receipt(&Receipt {
+        task: id.to_string(),
+        attempt,
+        worker,
+        model,
+        wall_clock_s: p.wall_clock_s,
+        tokens: p.tokens,
+        turns: p.turns,
+        prompt_tokens: p.prompt_tokens,
+        completion_tokens: p.completion_tokens,
+        ts: crate::state::now_ts(),
+        outcome: "merged".to_string(),
+        error: None,
+        cost_micros: p.cost_micros,
+        contracts: p.contracts.clone(),
+        failure_class: None,
+        receipt_version: 1,
+        af_version: Some(crate::version::current()),
+        base_commit: p.base_commit.clone(),
+        commit: if merge_commit.is_empty() {
+            None
+        } else {
+            Some(merge_commit.to_string())
+        },
+        gate: p.gate.clone(),
+    });
 }
 
 /// RerunGate resume (phase = AgentDone): the agent already committed its
@@ -302,19 +455,26 @@ fn resume_gate_only(
     if let Some(s) = status.get_mut(id) {
         s.phase = Some(AttemptPhase::GatePassed);
     }
-    finish_resume_merge(cfg, st, status, id, max_attempts, &repo, &branch)
+    finish_resume_merge(cfg, st, status, id, max_attempts, &repo, &branch, false)
 }
 
-/// MergeOnly resume (phase = GatePassed): gate already passed — land the
-/// branch idempotently (or record merged when it already is). Never invokes
-/// agent or gate. Falls back to RerunAgent only when there is NO evidence of
-/// the work: no branch AND no merge commit in the base.
-fn resume_merge_only(
+/// MergeOnly resume (phase = GatePassed, or a PARKED attempt with phase =
+/// MergeBlocked): gate already passed — land the branch idempotently (or
+/// record merged when it already is). Never invokes agent or gate. Falls
+/// back to RerunAgent only when there is NO evidence of the work: no branch
+/// AND no merge commit in the base.
+///
+/// `parked` (spec: worktree/a-blocked-merge-parks-the-attempt) selects the
+/// failure handling: a parked attempt re-parks with the new reason and a
+/// fresh due time (and writes the `merged` receipt from its persisted spend
+/// on success), a healed `gate_passed` attempt marks a failure as today.
+pub(crate) fn resume_merge_only(
     cfg: &Config,
     st: &Settings,
     status: &mut HashMap<String, TaskStatus>,
     id: &str,
     max_attempts: u32,
+    parked: bool,
 ) -> bool {
     let Some(task) = cfg.by_id.get(id) else {
         return false;
@@ -324,7 +484,7 @@ fn resume_merge_only(
     if !branch_exists(&repo, &branch) && !merge_commit_in_base(&repo, id) {
         return false; // → RerunAgent
     }
-    finish_resume_merge(cfg, st, status, id, max_attempts, &repo, &branch)
+    finish_resume_merge(cfg, st, status, id, max_attempts, &repo, &branch, parked)
 }
 
 /// Startup heal for one stale `running` task — the effect-sandwich resume.
@@ -366,18 +526,40 @@ pub(crate) fn heal_stale_attempt(
     // it had already counted it (r17-attempt-counted-at-dispatch): the marker
     // is taken, not incremented. Only a state without a marker (an older
     // state file, or a crash before dispatch's save) is counted here.
-    if let Some(s) = status.get_mut(id) {
-        if s.dispatched_attempt.take().is_none() {
-            s.attempts += 1;
+    //
+    // A PARKED attempt (phase `merge_blocked`, spec:
+    // worktree/a-blocked-merge-parks-the-attempt) is NOT an interrupted
+    // attempt: it was parked, never judged — no attempt is spent, so the
+    // count is left exactly as dispatch recorded it and no `interrupted`
+    // receipt is written. Its merge-only resume below re-parks it when the
+    // merge is still blocked.
+    let parked = matches!(
+        status.get(id).and_then(|s| s.phase.clone()),
+        Some(AttemptPhase::MergeBlocked(_))
+    );
+    if !parked {
+        if let Some(s) = status.get_mut(id) {
+            if s.dispatched_attempt.take().is_none() {
+                s.attempts += 1;
+            }
         }
     }
-    let action = resume_action(status.get(id).and_then(|s| s.phase));
+    let action = resume_action(status.get(id).and_then(|s| s.phase.clone()));
     let handled = match action {
         ResumeAction::RerunGate => resume_gate_only(cfg, st, status, id, max_attempts),
-        ResumeAction::MergeOnly => resume_merge_only(cfg, st, status, id, max_attempts),
+        ResumeAction::MergeOnly => resume_merge_only(cfg, st, status, id, max_attempts, parked),
         ResumeAction::RerunAgent => false, // handled by the reset below
     };
     if !handled {
+        // A parked attempt that lost its artifacts (branch AND merge commit
+        // gone) cannot resume merge-only: fall through to the interrupted
+        // bookkeeping below, which re-arms a fresh attempt. The parked
+        // entry is stale by definition — clear it.
+        if parked {
+            if let Some(s) = status.get_mut(id) {
+                s.phase = None;
+            }
+        }
         // Record the lost attempt (r9-interrupted): heal could not resume
         // its durable agent outcome, so it produced no verdict and the
         // process died. Attempt identity (r11-attempt-identity): dispatch
@@ -439,6 +621,11 @@ pub(crate) fn heal_stale_attempt(
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         });
         // RerunAgent, or a resume that lost its artifacts (always safe):
         // apply the budget to the now-counted attempt — Ready for a fresh
@@ -569,13 +756,27 @@ pub fn recover(cfg: &Config, st: &Settings, id: &str, attempt: Option<u32>, dry_
     // Re-validation, in order, before any merge. The archived branch is
     // checked out in a throwaway worktree so both the scope diff and the
     // acceptance gate run against its committed state, exactly as an
-    // attempt path would.
-    let base_branch = match worktree::current_branch(&repo) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("error: {e}");
-            return 1;
-        }
+    // attempt path would. The base it is judged against — and merged into —
+    // is the branch recorded for the attempt when there is one (the
+    // repository's pin, or the branch observed at cut time), else the
+    // checkout's current branch (spec:
+    // worktree/merge-target-is-pinned-per-attempt).
+    let base_branch = match Store::new(st.state_dir.clone())
+        .load()
+        .get(id)
+        .and_then(|s| s.base_branch.clone())
+    {
+        Some(b) => b,
+        None => match cfg.repo_branch(&task.repo) {
+            Some(p) => p,
+            None => match worktree::current_branch(&repo) {
+                Ok(b) => b,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            },
+        },
     };
     let wt = match worktree::attach_existing(&repo, &st.worktree_root, id, &branch) {
         Ok(w) => w,
@@ -608,6 +809,7 @@ pub fn recover(cfg: &Config, st: &Settings, id: &str, attempt: Option<u32>, dry_
     // (b) GATE: unless the task is manual, re-run the acceptance gate exactly
     // as the attempt path does (including the task's `gate_replay`). A
     // non-zero gate rejects the recovery.
+    let mut gate_proof = None;
     if !task.manual {
         if let Some(accept) = &task.accept {
             let gate_out = gate::run_accept(
@@ -617,6 +819,10 @@ pub fn recover(cfg: &Config, st: &Settings, id: &str, attempt: Option<u32>, dry_
                 Duration::from_secs(cfg.defaults.accept_timeout_s),
                 task.gate_replay,
             );
+            // Provenance (spec: state/receipt-provenance): the proof of THIS
+            // gate run rides the recovered receipt whether the gate passes
+            // or fails.
+            gate_proof = Some(gate::gate_proof(&gate_out));
             if !gate_out.passed() {
                 eprintln!(
                     "acceptance gate failed (exit {}): {}",
@@ -636,11 +842,20 @@ pub fn recover(cfg: &Config, st: &Settings, id: &str, attempt: Option<u32>, dry_
     // remove the recovered worktree + the archived branch (its content is now
     // in the base — leaving it behind would be a ghost for `af clean`).
     let msg = format!("af: {} — {}", task.id, task.title);
-    if let Err(e) = worktree::merge(&repo, &branch, &worktree::MergeLocks::new(), &msg) {
-        worktree::remove_worktree_only(&repo, &wt);
-        eprintln!("error: {e}");
-        return 1;
-    }
+    let commit = match worktree::merge_onto(
+        &repo,
+        &branch,
+        &base_branch,
+        &worktree::MergeLocks::new(),
+        &msg,
+    ) {
+        Ok(commit) => commit,
+        Err(e) => {
+            worktree::remove_worktree_only(&repo, &wt);
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
     let store = Store::new(st.state_dir.clone());
     let mut status = store.load();
     let s = status.entry(id.to_string()).or_default();
@@ -648,7 +863,7 @@ pub fn recover(cfg: &Config, st: &Settings, id: &str, attempt: Option<u32>, dry_
     s.last_error = None;
     s.phase = Some(AttemptPhase::GatePassed);
     let _ = store.save(&status);
-    append_recovered_receipt(&store, st, id, &branch);
+    append_recovered_receipt(&store, st, id, &branch, Some(commit), gate_proof);
     worktree::remove(&repo, &wt);
     println!("✓ {id} recovered to done (agent not re-run)");
     0

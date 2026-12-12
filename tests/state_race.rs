@@ -41,6 +41,7 @@ fn payload(len: usize) -> HashMap<String, TaskStatus> {
             hint: None,
             hint_budget: None,
             cascade_top: false,
+            base_branch: None,
         },
     );
     m

@@ -803,6 +803,89 @@ fn load_repos_maps_names_to_paths_and_rejects_malformed() {
     assert!(err.contains("read"), "{err}");
 }
 
+/// The object form `{"path": …, "branch": …}` registers the repository AND
+/// pins the campaign's base branch for it: `parse_repos` returns the path in
+/// `paths` and the branch in `branches`, while the string form still loads
+/// unchanged and pins nothing. Relative paths resolve against the repos.json
+/// directory in both forms, and the run path's per-repository lookup
+/// (`Config::repo_branch`, answered off the map `load_full` populated)
+/// resolves the pin.
+// spec: config/optional-repos-json-defines-named-repositories#an-object-entry-pins-the-base-branch
+// spec: config/optional-repos-json-defines-named-repositories#string-entries-are-unchanged
+#[test]
+fn an_object_entry_pins_the_base_branch_and_strings_pin_nothing() {
+    let d = fresh_dir("repos-pin");
+    let body =
+        r#"{"repos": {"site": {"path": "../site", "branch": "main"}, "docs": "../docs-site"}}"#;
+    let repos_file = write_file(&d.join("cfg").join("repos.json"), body);
+    let repos = config::parse_repos(&repos_file).unwrap();
+    // Both forms register the path; relative paths resolve against the file.
+    assert_eq!(repos.paths["site"], d.join("site"));
+    assert_eq!(repos.paths["docs"], d.join("docs-site"));
+    // Only the object entry pins.
+    assert_eq!(repos.branches.get("site").map(String::as_str), Some("main"));
+    assert!(
+        !repos.branches.contains_key("docs"),
+        "string form pins nothing"
+    );
+
+    // The pin is answered per repository off the Config the campaign loads:
+    // `load_full` populates `repo_branches` from the tasks file's sibling
+    // repos.json (the same resolution the run loop's hot reload uses).
+    let tasks = write_file(&d.join("cfg").join("tasks.json"), ONE_TASK);
+    let workers = write_file(&d.join("cfg").join("workers.json"), ONE_WORKER);
+    let cfg = config::load_full(&tasks, &workers, None).unwrap();
+    assert_eq!(cfg.repo_branch("site").as_deref(), Some("main"));
+    assert_eq!(cfg.repo_branch("docs"), None);
+    assert_eq!(cfg.repo_branch(""), None, "default repo unpinned");
+}
+
+/// A malformed object entry is a CONFIG ERROR naming the repository AND the
+/// offending key: an unknown key, a missing `path`, or a non-string value.
+// spec: config/optional-repos-json-defines-named-repositories#a-malformed-object-entry-is-a-config-error
+#[test]
+fn a_malformed_object_entry_is_a_config_error() {
+    let d = fresh_dir("repos-bad");
+    let cases: [(&str, &str, &str); 4] = [
+        (
+            "unknown key",
+            r#"{"repos": {"site": {"path": "../site", "branch": "main", "extra": 1}}}"#,
+            "extra",
+        ),
+        (
+            "missing path",
+            r#"{"repos": {"site": {"branch": "main"}}}"#,
+            "path",
+        ),
+        (
+            "non-string branch",
+            r#"{"repos": {"site": {"path": "../site", "branch": 3}}}"#,
+            "branch",
+        ),
+        ("scalar entry", r#"{"repos": {"site": 3}}"#, "site"),
+    ];
+    for (what, body, key) in cases {
+        let f = write_file(
+            &d.join(format!("repos-{what}.json").replace(' ', "-")),
+            body,
+        );
+        let err = config::parse_repos(&f).unwrap_err();
+        assert!(
+            err.contains("site") && err.contains(key),
+            "{what}: error must name the repo and the offending key '{key}': {err}"
+        );
+    }
+    // The run path's loader refuses the same file (a config error, not a
+    // silent single-repo fallback).
+    let tasks = write_file(&d.join("cfg").join("tasks.json"), ONE_TASK);
+    let workers = write_file(&d.join("cfg").join("workers.json"), ONE_WORKER);
+    let bad = write_file(
+        &d.join("cfg").join("repos.json"),
+        r#"{"repos": {"site": {"path": "../site", "branch": "main", "extra": 1}}}"#,
+    );
+    assert!(config::load_full(&tasks, &workers, Some(bad)).is_err());
+}
+
 /// A declared `touch` entry that no `scope` entry covers is UNPASSABLE BY
 /// CONSTRUCTION — the task must edit a file its own scope forbids — so it
 /// is a hard load error (exit 2 from `af validate`), never a warning. The

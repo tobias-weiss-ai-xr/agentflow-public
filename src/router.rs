@@ -202,6 +202,11 @@ mod tests {
             cost_micros: None,
             contracts: None,
             failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
         }
     }
 
@@ -411,6 +416,11 @@ mod tests {
         // lowered one (a lone failure would score 1/3).
         let infra_fail = Receipt {
             failure_class: Some("infra".into()),
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
             ..receipt("w1", "failed")
         };
         let verdicts: Vec<Receipt> = [infra_fail]
@@ -433,6 +443,11 @@ mod tests {
         // fresh worker's None).
         let agent_fail = Receipt {
             failure_class: Some("agent".into()),
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
             ..receipt("w1", "failed")
         };
         let verdicts: Vec<Receipt> = [agent_fail]

@@ -11,7 +11,12 @@ pub mod config;
 pub mod cost;
 pub mod decision;
 pub mod director;
+/// The evidence pack: one JSON document joining declaration, receipts,
+/// journal and git facts of ONE task.
+pub mod evidence;
 pub mod execute;
+/// Stable schema-v1 JSON Lines export of the selected cost ledger.
+pub mod export;
 pub mod gate;
 pub mod harness;
 pub mod mcp;
