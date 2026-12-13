@@ -17,9 +17,23 @@ pub(crate) fn board_of(cfg: &Config, status: &HashMap<String, TaskStatus>) -> St
             .as_deref()
             .map(|e| e.chars().take(48).collect::<String>()) // chars, not bytes: UTF-8 safe
             .unwrap_or_default();
+        // Tag a task whose LATEST failure is infrastructure (spec:
+        // cli/status-and-inspection-commands): the same classifier the
+        // receipt used, applied to the same reason string, so the tag and
+        // `--json` can never disagree. A gate VERDICT on the work carries no
+        // tag — a broken host is not the same thing as rejected work.
+        let infra = s
+            .last_error
+            .as_deref()
+            .is_some_and(|e| crate::execute::classify_failure(e) == "infra");
+        let state = if infra {
+            format!("{:?}[infra]", s.state)
+        } else {
+            format!("{:?}", s.state)
+        };
         rows.push(format!(
-            "{:<12} {:<9?} {:<8} {}",
-            t.id, s.state, s.attempts, err
+            "{:<12} {:<9} {:<8} {}",
+            t.id, state, s.attempts, err
         ));
     }
     rows.join("\n")

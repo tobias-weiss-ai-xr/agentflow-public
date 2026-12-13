@@ -91,19 +91,22 @@ is 0-or-1 noise, so a lone failure scores 1/3 (not 0) and a lone win 2/3
 (not 1), converging to the empirical rate as attempts accumulate; the display
 trust column in `af cost` SHALL keep showing the RAW rate — measured data
 stays measured, the smoothed mean is the routing term only. A strictly higher
-score SHALL always win: measured reliability never yields to a declared
-expense assumption — cost-per-task is confounded by task difficulty (the hard
-work goes to the trusted worker), so a cost term in the score itself would
-penalise a worker for being given the hard tasks and starve it. A score tie
-within a small tolerance SHALL prefer the worker with the strictly cheaper
-DECLARED cost basis (`params_b` / `price_per_mtok_usd`) when the two bases
-are comparable; when the costs do not decide — bases incomparable or equal —
-the tie SHALL go to the worker with the strictly lower MEAN wall-clock
-duration over its VERDICT attempts (`merged` or `failed`; an `interrupted`
-receipt's duration is a placeholder, never a measurement, and SHALL NOT enter
-the mean); remaining ties SHALL break in config order, so a fresh state with
-no declared bases reproduces the previous first-free behavior exactly. The
-full tie-break ordering is therefore trust > declared price > duration >
+score SHALL always win: measured reliability never yields to a declared or
+assumed expense assumption — cost-per-task is confounded by task difficulty
+(the hard work goes to the trusted worker), so a cost term in the score itself
+would penalise a worker for being given the hard tasks and starve it. A score
+tie within a small tolerance SHALL prefer the worker with the strictly cheaper
+EFFECTIVE cost basis — the worker's own DECLARED basis (`params_b` /
+`price_per_mtok_usd`) or, when neither is declared, the campaign's
+`defaults.assume_price_per_mtok_usd` (an assumed price; the assumption never
+outranks an own declaration) — when the two bases are comparable; when the
+costs do not decide — bases incomparable or equal — the tie SHALL go to the
+worker with the strictly lower MEAN wall-clock duration over its VERDICT
+attempts (`merged` or `failed`; an `interrupted` receipt's duration is a
+placeholder, never a measurement, and SHALL NOT enter the mean); remaining
+ties SHALL break in config order, so a fresh state with no declared bases and
+no assumption reproduces the previous first-free behavior exactly. The full
+tie-break ordering is therefore trust > effective cost basis > duration >
 config order. Duration, like cost, is a tie-break ONLY and never a score
 term: wall-clock is confounded by task difficulty (the hard tasks go to
 the trusted worker), so a duration term in the score itself would
@@ -141,27 +144,33 @@ disqualify a worker outright.
 
 #### Scenario: cheaper worker wins a score tie
 
-GIVEN two free workers with identical recorded stats (their scores tie) whose declared cost bases are comparable, and the cheaper one is not first in config order
+GIVEN two free workers with identical recorded stats (their scores tie) whose effective cost bases are comparable — each worker's own declared basis, or the campaign's assumed price where it declares neither — and the cheaper one is not first in config order
 WHEN both are free
 THEN the cheaper worker is chosen.
 
 #### Scenario: a strictly better score beats a cheaper competitor
 
-GIVEN a free worker with a strictly better win rate whose declared cost basis is more expensive than its competitor's
+GIVEN a free worker with a strictly better win rate whose effective cost basis is more expensive than its competitor's
 WHEN both are free
 THEN the better-scoring worker is chosen; cost never overrides measured trust.
 
 #### Scenario: incomparable bases keep config order
 
-GIVEN a score tie where one worker declares a price and the other only a parameter count, or where either worker declares no cost basis at all
+GIVEN a score tie where one worker's effective basis is a price and the other's is a parameter count, or where either worker has no effective basis at all (no own declaration and no campaign assumption)
 WHEN a task dispatches
 THEN config order decides; a price is never converted into a parameter count.
 
+#### Scenario: assumed price makes an undeclared worker comparable
+
+GIVEN a score tie where one worker declares `price_per_mtok_usd` and the other declares neither basis, and the `defaults` block declares `assume_price_per_mtok_usd`
+WHEN a task dispatches
+THEN the two effective bases are both prices and comparable: the cheaper one wins the tie (the undeclared worker no longer falls through to duration or config order).
+
 #### Scenario: faster worker wins only when trust and cost tie
 
-GIVEN two free workers whose scores tie, whose declared cost bases do not decide the tie (both undeclared, or equal), and whose mean verdict-attempt durations differ
+GIVEN two free workers whose scores tie, whose effective cost bases do not decide the tie (both absent, or equal), and whose mean verdict-attempt durations differ
 WHEN a task dispatches
-THEN the worker with the strictly lower mean duration is chosen regardless of config order, while a strictly better trust score or a strictly cheaper declared price still beats a faster worker; a worker with no duration history never displaces the incumbent (config order stands), and an `interrupted` receipt never enters the mean.
+THEN the worker with the strictly lower mean duration is chosen regardless of config order, while a strictly better trust score or a strictly cheaper effective cost basis still beats a faster worker; a worker with no duration history never displaces the incumbent (config order stands), and an `interrupted` receipt never enters the mean.
 
 ### Requirement: Cascade (escalation) routing
 

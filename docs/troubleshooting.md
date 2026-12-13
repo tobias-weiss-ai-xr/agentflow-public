@@ -128,6 +128,64 @@ scope and gate, and merges it if it passes — the agent is never re-invoked.
 The next `af run` also auto-reuses archived work when the scope still
 matches, so a rejected branch can land itself on retry.
 
+A turn-cap continuation and an attempt that replaces an **interrupted** one
+go further: their worktree is cut at that archive when the task's current
+scope covers it, so the committed work is in the tree from the first second
+instead of being re-derived. The retry prompt says so explicitly — either
+that the work is already present, or the archive's name plus the command to
+restore it. If you see `work kept on branch …` in a receipt, that is the
+archive; `af recover --task ID --attempt N` names it too.
+
+## Gate failures: a verdict or a broken host?
+
+The two look alike in a receipt and mean opposite things. `af` classifies
+them by the gate's OWN evidence:
+
+| What the gate did | `failure_class` | What it costs |
+|---|---|---|
+| Ran and rejected the work (any exit status, any output — including none) | `agent` | One attempt, and a verdict on the work |
+| Could not evaluate the work at all | `infra` | One attempt, plus a **budget credit** |
+
+Infrastructure means one of: the gate's output names `No space left on
+device`, `StorageFull`, `os error 28` or `command not found`; its exit status
+is `126`, `127` or `128` and above (the gate binary could not run, or died to
+a signal); or it has no exit status at all because the accept timeout killed
+it. The status board tags these `[infra]`.
+
+An infrastructure failure does not spend the task's retry budget: the ceiling
+rises by one, at most twice per task. So a task can reach
+`max_attempts + 2` gate attempts on a host that broke, was fixed, and broke
+again — and an endlessly broken host still terminates instead of looping.
+A gate that ran and rejected the work spends the budget like any other
+failure, and its same-run archive is treated as judged.
+
+**A silent gate is a verdict, not an infrastructure failure.** An acceptance
+command built from `grep -q` alone prints NOTHING when it fails, so the
+receipt reads `(gate produced no output; exit 1)` — which looks like a broken
+gate and is not. The work was rejected. Write acceptance commands that echo
+what failed:
+
+```sh
+# wrong: a rejection is indistinguishable from a broken gate
+test -f DONE.txt && grep -q TODO src/lib.rs
+
+# right: the receipt names the failing step
+test -f DONE.txt || { echo "DONE.txt missing"; exit 1; }
+```
+
+### Fixing a full or exhausted gate host
+
+The gates run on a build host reached over ssh. When its disk or inodes fill,
+every gate fails the same way and every task burns attempts on it:
+
+```sh
+ssh <build-host> 'df -h /tmp; df -i /tmp; df -h ~'
+```
+
+Clear the scratch space (stale worktrees, `target/` directories, old test
+repositories) and re-run. `af` will not merge anything the gate could not
+evaluate, so nothing is lost by fixing the host first.
+
 ## Cleaning up after crashed runs
 
 A `kill -9`, OOM, or lost machine leaves orphaned worktrees and branches

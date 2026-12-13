@@ -126,6 +126,7 @@ fn reuse_archived_branch(
     task: &crate::config::Task,
     branch: &str,
     status: &mut HashMap<String, TaskStatus>,
+    gate_verdicts: &super::gate_verdicts::GateVerdictsRef,
 ) -> ReuseOutcome {
     let repo = cfg.repo_dir_for(task, &st.repo_dir);
     // The archived branch was cut from the base recorded for the attempt
@@ -169,6 +170,14 @@ fn reuse_archived_branch(
     let mut gate_proof: Option<GateProof> = None;
     if !task.manual {
         if let Some(accept) = &task.accept {
+            // The gate RUNS here, always: this path is the judgment being
+            // sought, and answering it from a remembered verdict would freeze
+            // a flaky gate's first answer for the whole run (a gate that fails
+            // once and passes on a retry is a real, observed pattern — see
+            // `gate_flake_retry_does_not_rerun_the_agent`). What it DOES
+            // record is the answer, so an attempt that later attaches to the
+            // same commit is not gated a second time for the same question.
+            let sha = worktree::head_sha(&wt.path).ok();
             let gate_out = gate::run_accept(
                 accept,
                 &wt.path,
@@ -176,6 +185,16 @@ fn reuse_archived_branch(
                 Duration::from_secs(cfg.defaults.accept_timeout_s),
                 task.gate_replay,
             );
+            if let Some(sha) = &sha {
+                gate_verdicts.record(
+                    &task.id,
+                    sha,
+                    super::gate_verdicts::Verdict {
+                        exit: gate_out.code,
+                        tail: super::gate_verdicts::bounded_tail(&gate_out),
+                    },
+                );
+            }
             // Provenance: the proof of THIS gate run rides the recovered
             // receipt whether the gate passes or fails.
             gate_proof = Some(gate::gate_proof(&gate_out));
@@ -276,6 +295,11 @@ pub(crate) fn reuse_before_dispatch(
     task: &crate::config::Task,
     status: &mut HashMap<String, TaskStatus>,
     considered: &mut HashSet<String>,
+    // One gate verdict per (task, commit) per run: this path RECORDS what the
+    // gate answered so the attempt that may follow it on the same commit is
+    // not gated a second time (spec:
+    // lifecycle/a-gate-verdict-is-remembered-per-commit-for-the-run).
+    gate_verdicts: &super::gate_verdicts::GateVerdictsRef,
 ) -> bool {
     if matches!(
         status.get(&task.id).map(|s| &s.state),
@@ -300,7 +324,15 @@ pub(crate) fn reuse_before_dispatch(
     if status
         .get(&task.id)
         .and_then(|s| s.last_error.as_deref())
-        .is_some_and(|e| e.contains("acceptance gate failed"))
+        .is_some_and(|e| {
+            e.contains("acceptance gate failed")
+                // …UNLESS the gate could not evaluate the work at all (a
+                // host fault, or the accept timeout killing it): no verdict
+                // exists, so its same-run archive stays salvageable and the
+                // task is NOT burned (spec:
+                // lifecycle/pre-dispatch-reuse-of-an-archived-branch).
+                && !crate::execute::gate_infra_failure_or_none(e)
+        })
     {
         considered.insert(task.id.clone());
         return false;
@@ -326,7 +358,7 @@ pub(crate) fn reuse_before_dispatch(
         // Already judged this exact archive this run: never re-judge it.
         return false;
     }
-    match reuse_archived_branch(cfg, st, merge_locks, task, &branch, status) {
+    match reuse_archived_branch(cfg, st, merge_locks, task, &branch, status, gate_verdicts) {
         ReuseOutcome::Reused => {
             println!(
                 "\u{21ba} {} reused archived branch {} (scope allows it; gate re-run, agent not re-run)",

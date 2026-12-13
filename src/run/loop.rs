@@ -323,6 +323,25 @@ fn reap(
         if s.dispatched_attempt.take().is_none() {
             s.attempts += 1;
         }
+        // A failure that produced NO verdict on the work raises the ceiling
+        // instead of spending the budget (spec:
+        // state/failure-class-on-receipts): a gate that could not evaluate
+        // the work, or an attempt an orchestrator exit interrupted. Bounded
+        // at BUDGET_CREDIT_MAX so a permanently broken host cannot loop.
+        if let Outcome::Failed(reason) = &outcome {
+            if crate::execute::gate_infra_failure_or_none(reason) {
+                let before = s.budget_credit;
+                s.earn_budget_credit();
+                if s.budget_credit > before {
+                    println!(
+                        "  ⚠ {id}: the gate could not evaluate the work (infrastructure) — \
+                         retry budget credit earned ({}/{})",
+                        s.budget_credit,
+                        crate::state::BUDGET_CREDIT_MAX
+                    );
+                }
+            }
+        }
         match outcome {
             Outcome::Merged => {
                 s.state = TaskState::Done;
@@ -1072,11 +1091,15 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     }
     .max(1);
 
+    // One gate verdict per (task, commit) per run, shared with the pre-dispatch
+    // reuse path exactly like `merge_locks`.
+    let gate_verdicts = crate::run::gate_verdicts::GateVerdicts::new();
     let mut ctx = ExecCtx {
         cfg: cfg.clone(),
         st: st.clone(),
         store: store.clone(),
         merge_locks: merge_locks.clone(),
+        gate_verdicts: gate_verdicts.clone(),
     };
 
     // Cooperative stop + identity (feedback §6.3/§6.4): the pid file names
@@ -1159,6 +1182,9 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
         .cloned()
         .collect();
     let mut router = Router::from_receipts(&verdicts);
+    // The campaign-wide assumed price joins the tie-break's cost comparison,
+    // so a worker that declares nothing is comparable instead of neutral.
+    router.set_assumed_price(cfg.defaults.assume_price_per_mtok_usd);
     // Performance cache: avoid re-reading receipts on every loop iteration.
     // The receipts only change when a new attempt completes (handled by reap),
     // so we update `all_receipts_cache`, `measured_cache` (wall-clock), and
@@ -1617,6 +1643,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                         &t,
                         &mut status,
                         &mut reuse_considered,
+                        &gate_verdicts,
                     )
                 {
                     continue;

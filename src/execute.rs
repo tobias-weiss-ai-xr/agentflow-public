@@ -47,6 +47,12 @@ pub struct ExecCtx {
     pub st: Settings,
     pub store: Store,
     pub merge_locks: worktree::MergeLocks,
+    /// One gate verdict per (task, commit) per run (spec:
+    /// lifecycle/a-gate-verdict-is-remembered-per-commit-for-the-run). The
+    /// pre-dispatch reuse path RECORDS what the gate answered; this attempt
+    /// path CONSULTS before it gates, so a commit already judged this run is
+    /// not judged twice.
+    pub gate_verdicts: crate::run::gate_verdicts::GateVerdictsRef,
 }
 
 /// System env keys the agent child needs to function (PATH, temp dirs, OS
@@ -153,6 +159,11 @@ fn outcome_name(o: &Outcome) -> &'static str {
 /// same reason string with the same function, so replay and runtime always
 /// agree.
 pub fn classify_failure(error: &str) -> &'static str {
+    // TIER 2 first: an acceptance-gate failure is judged by the GATE'S OWN
+    // evidence, never by the 22 signals below. See `gate_infra_failure`.
+    if let Some(class) = gate_infra_failure(error) {
+        return class;
+    }
     let e = error.to_ascii_lowercase();
     const INFRA: [&str; 22] = [
         "worktree",   // `worktree add failed`: the environment broke before the agent started
@@ -191,6 +202,76 @@ pub fn classify_failure(error: &str) -> &'static str {
         }
     }
     "agent"
+}
+
+/// The prefix every acceptance-gate failure carries.
+const GATE_PREFIX: &str = "acceptance gate failed";
+
+/// Signals that the GATE ITSELF could not evaluate the work — as opposed to
+/// the gate having run and REJECTED it. Short and explicit on purpose: a long
+/// list would start matching the work's own compile errors, which is exactly
+/// the bug this replaces (af-evidence ISSUE-4 flipped a real verdict to
+/// `infra` because the gate's tail contained `cannot`, and ISSUE-5B stayed
+/// `agent` because its gate died on `StorageFull`).
+const GATE_INFRA: [&str; 4] = [
+    "no space left on device",
+    "storagefull",
+    "os error 28",
+    "command not found",
+];
+
+/// Classify an acceptance-gate failure by the gate's OWN evidence.
+///
+/// `Some("infra")` when the gate could not evaluate the work at all:
+///
+/// * its output tail names a host fault ([`GATE_INFRA`]);
+/// * its exit status is one the GATE BINARY could not produce by rejecting
+///   work — 126 (not executable), 127 (not found) or 128+ (killed by a
+///   signal, or a git-style fatal);
+/// * it has NO exit status at all: the accept timeout killed it, which the
+///   reason renders as `exit -`.
+///
+/// `Some("agent")` when the gate ran and produced a verdict — including the
+/// silent case `(gate produced no output; exit 1)`: a chain of `grep -q`
+/// behaves exactly so, and a quiet failing grep IS that marker. That was
+/// af-evidence EV-5-DOCS, where five attempts were lost to an
+/// undiagnosable rejection that was in fact a real verdict.
+///
+/// `None` for anything that is not a gate failure, so the caller falls
+/// through to the signal table.
+pub fn gate_infra_failure(error: &str) -> Option<&'static str> {
+    let rest = error.strip_prefix(GATE_PREFIX)?;
+    // "acceptance gate failed (exit N): <body>" — parse the status, then the
+    // body. A missing or unparsable status is the timeout's `exit -`.
+    let Some(open) = rest.find('(') else {
+        return Some("agent");
+    };
+    let Some(close) = rest.find(')') else {
+        return Some("agent");
+    };
+    let status = &rest[open + 1..close];
+    let body = rest[close + 1..].trim_start();
+    let code: Option<i32> = status.trim().strip_prefix("exit ")?.trim().parse().ok();
+    // No exit status at all: killed by the accept timeout, never a verdict.
+    let Some(code) = code else {
+        return Some("infra");
+    };
+    if code == 126 || code == 127 || code >= 128 {
+        return Some("infra");
+    }
+    let lower = body.to_ascii_lowercase();
+    if GATE_INFRA.iter().any(|sig| lower.contains(sig)) {
+        return Some("infra");
+    }
+    // The gate ran with an ordinary status: whatever it printed is a verdict.
+    Some("agent")
+}
+
+/// Whether a failed attempt's reason says the gate could not EVALUATE the
+/// work (as opposed to rejecting it). Used where a verdict must not be spent:
+/// the pre-dispatch fallback and the retry-budget credit.
+pub fn gate_infra_failure_or_none(error: &str) -> bool {
+    gate_infra_failure(error) == Some("infra")
 }
 
 /// The agent's own diagnosis: the LAST non-empty line of its combined
@@ -427,6 +508,32 @@ fn failure_context(receipts: &[Receipt], task_id: &str, attempt: u32) -> Option<
     Some(out)
 }
 
+/// The KEPT-WORK section of a retry prompt, or `None` when there is nothing
+/// to say. Three cases (spec: lifecycle/kept-work-is-named-in-the-retry-prompt):
+///
+/// * the attempt's worktree was CUT at an archive (the commits are already
+///   present) — say so and name the branch, with NO restore instruction;
+/// * kept work exists but was not seeded (out of the task's current scope, or
+///   the attempt path cannot seed it) — name the branch and give the restore
+///   command, because the worktree starts WITHOUT it;
+/// * nothing kept — no section at all, so attempt 1 and a genuinely fresh
+///   retry read exactly as before.
+///
+/// The instruction is advice, never a shortcut: the acceptance gate judges
+/// whatever the agent does.
+fn kept_work_context(kept: Option<(&str, bool)>) -> Option<String> {
+    let (branch, seeded) = kept?;
+    if seeded {
+        Some(format!(
+            "\n\n## Work already in your worktree\n\n             A previous attempt of this task committed work that is ALREADY              present in your worktree: your branch was cut from the archived              branch `{branch}`. Continue from it — do not restart from              scratch and do not re-derive what is already committed.\n"
+        ))
+    } else {
+        Some(format!(
+            "\n\n## Work kept from a previous attempt\n\n             A previous attempt of this task committed work that your              worktree does NOT contain. It is preserved on the archived              branch `{branch}`. Restore it before continuing — \n             `git cherry-pick <oldest>^..{branch}` or `git checkout {branch} -- .`              — then finish the task. Never restart from scratch when this              branch has the work.\n"
+        ))
+    }
+}
+
 /// Hard ceiling for turn-cap escalation. The point is that a turn-cap death
 /// must never repeat at the SAME cap; a config knob for higher ceilings is
 /// speculative. ponytail: env knob only if long-horizon tasks ever need >128.
@@ -566,13 +673,27 @@ fn execute_attempt(
     // per-attempt). A pinned branch that does not exist fails the attempt
     // right here, through the worktree error path.
     let pinned = ctx.cfg.repo_branch(&task.repo);
+    // Kept work (spec: lifecycle/turn-cap-continuation-attempt,
+    // lifecycle/interrupted-work-is-kept-and-resumed): when the task has an
+    // archive whose committed work the CURRENT scope covers, the attempt
+    // branch starts at ITS TIP, so the paid work is present in the worktree
+    // instead of being re-derived. Scope-gated, never pre-gated (the
+    // acceptance gate judges the result like any other commit).
+    let seed = seed_from_archives(
+        &repo,
+        &ctx.st.branch_prefix,
+        id,
+        &task.scope,
+        pinned.as_deref(),
+    );
+    let seed_start = seed.as_ref().map(|s| s.branch.as_str());
     let (wt, reused) = if is_continuation {
         match worktree::create_from(
             &repo,
             &ctx.st.worktree_root,
             id,
             &ctx.st.branch_prefix,
-            pinned.as_deref(),
+            seed_start.or(pinned.as_deref()),
         ) {
             Ok(w) => (w, false),
             Err(e) => return (Outcome::Failed(e), Spend::default(), None),
@@ -684,13 +805,29 @@ fn execute_attempt(
                     ));
                 }
             }
-            render_prompt(
+            // Kept work: the seed cut this worktree (the work is present),
+            // or an archive exists that this worktree does NOT contain (the
+            // agent must restore it). Either way the prompt says so. Owned
+            // here so the borrowed &str below outlives the render call.
+            let owned_kept = match seed.as_ref() {
+                Some(s) => Some((s.branch.clone(), s.seeded)),
+                None => {
+                    // Not seeded: name the newest archive anyway, so the
+                    // agent is told the work exists instead of restarting.
+                    let branches = worktree::archived_branches(&repo, &ctx.st.branch_prefix);
+                    worktree::newest_archived_branch(&branches, &ctx.st.branch_prefix, id)
+                        .map(|b| (b, false))
+                }
+            };
+            let kept = owned_kept.as_ref().map(|(b, seeded)| (b.as_str(), *seeded));
+            render_prompt_with_kept_work(
                 &ctx.st,
                 task,
                 worker,
                 context.as_deref(),
                 attempt,
                 ctx.cfg.defaults.max_attempts,
+                kept,
             )
         };
         if let Some(c) = prior_context.as_deref() {
@@ -1600,13 +1737,56 @@ fn run_acceptance_gate(
     }
     let accept = task.accept.as_deref()?;
     append("-- gate --");
-    let gate_out = gate::run_accept(
-        accept,
-        wt_path,
-        &ctx.st.gate_env,
-        Duration::from_secs(ctx.cfg.defaults.accept_timeout_s),
-        task.gate_replay,
-    );
+    // One verdict per commit per run (spec:
+    // lifecycle/a-gate-verdict-is-remembered-per-commit-for-the-run): the
+    // pre-dispatch reuse path may already have judged THIS commit, and asking
+    // again has no new information in it. The remembered answer is rendered
+    // exactly as a fresh gate would be, so the receipt, the failure class and
+    // the prompt are unchanged — only the wall-clock differs. The reuse path
+    // records and never consults, so a flaky gate is never frozen here.
+    let sha = crate::worktree::head_sha(wt_path).ok();
+    let remembered = sha
+        .as_ref()
+        .and_then(|sha| ctx.gate_verdicts.get(&task.id, sha));
+    let gate_out = match remembered {
+        Some(hit) => {
+            append(&format!(
+                "-- gate verdict remembered for {} (exit {}): --",
+                sha.as_deref().unwrap_or("?"),
+                hit.exit
+                    .map(|e| e.to_string())
+                    .unwrap_or_else(|| "-".into())
+            ));
+            if !hit.tail.is_empty() {
+                append(&hit.tail);
+            }
+            CmdOut {
+                kind: if hit.passed() {
+                    crate::subprocess::CmdKind::Success
+                } else {
+                    crate::subprocess::CmdKind::NonZero
+                },
+                code: hit.exit,
+                stdout: String::new(),
+                stderr: hit.tail.clone(),
+            }
+        }
+        None => {
+            let out = gate::run_accept(
+                accept,
+                wt_path,
+                &ctx.st.gate_env,
+                Duration::from_secs(ctx.cfg.defaults.accept_timeout_s),
+                task.gate_replay,
+            );
+            // NOT recorded: an attempt's own gate is the judgment for ITS
+            // commit, and a flaky gate can answer differently the next time
+            // the same commit is asked about. Only the pre-dispatch reuse
+            // path records (see `reuse_archived_branch`), which is the one
+            // case where a later question is provably the same question.
+            out
+        }
+    };
     // Provenance (spec: state/receipt-provenance): the proof of THIS gate
     // run rides the receipt whether the gate passes or fails.
     prov.gate = Some(gate::gate_proof(&gate_out));
@@ -1852,6 +2032,114 @@ pub(crate) fn scope_violations(changed: &[String], scope: &[String]) -> Vec<Stri
         .collect()
 }
 
+/// What a previous attempt of THIS task left behind that the next attempt
+/// can start from, and whether that work is already in the worktree.
+///
+/// A capped or interrupted attempt archives its committed work on a
+/// `<prefix>/<id>-rejected-…` branch and then has that branch (and its
+/// worktree) cleared. Without this, the next attempt starts from an empty
+/// tree and re-derives work it already paid for — the single largest waste
+/// in the af-evidence campaign (ISSUE-5A attempt 1 hit the turn cap with
+/// five healthy wip commits; the continuation re-derived them).
+///
+/// Seeding is decided WITHOUT the acceptance gate: the gate runs at the end
+/// of the attempt like any other work, and a seed is judged by it like any
+/// other commit. Scope decides seedability — an archive whose changed paths
+/// the task's CURRENT `scope` does not cover is never seeded, because
+/// seeding it would put out-of-scope work into the attempt (the same rule
+/// pre-dispatch reuse applies, through the same [`scope_violations`]
+/// matcher the scheduler enforces with).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Seed {
+    /// The archive to start the attempt branch at.
+    pub branch: String,
+    /// `true` when the worktree was CUT at that branch (the commits are
+    /// already present, so the prompt must not tell the agent to restore
+    /// them); `false` when the archive exists but was NOT seeded (the agent
+    /// has to restore it by hand).
+    pub seeded: bool,
+}
+
+/// The newest archive of `id` whose committed work the task's CURRENT scope
+/// covers, as a seed for a FRESH worktree. `None` when there is no archive
+/// or none of them is in scope.
+///
+/// `base` is the branch the archive's changed paths are measured against —
+/// the same base the attempt's own scope check uses, so a path that is in
+/// scope for the attempt is in scope for the seed. Best-effort: a git error
+/// yields `None` (no seed), never a failed attempt — losing a seed costs
+/// time, losing an attempt costs money.
+pub fn seed_from_archives(
+    repo: &Path,
+    prefix: &str,
+    id: &str,
+    scope: &[String],
+    base: Option<&str>,
+) -> Option<Seed> {
+    let branches = worktree::archived_branches(repo, prefix);
+    let archive = worktree::newest_archived_branch(&branches, prefix, id)?;
+    let base = base.unwrap_or("HEAD");
+    // The archive's own changed paths, measured against the attempt's base.
+    // A branch with no commits beyond base has nothing to seed.
+    let ahead = git_ahead(repo, base, &archive)?;
+    if ahead == 0 {
+        return None;
+    }
+    let changed = changed_paths_of_branch(repo, base, &archive)?;
+    if !scope_violations(&changed, scope).is_empty() {
+        return None;
+    }
+    Some(Seed {
+        branch: archive,
+        seeded: true,
+    })
+}
+
+/// Run one read-only git query against `repo` and return its trimmed stdout.
+/// `None` on any git failure: every caller here treats a seed as a courtesy,
+/// so a git error costs an opportunity, never an attempt.
+fn git_query(repo: &Path, args: &[&str]) -> Option<String> {
+    let owned: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+    let out = crate::subprocess::run(
+        "git",
+        &owned,
+        Some(repo),
+        // LC_ALL=C, like every other git call here: a de_DE orchestrator
+        // must not change what these queries return.
+        &[("LC_ALL".to_string(), "C".to_string())],
+        crate::subprocess::EnvMode::Inherit,
+        Duration::from_secs(60),
+    );
+    if !out.passed() {
+        return None;
+    }
+    Some(out.stdout.trim().to_string())
+}
+
+/// Commits `branch` has beyond `base` (0 when it has none). `None` on a git
+/// error.
+fn git_ahead(repo: &Path, base: &str, branch: &str) -> Option<u32> {
+    git_query(repo, &["rev-list", "--count", &format!("{base}..{branch}")])?
+        .parse()
+        .ok()
+}
+
+/// Paths `branch` changes relative to `base` — the archive equivalent of
+/// [`changed_paths`], which reads a checked-out worktree.
+fn changed_paths_of_branch(repo: &Path, base: &str, branch: &str) -> Option<Vec<String>> {
+    git_query(
+        repo,
+        &["diff", "--name-only", &format!("{base}...{branch}")],
+    )
+    .map(|out| {
+        out.lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect()
+    })
+}
+
 /// Full agent child argv: optional sandbox wrapper prefix, then the CLI and
 /// its arguments (sandbox layer 3; pure for testing).
 /// Director consultation through a CLI worker (spec:
@@ -2045,6 +2333,23 @@ pub fn render_prompt(
     attempt: u32,
     max_attempts: u32,
 ) -> String {
+    render_prompt_with_kept_work(st, task, worker, context, attempt, max_attempts, None)
+}
+
+/// [`render_prompt`] plus the kept-work fact: `Some((branch, seeded))` when
+/// the task has work preserved from an earlier attempt, where `seeded` says
+/// whether the worktree was CUT at that branch (the work is present) or not
+/// (the agent must restore it). `None` — every existing caller and the
+/// default — renders no kept-work section at all.
+pub fn render_prompt_with_kept_work(
+    st: &Settings,
+    task: &crate::config::Task,
+    worker: &Worker,
+    context: Option<&str>,
+    attempt: u32,
+    max_attempts: u32,
+    kept_work: Option<(&str, bool)>,
+) -> String {
     // A configured template wins; if it is unreadable/missing we fall back
     // to the built-in DEFAULT_PROMPT (which carries every placeholder).
     let custom = match read_prompt_template(&st.prompt_file) {
@@ -2084,6 +2389,10 @@ pub fn render_prompt(
     // otherwise the block is appended at the end (legacy placement).
     // Attempt 1 has no block, so the token renders empty.
     let previous_error = context.unwrap_or("");
+    // Kept work (spec: lifecycle/kept-work-is-named-in-the-retry-prompt):
+    // rendered next to the previous-error block so a retry is told about the
+    // archived work whether or not the error text mentions it.
+    let kept_work = kept_work_context(kept_work).unwrap_or_default();
     // spec: worker-context-memory-mcp — attempt facts and capability
     // conditionals. `{{ATTEMPT}}`/`{{MAX_ATTEMPTS}}` orient a retry; the
     // `{{#CONFLICT}}` rebase section renders ONLY for a merge-conflict
@@ -2104,6 +2413,7 @@ pub fn render_prompt(
         ("{{PROVIDER}}", worker.provider.as_str()),
         ("{{CONTEXT}}", task_context.as_deref().unwrap_or("")),
         ("{{PREVIOUS_ERROR}}", previous_error),
+        ("{{KEPT_WORK}}", kept_work.as_str()),
         ("{{ATTEMPT}}", attempt_facts.as_str()),
         ("{{MAX_ATTEMPTS}}", max_attempts_facts.as_str()),
         ("{{NOTES}}", task.notes.as_deref().unwrap_or("")),
@@ -2182,6 +2492,12 @@ pub fn render_prompt(
             .is_none_or(|t| !t.contains("{{PREVIOUS_ERROR}}"))
     {
         out.push_str(previous_error);
+    }
+
+    // KEPT_WORK fallback: same rule — a template without the token still gets
+    // the section appended, and a template with nothing kept gets nothing.
+    if !kept_work.is_empty() && custom.as_ref().is_none_or(|t| !t.contains("{{KEPT_WORK}}")) {
+        out.push_str(&kept_work);
     }
 
     out
@@ -2272,7 +2588,7 @@ fn render_conditional_section(rendered: &str, name: &str, active: bool) -> Strin
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::Settings;
+    use crate::config::{Settings, Task};
     use crate::subprocess::CmdKind;
     use std::path::PathBuf;
 
@@ -2523,6 +2839,129 @@ mod tests {
         );
     }
 
+    // spec: lifecycle/kept-work-is-named-in-the-retry-prompt
+    // spec: lifecycle/kept-work-is-named-in-the-retry-prompt#a-seeded-attempt-says-the-work-is-present
+    #[test]
+    fn kept_work_names_the_seeded_branch_without_a_restore_instruction() {
+        let out = kept_work_context(Some(("tf/A-rejected-3-100", true))).unwrap();
+        assert!(
+            out.contains("tf/A-rejected-3-100"),
+            "names the branch: {out}"
+        );
+        assert!(out.contains("ALREADY"), "says the work is present: {out}");
+        assert!(
+            !out.contains("cherry-pick") && !out.contains("git checkout"),
+            "a seeded attempt gets NO restore instruction: {out}"
+        );
+    }
+
+    // spec: lifecycle/kept-work-is-named-in-the-retry-prompt#retry-prompt-names-the-kept-branch
+    #[test]
+    fn kept_work_gives_a_restore_instruction_when_not_seeded() {
+        let out = kept_work_context(Some(("tf/A-rejected-3-100", false))).unwrap();
+        assert!(
+            out.contains("tf/A-rejected-3-100"),
+            "names the branch: {out}"
+        );
+        assert!(
+            out.contains("git cherry-pick <oldest>^..tf/A-rejected-3-100"),
+            "gives the cherry-pick form: {out}"
+        );
+        assert!(
+            out.contains("git checkout tf/A-rejected-3-100 -- ."),
+            "gives the checkout form: {out}"
+        );
+        assert!(
+            out.contains("does NOT contain"),
+            "says the worktree lacks it: {out}"
+        );
+    }
+
+    // spec: lifecycle/turn-cap-continuation-attempt#continuation-without-kept-work-starts-fresh
+    #[test]
+    fn kept_work_is_absent_when_nothing_was_kept() {
+        assert_eq!(kept_work_context(None), None);
+    }
+
+    #[test]
+    fn render_prompt_substitutes_the_kept_work_token() {
+        let st = Settings::default();
+        let task = Task {
+            id: "A".into(),
+            title: "t".into(),
+            ..Default::default()
+        };
+        let worker = Worker {
+            name: "w".into(),
+            ..Default::default()
+        };
+        // Without the fact: no section at all.
+        let plain = render_prompt(&st, &task, &worker, None, 2, 3);
+        assert!(
+            !plain.contains("## Work kept") && !plain.contains("## Work already"),
+            "nothing kept renders no section: {plain}"
+        );
+        // Seeded: the work-is-present section.
+        let seeded = render_prompt_with_kept_work(
+            &st,
+            &task,
+            &worker,
+            None,
+            2,
+            3,
+            Some(("tf/A-rejected-1-5", true)),
+        );
+        assert!(seeded.contains("## Work already in your worktree"));
+        assert!(seeded.contains("tf/A-rejected-1-5"));
+        // Not seeded: the restore section.
+        let unseeded = render_prompt_with_kept_work(
+            &st,
+            &task,
+            &worker,
+            None,
+            2,
+            3,
+            Some(("tf/A-rejected-1-5", false)),
+        );
+        assert!(unseeded.contains("## Work kept from a previous attempt"));
+        assert!(unseeded.contains("git cherry-pick"));
+    }
+
+    #[test]
+    fn render_prompt_appends_kept_work_for_a_template_without_the_token() {
+        let dir = std::env::temp_dir().join(format!("af-kept-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let tpl = dir.join("tpl.md");
+        std::fs::write(&tpl, "TASK {{TASK_ID}}").unwrap();
+        let st = Settings {
+            prompt_file: tpl.clone(),
+            ..Default::default()
+        };
+        let task = Task {
+            id: "A".into(),
+            title: "t".into(),
+            ..Default::default()
+        };
+        let worker = Worker {
+            name: "w".into(),
+            ..Default::default()
+        };
+        let out = render_prompt_with_kept_work(
+            &st,
+            &task,
+            &worker,
+            None,
+            2,
+            3,
+            Some(("tf/A-rejected-1-5", false)),
+        );
+        assert!(
+            out.contains("git cherry-pick"),
+            "a template without the token still gets the section: {out}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn failure_context_first_attempt_has_no_block() {
         assert!(failure_context(&[], "A", 1).is_none());
@@ -2706,6 +3145,87 @@ mod tests {
         for e in agent {
             assert_eq!(classify_failure(e), "agent", "expected agent for: {e}");
         }
+    }
+
+    // spec: state/failure-class-on-receipts#a-gate-verdict-is-never-reclassified-by-its-own-output
+    #[test]
+    fn a_gate_verdict_is_never_reclassified_by_its_own_output() {
+        // The af-evidence bug: the 22 signals ran against the WHOLE reason,
+        // gate tail included, so a gate that merely PRINTED one of those
+        // words while rejecting the work flipped a real verdict to `infra`.
+        let verdicts = [
+            "acceptance gate failed (exit 1): error[E0425]: cannot find value `x`",
+            "acceptance gate failed (exit 1): error: unable to find missing dependency",
+            "acceptance gate failed (exit 1): test timed out waiting for the service",
+            "acceptance gate failed (exit 1): connection refused by the fixture",
+            "acceptance gate failed (exit 1): worktree mismatch in the checkout",
+            "acceptance gate failed (exit 1): killed by the test harness",
+        ];
+        for e in verdicts {
+            assert_eq!(
+                classify_failure(e),
+                "agent",
+                "a gate verdict stays a verdict, whatever it printed: {e}"
+            );
+        }
+    }
+
+    // spec: lifecycle/pre-dispatch-reuse-of-an-archived-branch#a-gate-infrastructure-failure-keeps-the-archive-salvageable
+    // spec: state/failure-class-on-receipts#a-gate-infrastructure-failure-does-not-spend-the-budget
+    // spec: state/failure-class-on-receipts#a-gate-that-could-not-run-is-infrastructure
+    #[test]
+    fn a_gate_that_could_not_run_is_infrastructure() {
+        let infra = [
+            // af-evidence ISSUE-5B attempt 3: every test panicked on a full
+            // filesystem — the gate evaluated NOTHING and cost 3,079 s.
+            "acceptance gate failed (exit 1): thread 'main' panicked at StorageFull",
+            "acceptance gate failed (exit 1): No space left on device",
+            "acceptance gate failed (exit 1): os error 28 (No space left on device)",
+            // The gate binary could not start.
+            "acceptance gate failed (exit 127): scripts/af-gate-remote.sh: command not found",
+            "acceptance gate failed (exit 126): permission denied",
+            // Killed by a signal / the accept timeout (no status at all).
+            "acceptance gate failed (exit 137): (killed)",
+            "acceptance gate failed (exit -): (accept timeout)",
+        ];
+        for e in infra {
+            assert_eq!(
+                classify_failure(e),
+                "infra",
+                "a gate that could not evaluate the work is infrastructure: {e}"
+            );
+            assert!(gate_infra_failure_or_none(e), "salvageable: {e}");
+        }
+    }
+
+    // spec: state/failure-class-on-receipts#a-silent-gate-is-still-a-verdict
+    #[test]
+    fn a_silent_gate_is_still_a_verdict() {
+        // af-evidence EV-5-DOCS: an acceptance command built from `grep -q`
+        // printed NOTHING when it failed, so five attempts were lost to an
+        // undiagnosable `(gate produced no output; exit 1)`. That marker is a
+        // REAL verdict — a quiet failing grep is the gate rejecting the work —
+        // so it must not be reclassified as infrastructure.
+        let e = "acceptance gate failed (exit 1): (gate produced no output; exit 1)";
+        assert_eq!(
+            classify_failure(e),
+            "agent",
+            "a silent gate rejected the work"
+        );
+        assert!(
+            !gate_infra_failure_or_none(e),
+            "and it does not earn a budget credit"
+        );
+    }
+
+    #[test]
+    fn a_non_gate_reason_falls_through_to_the_signal_table() {
+        // The gate rules apply ONLY to gate reasons; everything else keeps
+        // the 22-signal classification untouched.
+        assert_eq!(gate_infra_failure("agent exited Timeout (code -)"), None);
+        assert_eq!(classify_failure("agent exited Timeout (code -)"), "infra");
+        assert_eq!(gate_infra_failure("scope violation: x outside scope"), None);
+        assert_eq!(classify_failure("scope violation: x"), "agent");
     }
 
     #[test]

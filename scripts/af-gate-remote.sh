@@ -23,6 +23,14 @@
 #                 host's home directory, a relative scp/shell path)
 #   AFGATE_CARGO  directory of the host's cargo (default: $HOME/.cargo/bin,
 #                 expanded on the host)
+#   AFGATE_MIN_INODES  refuse to run when the gate host's /tmp has fewer free
+#                 inodes than this (default: 200000)
+#
+# The host's scratch space is checked BEFORE anything is pushed: cargo, rustc
+# and cargo-llvm-cov all write under TMPDIR, and a full or inode-exhausted
+# /tmp makes every gate fail the same way — an attempt burned on a host fault
+# rather than on the work. The gate also exports a DISK-BACKED TMPDIR for the
+# build itself, so the compile's scratch does not compete with /tmp's tmpfs.
 #
 # The host checkout is reset with --hard and cleaned before every run and is
 # never committed to, so build artefacts live OUTSIDE it: one shared
@@ -85,6 +93,26 @@ case "$mode" in
         ;;
 esac
 
+min_inodes="${AFGATE_MIN_INODES:-200000}"
+
+# Pre-flight on the HOST: refuse before pushing when its scratch space cannot
+# hold a build. An honest gate-infrastructure failure is cheap; a coverage run
+# that dies half-written is not.
+ssh -o BatchMode=yes "$host" "
+  free_inodes=\$(df -Pi /tmp 2>/dev/null | awk 'NR==2 {print \$4}')
+  if [ -z \"\$free_inodes\" ]; then
+    echo \"af-gate-remote: cannot read /tmp inode usage on the gate host\" >&2
+    exit 3
+  fi
+  if [ \"\$free_inodes\" -lt $min_inodes ]; then
+    echo \"af-gate-remote: gate host /tmp has only \$free_inodes free inodes (< \$min_inodes) — a gate run here cannot produce a verdict. Free scratch space (stale worktrees, target dirs, old test repositories) and retry.\" >&2
+    exit 3
+  fi
+" || exit 3
+
+# A disk-backed TMPDIR for the build itself: the compile's scratch (rustc's
+# incremental dirs, llvm-cov's profraw merge) then lives on the host's disk
+# instead of the /tmp tmpfs whose inodes test scratch exhausts.
 git push -q --force "$host:$base/af-gate-$id.git" HEAD:refs/heads/main
 exec ssh -o BatchMode=yes "$host" \
-    "export PATH=\"$cargo_bin:\$PATH\" CARGO_TARGET_DIR=\"$base/af-gate-target\" CARGO_LLVM_COV_TARGET_DIR=\"$base/af-gate-cov-$id\"; cd \"$base/af-gate-$id\" && git fetch -q origin && git reset -q --hard origin/main && git clean -fdq && $body"
+    "mkdir -p \"$base/af-gate-tmp-$id\"; export PATH=\"$cargo_bin:\$PATH\" TMPDIR=\"$base/af-gate-tmp-$id\" CARGO_TARGET_DIR=\"$base/af-gate-target\" CARGO_LLVM_COV_TARGET_DIR=\"$base/af-gate-cov-$id\"; cd \"$base/af-gate-$id\" && git fetch -q origin && git reset -q --hard origin/main && git clean -fdq && $body"

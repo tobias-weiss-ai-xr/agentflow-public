@@ -16,6 +16,7 @@ pub const UNKNOWN_WORKER: &str = "unknown";
 
 mod cost;
 mod dry_run;
+pub mod gate_verdicts;
 mod r#loop;
 mod recover;
 mod results;
@@ -342,7 +343,21 @@ mod tests {
     }
 
     fn running(attempts: u32, phase: Option<AttemptPhase>) -> TaskStatus {
+        running_with_credits(attempts, phase, 0, 0)
+    }
+
+    /// A running entry that carries the credits and interruption count a
+    /// REAL restart preserves: the state file survives the crash, so the
+    /// budget credits an earlier interruption earned are still there.
+    fn running_with_credits(
+        attempts: u32,
+        phase: Option<AttemptPhase>,
+        budget_credit: u8,
+        interruptions: u8,
+    ) -> TaskStatus {
         TaskStatus {
+            budget_credit,
+            interruptions,
             state: TaskState::Running,
             attempts,
             last_error: None,
@@ -423,6 +438,8 @@ mod tests {
         status.insert(
             "A".into(),
             TaskStatus {
+                budget_credit: 0,
+                interruptions: 0,
                 state: TaskState::Done,
                 attempts: 3,
                 last_error: None,
@@ -439,6 +456,8 @@ mod tests {
         status.insert(
             "B".into(),
             TaskStatus {
+                budget_credit: 0,
+                interruptions: 0,
                 state: TaskState::Failed,
                 attempts: 2,
                 last_error: Some("boom".into()),
@@ -486,6 +505,8 @@ mod tests {
         status.insert(
             "A".into(),
             TaskStatus {
+                budget_credit: 0,
+                interruptions: 0,
                 state: TaskState::Failed,
                 attempts: 2,
                 last_error: Some("nope".into()),
@@ -616,6 +637,8 @@ mod tests {
         status.insert(
             "T".into(),
             TaskStatus {
+                budget_credit: 0,
+                interruptions: 0,
                 state: TaskState::Running,
                 attempts: 1,
                 // The interrupted attempt was already counted at dispatch
@@ -672,16 +695,24 @@ mod tests {
         status.insert(
             "T".into(),
             TaskStatus {
+                // Both interruption credits already earned AND spent: the
+                // ceiling is max_attempts + BUDGET_CREDIT_MAX, so "exhausted"
+                // now means that far, not max_attempts. (A task at exactly
+                // max_attempts with credits unspent is still dispatchable —
+                // that is the point of the credit.)
+                budget_credit: crate::state::BUDGET_CREDIT_MAX,
+                interruptions: crate::state::INTERRUPTION_CREDIT_MAX,
                 state: TaskState::Running,
-                attempts: 3,
-                dispatched_attempt: Some(3),
-                ..running(3, None)
+                attempts: 5,
+                dispatched_attempt: Some(5),
+                ..running(5, None)
             },
         );
         Store::new(st.state_dir.clone()).save(&status).unwrap();
         std::fs::write(st.state_dir.join("af.pid"), format!("{DEAD_PID}\n")).unwrap();
 
-        // max_attempts 3, already 3 counted started attempts → exhausted.
+        // max_attempts 3 + both credits spent = 5 counted started attempts
+        // → exhausted.
         let reconciled = reconcile_stale_run(&cfg, &st, 3);
         assert_eq!(reconciled, 1, "one running task reconciled");
         let persisted = Store::new(st.state_dir.clone()).load();
@@ -857,8 +888,8 @@ mod tests {
             assert_eq!(s.phase, None, "{id} journals from Spawned again");
             assert_eq!(
                 s.last_error.as_deref(),
-                Some("previous run interrupted"),
-                "{id} records why it was rewound"
+                Some("previous run interrupted (budget credit 1/2)"),
+                "{id} records why it was rewound (and the credit it earned)"
             );
         }
         assert_eq!(
@@ -873,6 +904,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    // spec: lifecycle/interrupted-work-is-kept-and-resumed#interrupted-budget-is-bounded-not-free
+    // spec: state/stale-run-reconciliation#interrupted-attempts-spend-the-budget-only-twice
     #[test]
     fn interrupted_attempt_consumes_the_retry_budget() {
         let base = unique_base("heal-budget");
@@ -905,15 +938,21 @@ mod tests {
             status["B"].attempts, 2,
             "the interrupted attempt is counted"
         );
+        // The first interruption of a task earns a budget credit (spec:
+        // state/stale-run-reconciliation), so the error says so — the
+        // attempt is still counted, only the CEILING moved.
         assert_eq!(
             status["B"].last_error.as_deref(),
-            Some("previous run interrupted")
+            Some("previous run interrupted (budget credit 1/2)")
         );
+        assert_eq!(status["B"].budget_credit, 1, "one credit earned");
 
         // Convergence: repeatedly crash the same task (set the entry back to
         // running, heal). The count climbs by exactly one per started
-        // attempt — 1, 2 — and the budget-exhausting third crash lands on
-        // Failed at the budget instead of being re-dispatched indefinitely.
+        // attempt. The FIRST TWO interruptions earn a budget credit, so the
+        // ceiling rises to max_attempts + 2; the THIRD spends the budget like
+        // any other failure, so a crash loop still converges to Failed at a
+        // hard bound instead of re-buying the agent forever.
         let mut status = HashMap::new();
         status.insert("B".into(), running(0, None));
         for expected in [1u32, 2] {
@@ -923,17 +962,38 @@ mod tests {
                 "exactly one counted attempt per crash window"
             );
             assert_eq!(status["B"].state, TaskState::Ready, "budget remains");
-            status.insert("B".into(), running(expected, None)); // crash again
+            // A real restart PRESERVES what the state file recorded, so the
+            // next simulated crash carries the credit and counter forward.
+            let (credit, interruptions) = (status["B"].budget_credit, status["B"].interruptions);
+            status.insert(
+                "B".into(),
+                running_with_credits(expected, None, credit, interruptions),
+            );
+        }
+        // Interruptions 3 and 4 spend the ceiling the credits bought.
+        for expected in [3u32, 4] {
+            heal_stale_attempt(&cfg, &st, &mut status, "B", 3);
+            assert_eq!(status["B"].attempts, expected, "still converging");
+            assert_eq!(status["B"].state, TaskState::Ready, "budget remains");
+            let (credit, interruptions) = (status["B"].budget_credit, status["B"].interruptions);
+            status.insert(
+                "B".into(),
+                running_with_credits(expected, None, credit, interruptions),
+            );
         }
         heal_stale_attempt(&cfg, &st, &mut status, "B", 3);
         assert_eq!(
-            status["B"].attempts, 3,
-            "the count never exceeds max_attempts"
-        );
-        assert_eq!(
             status["B"].state,
             TaskState::Failed,
-            "converges to Failed at the budget, not an infinite re-buy"
+            "converges to Failed at max_attempts + the two credits, not an infinite re-buy"
+        );
+        assert_eq!(
+            status["B"].budget_credit, 2,
+            "the credit is capped at BUDGET_CREDIT_MAX"
+        );
+        assert_eq!(
+            status["B"].interruptions, 2,
+            "only the first two interruptions are counted"
         );
 
         let _ = std::fs::remove_dir_all(&base);
@@ -994,15 +1054,35 @@ mod tests {
             );
             assert_eq!(status["A"].state, TaskState::Ready, "budget remains");
         }
-        let mut s = running(3, Some(AttemptPhase::Spawned));
-        s.dispatched_attempt = Some(3);
-        status.insert("A".into(), s);
-        heal_stale_attempt(&cfg, &st, &mut status, "A", 3);
-        assert_eq!(status["A"].attempts, 3);
+        // The first two interruptions earned a credit each, so the ceiling is
+        // max_attempts + 2 = 5; keep crashing (preserving what the state file
+        // recorded, like a real restart) until the credits are spent.
+        let mut attempts = 3u32;
+        loop {
+            let (credit, interruptions) = (status["A"].budget_credit, status["A"].interruptions);
+            let mut s =
+                running_with_credits(attempts, Some(AttemptPhase::Spawned), credit, interruptions);
+            s.dispatched_attempt = Some(attempts);
+            status.insert("A".into(), s);
+            heal_stale_attempt(&cfg, &st, &mut status, "A", 3);
+            if status["A"].state == TaskState::Failed {
+                break;
+            }
+            attempts += 1;
+            assert!(
+                attempts <= 8,
+                "the crash loop must converge, not run forever"
+            );
+        }
         assert_eq!(
             status["A"].state,
             TaskState::Failed,
-            "the crash loop converges at the budget"
+            "the crash loop converges at max_attempts + the two credits"
+        );
+        assert_eq!(status["A"].budget_credit, 2, "the credit is capped");
+        assert_eq!(
+            status["A"].attempts, 5,
+            "the loop ends at max_attempts + 2 credits"
         );
         let err = status["A"].last_error.as_deref().unwrap_or_default();
         assert!(
@@ -2056,10 +2136,10 @@ mod tests {
     #[test]
     fn task_cost_cell_sums_dollars_blends_ratios_or_degrades() {
         let bases = vec![
-            ("pw".to_string(), Some(Basis::Priced(2.0))),
-            ("sw".to_string(), Some(Basis::Sized(8.0))),
-            ("cw".to_string(), Some(Basis::Sized(4.0))),
-            ("nw".to_string(), None),
+            ("pw".to_string(), Some(Basis::Priced(2.0)), false),
+            ("sw".to_string(), Some(Basis::Sized(8.0)), false),
+            ("cw".to_string(), Some(Basis::Sized(4.0)), false),
+            ("nw".to_string(), None, false),
         ];
         let all = vec![Basis::Sized(4.0), Basis::Sized(8.0)];
         let rcpt = |worker: &str, tokens: Option<u64>| Receipt {
@@ -2120,14 +2200,44 @@ mod tests {
     }
 
     #[test]
-    fn basis_line_names_prices_the_proxy_or_none() {
-        let priced = vec![("w".to_string(), Some(Basis::Priced(1.0)))];
+    fn basis_line_marks_an_assumed_price_as_an_assumption() {
+        // A worker whose basis is the campaign assumption is named AS such:
+        // the line must never let a guess read as a declaration.
         let mixed = vec![
-            ("w".to_string(), Some(Basis::Priced(1.0))),
-            ("v".to_string(), Some(Basis::Sized(8.0))),
+            ("own".to_string(), Some(Basis::Priced(2.0)), false),
+            ("guessed".to_string(), Some(Basis::Priced(0.10)), true),
         ];
-        let sized = vec![("v".to_string(), Some(Basis::Sized(8.0)))];
-        let none = vec![("n".to_string(), None)];
+        assert_eq!(
+            basis_line(&mixed, &[], &[]),
+            "cost basis: declared prices (USD per 1M tokens); guessed assumed $0.1000/Mtok"
+        );
+
+        // An assumed price still makes the pool PRICED, so the line leads
+        // with the prices basis and appends the assumption — the guess is
+        // named, never presented as the declaration that made it comparable.
+        let all_assumed = vec![("bare".to_string(), Some(Basis::Priced(0.25)), true)];
+        assert_eq!(
+            basis_line(&all_assumed, &[], &[]),
+            "cost basis: declared prices (USD per 1M tokens); bare assumed $0.2500/Mtok"
+        );
+
+        // No assumption and no declaration stays the honest `none`.
+        let none = vec![("n".to_string(), None, false)];
+        assert_eq!(
+            basis_line(&none, &[], &[]),
+            "cost basis: none (no worker declares params_b or price_per_mtok_usd)"
+        );
+    }
+
+    #[test]
+    fn basis_line_names_prices_the_proxy_or_none() {
+        let priced = vec![("w".to_string(), Some(Basis::Priced(1.0)), false)];
+        let mixed = vec![
+            ("w".to_string(), Some(Basis::Priced(1.0)), false),
+            ("v".to_string(), Some(Basis::Sized(8.0)), false),
+        ];
+        let sized = vec![("v".to_string(), Some(Basis::Sized(8.0)), false)];
+        let none = vec![("n".to_string(), None, false)];
         assert_eq!(
             basis_line(&priced, &[], &[]),
             "cost basis: declared prices (USD per 1M tokens)"
@@ -2156,8 +2266,8 @@ mod tests {
     #[test]
     fn basis_line_names_the_measured_source_when_one_exists() {
         let bases = vec![
-            ("pw".to_string(), Some(Basis::Priced(2.0))),
-            ("sw".to_string(), Some(Basis::Sized(8.0))),
+            ("pw".to_string(), Some(Basis::Priced(2.0)), false),
+            ("sw".to_string(), Some(Basis::Sized(8.0)), false),
         ];
         let all = vec![Basis::Sized(8.0)];
         let rcpt = |worker: &str, tokens: Option<u64>, cost: Option<u64>| Receipt {
@@ -2197,7 +2307,7 @@ mod tests {
         );
         // Even a measured cost on a worker declaring NOTHING puts the
         // report on the measured basis (real money is not a proxy).
-        let nobasis = vec![("n".to_string(), None)];
+        let nobasis = vec![("n".to_string(), None, false)];
         assert_eq!(
             basis_line(&nobasis, &[&measured], &all),
             "cost basis: provider-reported (USD)"
@@ -2217,9 +2327,9 @@ mod tests {
     #[test]
     fn measured_cells_prefer_reported_costs_and_mark_estimates() {
         let bases = vec![
-            ("pw".to_string(), Some(Basis::Priced(2.0))),
-            ("sw".to_string(), Some(Basis::Sized(8.0))),
-            ("cw".to_string(), Some(Basis::Sized(4.0))),
+            ("pw".to_string(), Some(Basis::Priced(2.0)), false),
+            ("sw".to_string(), Some(Basis::Sized(8.0)), false),
+            ("cw".to_string(), Some(Basis::Sized(4.0)), false),
         ];
         let all = vec![Basis::Sized(4.0), Basis::Sized(8.0)];
         let rcpt = |worker: &str, tokens: Option<u64>, cost: Option<u64>| Receipt {
@@ -2275,7 +2385,7 @@ mod tests {
         assert_eq!(measured_task_cell(&[&measured, &sized], &bases, &all), "-");
         // A measured cost on a worker declaring NOTHING still shows: real
         // money is not a proxy and does not need a declared basis.
-        let nobases = vec![("nw".to_string(), None)];
+        let nobases = vec![("nw".to_string(), None, false)];
         let m = rcpt("nw", Some(10), Some(12_300));
         assert_eq!(measured_task_cell(&[&m], &nobases, &all), "$0.0123");
         // An unknown attempt (no basis, no tokens) makes the row `-`, never

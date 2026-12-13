@@ -277,6 +277,8 @@ mod tests {
                 (
                     id.to_string(),
                     TaskStatus {
+                        budget_credit: 0,
+                        interruptions: 0,
                         state: st.clone(),
                         attempts: 0,
                         last_error: None,
@@ -558,6 +560,8 @@ mod tests {
                 status.insert(
                     format!("T{i}"),
                     TaskStatus {
+                        budget_credit: 0,
+                        interruptions: 0,
                         state: s,
                         attempts: (rng() % 5) as u32,
                         last_error: None,

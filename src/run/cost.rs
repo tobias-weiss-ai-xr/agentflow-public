@@ -2,9 +2,7 @@
 
 use super::UNKNOWN_WORKER;
 use crate::config::{Config, Settings};
-use crate::cost::{
-    attempt_expense, basis as declared_basis, estimate_usd, size_ratio, Basis, Expense,
-};
+use crate::cost::{attempt_expense, estimate_usd, size_ratio, Basis, Expense};
 // The ONE window selection the report totals and the export
 // (`crate::export`) writes. It lives in `crate::export` because this
 // module is private to `run`, so the export could not reach it here; see
@@ -160,18 +158,25 @@ type ReasonCount = (String, f64, usize);
 /// One aggregated cause row: (cause, seconds, attempts, per-reason sub-counts).
 type CauseAggregate = (String, f64, usize, Vec<ReasonCount>);
 
-/// Every worker in `cfg.workers` paired with its DECLARED basis
-/// ([`declared_basis`]): a worker present in the config but declaring
-/// nothing keeps an entry (`None`), so it stays distinguishable from a
-/// worker ABSENT from the config (no entry at all) — both render `-` in
-/// the COST column, but only the absent one is footnoted.
-fn worker_bases(cfg: &Config) -> Vec<(String, Option<Basis>)> {
+/// Every worker in `cfg.workers` paired with its EFFECTIVE basis
+/// ([`Config::resolve_effective_basis`]: the worker's own declaration, else
+/// the campaign's assumed price): a worker present in the config but
+/// declaring nothing AND covered by no assumption keeps an entry (`None`),
+/// so it stays distinguishable from a worker ABSENT from the config (no
+/// entry at all) — both render `-` in the COST column, but only the absent
+/// one is footnoted.
+///
+/// The second element is whether the basis came from the campaign-wide
+/// ASSUMPTION rather than the worker's own declaration, which is what
+/// [`basis_line`] marks: a guess must never read as a declaration.
+fn worker_bases(cfg: &Config) -> Vec<(String, Option<Basis>, bool)> {
     cfg.workers
         .iter()
         .map(|w| {
             (
                 w.name.clone(),
-                declared_basis(w.params_b, w.price_per_mtok_usd),
+                cfg.resolve_effective_basis(w),
+                cfg.basis_is_assumed(w),
             )
         })
         .collect()
@@ -182,17 +187,17 @@ fn worker_bases(cfg: &Config) -> Vec<(String, Option<Basis>)> {
 /// EVERY worker in `cfg.workers` (not just those with receipts), the
 /// CHEAPEST declaring worker is always exactly `1.00x` in the report,
 /// whatever the selected window.
-fn declared_bases(bases: &[(String, Option<Basis>)]) -> Vec<Basis> {
-    bases.iter().filter_map(|(_, b)| *b).collect()
+fn declared_bases(bases: &[(String, Option<Basis>, bool)]) -> Vec<Basis> {
+    bases.iter().filter_map(|(_, b, _)| *b).collect()
 }
 
 /// The basis a receipt's worker runs on: `None` when the worker declares
 /// neither field OR is absent from `cfg.workers` entirely.
-pub(crate) fn basis_of(worker: &str, bases: &[(String, Option<Basis>)]) -> Option<Basis> {
+pub(crate) fn basis_of(worker: &str, bases: &[(String, Option<Basis>, bool)]) -> Option<Basis> {
     bases
         .iter()
-        .find(|(name, _)| name == worker)
-        .and_then(|(_, b)| *b)
+        .find(|(name, _, _)| name == worker)
+        .and_then(|(_, b, _)| *b)
 }
 
 /// The ONE basis line printed above the tables, so a relative proxy can
@@ -206,7 +211,7 @@ pub(crate) fn basis_of(worker: &str, bases: &[(String, Option<Basis>)]) -> Optio
 /// (with a note when some other worker declares only `params_b`), else the
 /// `params_b` proxy, else an honest `none`.
 pub(crate) fn basis_line(
-    bases: &[(String, Option<Basis>)],
+    bases: &[(String, Option<Basis>, bool)],
     selected: &[&Receipt],
     all_declared: &[Basis],
 ) -> String {
@@ -240,18 +245,37 @@ pub(crate) fn basis_line(
     }
     let any_priced = bases
         .iter()
-        .any(|(_, b)| matches!(b, Some(Basis::Priced(_))));
+        .any(|(_, b, _)| matches!(b, Some(Basis::Priced(_))));
     let any_sized = bases
         .iter()
-        .any(|(_, b)| matches!(b, Some(Basis::Sized(_))));
+        .any(|(_, b, _)| matches!(b, Some(Basis::Sized(_))));
+    // Workers whose basis is the campaign-wide ASSUMPTION rather than their
+    // own declaration. Named with their price so a guess can never be read as
+    // a declaration: the line says WHICH number is assumed and by whom.
+    let assumed: Vec<(&str, f64)> = bases
+        .iter()
+        .filter(|(_, _, assumed)| *assumed)
+        .filter_map(|(name, b, _)| match b {
+            Some(Basis::Priced(price)) => Some((name.as_str(), *price)),
+            _ => None,
+        })
+        .collect();
     if any_priced {
         let mut line = "cost basis: declared prices (USD per 1M tokens)".to_string();
         if any_sized {
             line.push_str("; some workers declare only params_b");
         }
+        for (name, price) in &assumed {
+            line.push_str(&format!("; {name} assumed ${price:.4}/Mtok"));
+        }
         line
     } else if any_sized {
-        "cost basis: params_b proxy (relative; cheapest declared worker = 1.00x)".to_string()
+        let mut line =
+            "cost basis: params_b proxy (relative; cheapest declared worker = 1.00x)".to_string();
+        for (name, price) in &assumed {
+            line.push_str(&format!("; {name} assumed ${price:.4}/Mtok"));
+        }
+        line
     } else {
         "cost basis: none (no worker declares params_b or price_per_mtok_usd)".to_string()
     }
@@ -298,7 +322,7 @@ pub(crate) fn worker_cost_cell(
 ///   understate a figure that reads as exact.
 pub(crate) fn task_cost_cell(
     rs: &[&Receipt],
-    bases: &[(String, Option<Basis>)],
+    bases: &[(String, Option<Basis>, bool)],
     all_declared: &[Basis],
 ) -> String {
     let mut dollars = 0.0; // exact only when every attempt is Priced
@@ -418,7 +442,7 @@ fn render_row_expense(e: &RowExpense) -> String {
 /// outranks the declared basis for its own attempt.
 pub(crate) fn measured_task_cell(
     rs: &[&Receipt],
-    bases: &[(String, Option<Basis>)],
+    bases: &[(String, Option<Basis>, bool)],
     all_declared: &[Basis],
 ) -> String {
     row_expense(rs, |r| basis_of(&r.worker, bases), all_declared)
@@ -862,7 +886,7 @@ pub fn cost(cfg: &Config, st: &Settings, filter: &CostFilter) -> String {
         // a worker missing from the config, measured duration or not.
         if r.counts_as_verdict()
             && r.worker != UNKNOWN_WORKER
-            && !bases.iter().any(|(name, _)| name == &r.worker)
+            && !bases.iter().any(|(name, _, _)| name == &r.worker)
         {
             *unknown.entry(r.worker.as_str()).or_insert(0) += 1;
         }

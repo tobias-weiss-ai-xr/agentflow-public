@@ -35,6 +35,17 @@ struct Fixture {
     st: Settings,
 }
 
+impl Drop for Fixture {
+    /// Remove the fixture's scratch tree when the test ends — INCLUDING on a
+    /// panicked assertion, which is the case that used to leak. The gate host
+    /// runs out of inodes when these accumulate (636k of its 1M tmpfs inodes
+    /// were leaked test scratch), so cleanup that only runs on the happy path
+    /// is not cleanup. A directory that is already gone is not an error.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn fixture(tasks_json: &str, workers_json: &str) -> Fixture {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1177,7 +1188,7 @@ fn a_pinned_branch_that_does_not_exist_fails_the_attempt_naming_both() {
     let cfg = config::Config {
         repos: repos.paths,
         repo_branches: repos.branches,
-        ..f.cfg
+        ..f.cfg.clone()
     };
     assert_eq!(run::run_loop(&cfg, &f.st, &RunOptions::default()), 2);
     let st = Store::new(f.st.state_dir.clone()).load();
@@ -3742,9 +3753,20 @@ fn pinned_site_fixture(tasks_json: &str, workers_json: &str) -> (Fixture, PathBu
     let cfg = config::Config {
         repos: repos.paths,
         repo_branches: repos.branches,
-        ..f.cfg
+        ..f.cfg.clone()
     };
-    (Fixture { cfg, ..f }, site)
+    // `Fixture` implements Drop now, so it cannot be destructured to move
+    // its fields into a replacement. Clone what the new one needs, then
+    // FORGET the original: both share one `dir` on disk, and letting the
+    // original drop would delete the tree the replacement is still using.
+    let replacement = Fixture {
+        dir: f.dir.clone(),
+        repo: f.repo.clone(),
+        cfg,
+        st: f.st.clone(),
+    };
+    std::mem::forget(f);
+    (replacement, site)
 }
 
 /// A pinned repo whose checkout is on another branch parks the dispatch —
@@ -4092,7 +4114,16 @@ fn a_merge_blocked_mid_attempt_parks_instead_of_failing() {
     // The gate command needs the checkout's REAL path, which only exists
     // once the fixture does — rebuild the config with it.
     let cfg = rebuild_cfg_with_gate(&f, &dirtying_gate("DONE.txt", &f.repo));
-    let f = Fixture { cfg, ..f };
+    // Same rule as `pinned_site_fixture`: the replacement shares the
+    // original's `dir`, so the original must not run its Drop on it.
+    let rebuilt = Fixture {
+        dir: f.dir.clone(),
+        repo: f.repo.clone(),
+        cfg,
+        st: f.st.clone(),
+    };
+    std::mem::forget(f);
+    let f = rebuilt;
 
     let before = main_commit_count(&f.repo);
     let _ = run::run_loop(
@@ -4183,7 +4214,16 @@ fn a_parked_merge_lands_by_itself() {
         &worker_json(1),
     );
     let cfg = rebuild_cfg_with_gate(&f, &dirtying_gate("DONE.txt", &f.repo));
-    let f = Fixture { cfg, ..f };
+    // Same rule as `pinned_site_fixture`: the replacement shares the
+    // original's `dir`, so the original must not run its Drop on it.
+    let rebuilt = Fixture {
+        dir: f.dir.clone(),
+        repo: f.repo.clone(),
+        cfg,
+        st: f.st.clone(),
+    };
+    std::mem::forget(f);
+    let f = rebuilt;
 
     // The operator un-blocks the merge the moment the attempt parks.
     let cleaner_repo = f.repo.clone();
@@ -4298,7 +4338,16 @@ fn an_untracked_collision_is_reported_not_retried_with_an_agent() {
             repo = f.repo.display()
         ),
     );
-    let f = Fixture { cfg, ..f };
+    // Same rule as `pinned_site_fixture`: the replacement shares the
+    // original's `dir`, so the original must not run its Drop on it.
+    let rebuilt = Fixture {
+        dir: f.dir.clone(),
+        repo: f.repo.clone(),
+        cfg,
+        st: f.st.clone(),
+    };
+    std::mem::forget(f);
+    let f = rebuilt;
 
     let handle = {
         let cfg = f.cfg.clone();

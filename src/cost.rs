@@ -44,6 +44,33 @@ pub fn basis(params_b: Option<f64>, price_per_mtok_usd: Option<f64>) -> Option<B
     }
 }
 
+/// The EFFECTIVE basis of a worker: its own declaration when it has one,
+/// else the campaign's ASSUMED price, else nothing.
+///
+/// The ladder, most-specific-first: an own `price_per_mtok_usd` beats an own
+/// `params_b` (which is [`basis`]'s rule), and either beats the campaign-wide
+/// `assume_price_per_mtok_usd`. The assumption is the last rung on purpose: a
+/// worker that declares anything knows more about itself than the operator's
+/// guess, so the guess never outranks a declaration — a declared worker keeps
+/// its own comparability even when an assumption is set.
+///
+/// An unusable assumed price (NaN, infinite, non-positive) is NOT silently
+/// dropped into the ladder: load-time validation rejects it as a config error
+/// (see `WorkerDefaults::assume_price_per_mtok_usd`). Defensively, this pure
+/// function still refuses to fabricate a basis from it — it returns `None`
+/// rather than a `Basis::Priced(NaN)`, mirroring [`attempt_expense`]'s refusal
+/// to estimate from an unusable price.
+pub fn effective_basis(
+    params_b: Option<f64>,
+    price_per_mtok_usd: Option<f64>,
+    assume_price_per_mtok_usd: Option<f64>,
+) -> Option<Basis> {
+    basis(params_b, price_per_mtok_usd).or_else(|| match assume_price_per_mtok_usd {
+        Some(price) if is_usable(price) => Some(Basis::Priced(price)),
+        _ => None,
+    })
+}
+
 /// The KIND of measurement a basis is, as a stable lowercase identifier:
 /// `"priced"` for real USD per million tokens, `"sized"` for the `params_b`
 /// proxy. Machine-readable — a consumer (a probe, a report) can tell money
@@ -191,6 +218,74 @@ fn estimate_usd_micros(tokens: u64, price_per_mtok_usd: f64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ------------------------------------------------------------------
+    // effective_basis: the ladder a worker's own declaration sits on, with
+    // the campaign-wide assumed price as the LAST rung.
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn an_own_declaration_always_beats_the_assumed_price() {
+        // Own price beats own params_b (basis's own rule) AND beats the assumption.
+        assert_eq!(
+            effective_basis(Some(8.0), Some(2.0), Some(0.10)),
+            Some(Basis::Priced(2.0))
+        );
+        // Own params_b beats the assumption (a declaration outranks a guess).
+        assert_eq!(
+            effective_basis(Some(8.0), None, Some(0.10)),
+            Some(Basis::Sized(8.0))
+        );
+    }
+
+    #[test]
+    fn an_assumed_price_fills_a_worker_that_declares_nothing() {
+        assert_eq!(
+            effective_basis(None, None, Some(0.10)),
+            Some(Basis::Priced(0.10))
+        );
+    }
+
+    #[test]
+    fn no_declaration_and_no_assumption_stays_neutral() {
+        assert_eq!(effective_basis(None, None, None), None);
+    }
+
+    #[test]
+    fn an_unusable_assumed_price_is_never_fabricated_into_a_basis() {
+        // Load-time validation rejects these; defensively the pure function
+        // still refuses rather than yielding Priced(NaN) or Priced(0.0).
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            assert_eq!(
+                effective_basis(None, None, Some(bad)),
+                None,
+                "assumed price {bad} must not become a basis"
+            );
+        }
+        // An unusable assumption never shadows an own declaration either.
+        assert_eq!(
+            effective_basis(Some(8.0), None, Some(f64::NAN)),
+            Some(Basis::Sized(8.0))
+        );
+    }
+
+    #[test]
+    fn an_assumed_price_makes_an_undeclared_worker_comparable() {
+        // The point of the assumption: a price declares the same VARIANT as the
+        // assumed price, so compare() orders them instead of refusing (which is
+        // what happens with no basis at all).
+        let declared = effective_basis(None, Some(0.4), Some(0.10));
+        let undeclared = effective_basis(None, None, Some(0.10));
+        assert_eq!(declared, Some(Basis::Priced(0.4)));
+        assert_eq!(undeclared, Some(Basis::Priced(0.10)));
+        assert_eq!(compare(declared, undeclared), Some(Ordering::Greater));
+        // Without the assumption the undeclared worker is incomparable.
+        assert!(compare(declared, None).is_none());
+        // A params_b declaration is still a DIFFERENT variant, so an assumed
+        // price never makes it comparable with a priced worker (no invented
+        // conversion rate — the module's standing rule).
+        assert!(compare(effective_basis(Some(8.0), None, Some(0.10)), undeclared).is_none());
+    }
 
     /// The truthfulness ladder, top to bottom: a MEASUREMENT beats a
     /// DECLARATION, a price needs tokens, a size proxy is never money,

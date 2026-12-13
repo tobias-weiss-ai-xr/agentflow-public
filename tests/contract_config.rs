@@ -32,6 +32,7 @@
 
 use agentflow::config;
 use agentflow::config::{detect_cycle, load, load_repos, parse_gate_env, Priority};
+use agentflow::cost::Basis;
 use agentflow::router::Router;
 use agentflow::run::pick_worker;
 use agentflow::{Config, Settings, Task, TaskState, Worker, WorkerDefaults};
@@ -555,6 +556,147 @@ fn unusable_cost_basis_is_rejected_naming_worker_and_field() {
         r#"{ "workers": [{"name":"zai","provider":"p","model":"m","params_b":8,"price_per_mtok_usd":0.25}] }"#,
     );
     assert!(load(&tasks, &workers).is_ok(), "usable declarations load");
+}
+
+/// The campaign-wide ASSUMED price: `defaults.assume_price_per_mtok_usd`
+/// is the LAST rung of the basis ladder, so it fills a worker that declares
+/// nothing without ever outranking a declaration of its own.
+// spec: config/campaign-cost-basis-defaults
+// spec: config/campaign-cost-basis-defaults#assumed-price-fills-undeclared-workers
+// spec: config/campaign-cost-basis-defaults#own-declaration-always-outranks-the-assumption
+#[test]
+fn assumed_price_fills_undeclared_workers_only() {
+    let d = fresh_dir("assume-price");
+    let (tasks, workers) = write_config(
+        &d,
+        ONE_TASK,
+        r#"{ "defaults": {"assume_price_per_mtok_usd": 0.10},
+             "workers": [
+            {"name":"priced","provider":"p","model":"m","price_per_mtok_usd":0.4},
+            {"name":"sized","provider":"p","model":"m","params_b":8},
+            {"name":"bare","provider":"p","model":"m"}
+        ] }"#,
+    );
+    let cfg = load(&tasks, &workers).expect("assumed price loads");
+    assert_eq!(cfg.defaults.assume_price_per_mtok_usd, Some(0.10));
+
+    let priced = cfg.workers.iter().find(|w| w.name == "priced").unwrap();
+    let sized = cfg.workers.iter().find(|w| w.name == "sized").unwrap();
+    let bare = cfg.workers.iter().find(|w| w.name == "bare").unwrap();
+
+    // Own declaration always outranks the assumption.
+    assert_eq!(
+        cfg.resolve_effective_basis(priced),
+        Some(Basis::Priced(0.4)),
+        "own price wins over the assumed one"
+    );
+    assert_eq!(
+        cfg.resolve_effective_basis(sized),
+        Some(Basis::Sized(8.0)),
+        "own params_b wins over the assumed price"
+    );
+    // The assumption is what the bare worker gets.
+    assert_eq!(
+        cfg.resolve_effective_basis(bare),
+        Some(Basis::Priced(0.10)),
+        "assumed price fills the undeclared worker"
+    );
+    // And it is marked as an assumption, not presented as a declaration.
+    assert!(!cfg.basis_is_assumed(priced));
+    assert!(!cfg.basis_is_assumed(sized));
+    assert!(cfg.basis_is_assumed(bare));
+}
+
+// spec: config/campaign-cost-basis-defaults#unusable-assumed-price-is-rejected
+#[test]
+fn unusable_assumed_price_is_rejected() {
+    let d = fresh_dir("assume-price-bad");
+    for (label, json) in [
+        (
+            "zero",
+            r#"{"defaults":{"assume_price_per_mtok_usd":0},"workers":[{"name":"w","provider":"p","model":"m"}]}"#,
+        ),
+        (
+            "negative",
+            r#"{"defaults":{"assume_price_per_mtok_usd":-1},"workers":[{"name":"w","provider":"p","model":"m"}]}"#,
+        ),
+    ] {
+        let (tasks, workers) = write_config(&d.join(label), ONE_TASK, json);
+        let err = load(&tasks, &workers).unwrap_err();
+        assert!(
+            err.contains("assume_price_per_mtok_usd"),
+            "{label}: names the field: {err}"
+        );
+        assert!(
+            err.contains("finite positive"),
+            "{label}: states the rule: {err}"
+        );
+    }
+    // A usable assumed price loads.
+    let (tasks, workers) = write_config(
+        &d.join("good"),
+        ONE_TASK,
+        r#"{"defaults":{"assume_price_per_mtok_usd":0.25},"workers":[{"name":"w","provider":"p","model":"m"}]}"#,
+    );
+    assert!(load(&tasks, &workers).is_ok());
+}
+
+// spec: config/campaign-cost-basis-defaults#require-cost-basis-absent-keeps-the-warning
+// spec: config/campaign-cost-basis-defaults#require-cost-basis-rejects-bare-enabled-workers
+#[test]
+fn require_cost_basis_rejects_a_worker_the_assumption_cannot_cover() {
+    let d = fresh_dir("require-cost-basis");
+
+    // require_cost_basis + an assumed price: the assumption covers the bare
+    // worker, so everything loads.
+    let (tasks, workers) = write_config(
+        &d,
+        ONE_TASK,
+        r#"{ "defaults": {"require_cost_basis": true, "assume_price_per_mtok_usd": 0.10},
+             "workers": [{"name":"bare","provider":"p","model":"m"}] }"#,
+    );
+    assert!(
+        load(&tasks, &workers).is_ok(),
+        "an assumed price satisfies require_cost_basis"
+    );
+
+    // require_cost_basis with NO assumption and a bare enabled worker: error
+    // naming the worker.
+    let (tasks2, workers2) = write_config(
+        &d.join("no-assumption"),
+        ONE_TASK,
+        r#"{ "defaults": {"require_cost_basis": true},
+             "workers": [
+            {"name":"rich","provider":"p","model":"m","params_b":8},
+            {"name":"naked","provider":"p","model":"m"}
+        ] }"#,
+    );
+    let err = load(&tasks2, &workers2).unwrap_err();
+    assert!(err.contains("naked"), "names the offending worker: {err}");
+    assert!(err.contains("require_cost_basis"), "names the knob: {err}");
+
+    // A DISABLED bare worker never trips it — it is never dispatched. (Paired
+    // with an enabled declared worker: a config with no enabled worker at all
+    // is rejected for that unrelated reason.)
+    let (tasks3, workers3) = write_config(
+        &d.join("disabled"),
+        ONE_TASK,
+        r#"{ "defaults": {"require_cost_basis": true},
+             "workers": [
+            {"name":"rich","provider":"p","model":"m","price_per_mtok_usd":0.4},
+            {"name":"naked","provider":"p","model":"m","enabled":false}
+        ] }"#,
+    );
+    assert!(
+        load(&tasks3, &workers3).is_ok(),
+        "a disabled worker is exempt"
+    );
+
+    // Absent (the default) keeps the historical warning-only behaviour.
+    let (tasks4, workers4) = write_config(&d.join("legacy"), ONE_TASK, ONE_WORKER);
+    let cfg = load(&tasks4, &workers4).expect("legacy loads");
+    assert!(!cfg.defaults.require_cost_basis);
+    assert_eq!(cfg.defaults.assume_price_per_mtok_usd, None);
 }
 
 /// An ENABLED worker declaring neither basis warns exactly once (cost
@@ -1089,6 +1231,90 @@ impl Drop for EnvVar {
             None => std::env::remove_var(self.key),
         }
     }
+}
+
+/// `defaults.agent_timeout_s` is a documented file knob that was DEAD until
+/// the ladder existed: `Settings` read the environment only, so a campaign
+/// that sized the limit where it sizes `max_attempts` silently got 3600 (the
+/// af-evidence campaign asked for 5400 and had five healthy attempts killed
+/// at the hour). Precedence: env > file > 3600.
+// spec: config/environment-overrides#campaign-defaults-size-the-agent-timeout
+#[test]
+fn agent_timeout_precedence_is_env_then_file_then_default() {
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let d = fresh_dir("agent-timeout");
+    let _env = EnvVar::remove("AF_AGENT_TIMEOUT_S");
+    let _legacy = EnvVar::remove("TF_AGENT_TIMEOUT_S");
+
+    // A campaign that declares 5400 in the file.
+    let (tasks, workers) = write_config(
+        &d,
+        ONE_TASK,
+        r#"{ "defaults": {"agent_timeout_s": 5400},
+             "workers": [{"name":"w","provider":"p","model":"m","params_b":8}] }"#,
+    );
+    let cfg = load(&tasks, &workers).expect("the file loads");
+    assert_eq!(cfg.defaults.agent_timeout_s, 5400);
+
+    // No env: the FILE value applies.
+    let st = Settings::from_env();
+    assert_eq!(
+        st.agent_timeout_s, 3600,
+        "from_env alone is the env default"
+    );
+    assert_eq!(
+        st.with_config_defaults(&cfg).agent_timeout_s,
+        5400,
+        "the campaign's file value applies when the env is unset"
+    );
+
+    // Env set: it WINS over the file.
+    let _override = EnvVar::set("AF_AGENT_TIMEOUT_S", "600");
+    assert_eq!(
+        Settings::from_env()
+            .with_config_defaults(&cfg)
+            .agent_timeout_s,
+        600,
+        "an explicit AF_AGENT_TIMEOUT_S outranks the file"
+    );
+
+    // A campaign that declares NOTHING keeps the 3600 default.
+    let (tasks2, workers2) = write_config(&d.join("plain"), ONE_TASK, ONE_WORKER);
+    let plain = load(&tasks2, &workers2).expect("the legacy file loads");
+    assert_eq!(plain.defaults.agent_timeout_s, 3600);
+    std::env::remove_var("AF_AGENT_TIMEOUT_S");
+    assert_eq!(
+        Settings::from_env()
+            .with_config_defaults(&plain)
+            .agent_timeout_s,
+        3600,
+        "no file value and no env: the 3600 default"
+    );
+}
+
+/// `Settings::with_config_defaults` is applied at the `run` entry ONLY: the
+/// timeout bounds an ATTEMPT, and `af status`/`af cost` never run one.
+#[test]
+fn with_config_defaults_leaves_every_other_setting_untouched() {
+    let d = fresh_dir("with-defaults");
+    let (tasks, workers) = write_config(
+        &d,
+        ONE_TASK,
+        r#"{ "defaults": {"agent_timeout_s": 5400, "max_attempts": 7},
+             "workers": [{"name":"w","provider":"p","model":"m","params_b":8}] }"#,
+    );
+    let cfg = load(&tasks, &workers).unwrap();
+    let before = Settings::from_env();
+    let after = before.with_config_defaults(&cfg);
+    assert_eq!(after.agent_timeout_s, cfg.defaults.agent_timeout_s);
+    // Everything else is byte-identical — in particular max_parallel and the
+    // state/repo dirs, which the timeout ladder must never disturb.
+    assert_eq!(after.max_parallel, before.max_parallel);
+    assert_eq!(after.state_dir, before.state_dir);
+    assert_eq!(after.repo_dir, before.repo_dir);
+    assert_eq!(after.poll_secs, before.poll_secs);
+    assert_eq!(after.branch_prefix, before.branch_prefix);
 }
 
 /// `Settings::from_env` is the ONLY public constructor, and it reads PROCESS

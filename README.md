@@ -89,7 +89,8 @@ Tasks, workers, and repos are plain JSON — full references in the
 - **Exact acceptance gates** — each task declares a shell command that must exit 0 before merge
 - **Verification tasks** — `verify: true` makes the gate the sole deliverable: the branch is archived (never merged) and the receipt records `verified`; an optional `accept_report.json` of per-contract verdicts is parsed best-effort and surfaced in `status --json` and retry prompts. A merged task's gate may write the same report, and its verdicts ride the merged receipt's `contracts` field the same way (a merge is a success, so there is no retry prompt to seed)
 - **Honest success** — `Merged` means the base really contains the work, and it is never inferred from an exit code: if the agent exits 0 leaving a dirty worktree the harness commits that tree before judging it (so the scope check, the gate and the merge all see the same content), an attempt that ends with zero commits ahead of the base is a failure rather than a silent `Done`, and the merge is verified against the base before it is reported
-- **Work preserved on every failure path** — a stall, a timeout, a non-zero agent exit, a scope violation, a merge conflict or an interrupted campaign all archive the attempt's branch as `<branch>-rejected-[<attempt>-]<ts>`; `af recover`, or the next `af run`, can then land that work without paying an agent for it twice
+- **Work preserved on every failure path — and resumed** — a stall, a timeout, a non-zero agent exit, a scope violation, a merge conflict or an interrupted campaign all archive the attempt's branch as `<branch>-rejected-[<attempt>-]<ts>`; `af recover`, or the next `af run`, can then land that work without paying an agent for it twice. A turn-cap continuation and a healed interrupted attempt are cut AT that archive when the task's current scope covers it, so the paid commits are in the worktree instead of being re-derived, and the retry prompt says whether the work is already present or has to be restored
+- **Infrastructure is not a verdict** — a gate that could not evaluate the work (a full filesystem, a gate binary that could not start, the accept timeout) is recorded `infra`, keeps its archive salvageable and raises the task's attempt ceiling by one (at most two per task), while a gate that ran and rejected the work stays a verdict whatever it printed. The status board tags the former `[infra]`
 - **Dependency DAG** — `deps` ordering, critical-path priority, deadlock detection
 - **Goal-directed campaigns** — a top-level `goal` adds a `done` gate (exit `0` only when it passes, `4` when the board is green but the goal is not) and an optional **director**: an advisory worker consulted only at decision points (deadlock, exhausted retries, unmet goal, budget quarters, periodic checks) whose typed actions — validated, journaled, budgeted — can only edit the task list, never a verdict
 - **Contention avoidance** — tasks with overlapping `scope` globs are not dispatched concurrently
@@ -201,7 +202,7 @@ the config files and state dir live under the current directory.
 | `AF_BRANCH_PREFIX` | Prefix for worktree branches (`tf`) |
 | `AF_POLL` | Poll interval of the run loop, in seconds (`15`) |
 | `AF_GATE_ENV` | Extra `K=V K2=V2 …` environment injected into `accept` gate commands (`""`) |
-| `AF_AGENT_TIMEOUT_S` | Per-attempt wall-clock limit before the agent is killed (`3600`) |
+| `AF_AGENT_TIMEOUT_S` | Per-attempt wall-clock limit before the agent is killed. Precedence: this variable > the campaign's `defaults.agent_timeout_s` > `3600`. |
 | `AF_AGENT_STALL_S` | Kill the agent after N seconds without output (`0` = off) |
 | `AF_AGENT_MAX_TURNS` | Default turn cap for builtin workers (`0` → 32) |
 | `AF_MAX_WALL_CLOCK_S` | Campaign spend ceiling in seconds (`0` = unlimited — [details](#campaign-budget-af_max_wall_clock_s)) |
@@ -228,11 +229,11 @@ nix build .#image -o result-image         # docker image         → result-imag
 docker load < result-image
 docker run --rm -v "$AF_REPO_DIR":/repo -v "$PWD/config":/config \
     -e AF_REPO_DIR=/repo -e AF_STATE_DIR=/state \
-    agentflow:0.6.0 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
+    agentflow:0.7.0 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
 ```
 
 With the entrypoint set, everything after the image name is af arguments
-(`docker run agentflow:0.6.0 --version`).
+(`docker run agentflow:0.7.0 --version`).
 
 For fleet rollouts, container-built Linux binaries (no nix required) come from
 `scripts/dist/build-x64.sh` / `scripts/dist/build-arm64.sh` → `/tmp/af-dist/`
@@ -779,12 +780,24 @@ on Windows `af` prefers a POSIX `sh` on PATH (git-bash) and falls back to
 
 ## Worker schema (`config/workers.json`)
 
-`defaults` (`accept_timeout_s`, `max_attempts`, `retry_delay_s`, `agent_timeout_s`)
+`defaults` (`accept_timeout_s`, `max_attempts`, `retry_delay_s`, `agent_timeout_s`,
+`assume_price_per_mtok_usd`, `require_cost_basis`)
 plus a `workers` list: `name`, `provider`, `model`, `api_base`, `api_key_env`,
 `enabled`, `cli` (agent CLI binary; default `pi`), the optional
 cost-basis declarations `params_b` / `price_per_mtok_usd` (below), and the
 optional `mcp` tri-state (below). Each
 worker runs at most one task at a time.
+
+`agent_timeout_s` bounds one attempt and is read from the campaign here unless
+`AF_AGENT_TIMEOUT_S` is set in the environment (which wins); the default is
+`3600`. `af run --dry-run` prints the value the campaign actually got.
+
+`assume_price_per_mtok_usd` is a campaign-wide price used as the LAST rung of
+the cost-basis ladder, so a worker that declares nothing about its own expense
+is still comparable with one that does. It never outranks a worker's own
+declaration, and `af cost` marks a basis that came from it as assumed.
+`require_cost_basis: true` turns a basis-less enabled worker from a warning
+into a load-time error.
 
 The special `cli` value `"builtin"` needs no external agent binary:
 

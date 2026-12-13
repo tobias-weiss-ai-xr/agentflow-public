@@ -114,6 +114,18 @@ struct Fixture {
     branch: String,
 }
 
+impl Drop for Fixture {
+    /// Remove the fixture's scratch tree when the test ends — INCLUDING on a
+    /// panicked assertion, which is the case that used to leak. The gate host
+    /// runs out of inodes when these accumulate (636k of its 1M tmpfs inodes
+    /// were leaked test scratch), so cleanup that only runs on the happy path
+    /// is not cleanup. A directory that is already gone is not an error.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.repo);
+        let _ = std::fs::remove_dir_all(&self.exchange);
+    }
+}
+
 impl Fixture {
     fn new(name: &str) -> Fixture {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);

@@ -191,13 +191,35 @@ emit in practice (`aborted`, `empty response`, `rate limit`, `429`, `503`,
 `overloaded`, `socket`, `eof`, `reset by peer`, `dns`, `api key`, `not
 found for provider`, `no output`) in addition to the
 harness/timeout/stall/missing/kill/cannot/provider/connection signals.
+Those signals SHALL be matched against the REASON'S OWN CONTROLLED TEXT
+only — the prefix af writes (`agent exited NonZero …`, `agent produced no
+output …`, `harness: …`, `worktree add failed …`, `acceptance gate
+failed (exit N): …`) plus, for a non-zero CLI exit, the agent's diagnosis
+line — and NEVER against the acceptance gate's output tail: a gate that
+merely prints `cannot`, `missing`, `timeout` or `connection` while
+rejecting the work produced a VERDICT and SHALL be classified `"agent"`.
+Separately, a gate failure SHALL be classified `"infra"` when its own
+evidence says the GATE could not evaluate the work: a tail naming `no
+space left on device`, `StorageFull`, `os error 28`, or `command not
+found`; a gate exit status of `126`, `127`, or `128` and above (the gate
+binary could not run or died to a signal); or a gate with no exit status
+at all (killed by the accept timeout). An EMPTY gate output with an
+ordinary exit status is not gate-infrastructure — a silent gate that
+rejects is still a verdict (a chain of `grep -q` behaves exactly so).
 `Receipt::counts_as_verdict` SHALL be false for an `infra`-classified failed
 receipt, so every trust statistic excludes it from both the numerator and
 the denominator — an infra failure must never lower a worker's trust. An
 `infra` failure SHALL still count against the task's
 `attempts`/`max_attempts` retry budget (the attempt truly happened) and
 against cost totals (the tokens were spent); only the trust statistic
-ignores it. `af status --json` SHALL surface each task's most recent
+ignores it. The one exception is a GATE-infrastructure failure: the
+agent's work was done and nothing judged it, so the task's effective
+attempt ceiling SHALL rise by one per such failure, at most twice per
+task — a broken gate host must not make a task unfinishable, and an
+endlessly broken one must not become a retry loop. The credit raises the
+ceiling; attempt NUMBERS stay monotonic (no attempt is renumbered or
+refunded) and cost totals still include the attempt.
+`af status --json` SHALL surface each task's most recent
 `failure_class` (`null` when the task has no failed receipt).
 
 #### Scenario: infra failures are not trust verdicts
@@ -260,6 +282,30 @@ THEN it counts as a verdict exactly as before (backward compatible).
 
 WHEN `af status --json` runs for a task whose latest failed receipt carries a `failure_class`
 THEN the task's JSON carries that class, and `null` when the task has no failed receipt.
+
+#### Scenario: a gate verdict is never reclassified by its own output
+
+GIVEN an attempt whose reason is `acceptance gate failed (exit 1): error[E0425]: cannot find value` (the gate ran and rejected the work)
+WHEN the receipt is written
+THEN `failure_class` is `"agent"` — the gate's words do not override its verdict.
+
+#### Scenario: a gate that could not run is infrastructure
+
+GIVEN attempts whose gate failed with every test panicking `StorageFull`, with exit status `127`, or with no exit status because the accept timeout killed it
+WHEN the receipts are written
+THEN each `failure_class` is `"infra"`.
+
+#### Scenario: a silent gate is still a verdict
+
+GIVEN an attempt whose reason is `acceptance gate failed (exit 1): (gate produced no output; exit 1)`
+WHEN the receipt is written
+THEN `failure_class` is `"agent"` and the attempt counts against the budget as any gate failure.
+
+#### Scenario: a gate-infrastructure failure does not spend the budget
+
+GIVEN `max_attempts = 3` and a task whose attempts 1 and 2 both fail as gate-infrastructure
+WHEN the task is considered for a retry
+THEN attempts 3, 4 and 5 may all start (ceiling 3 + two credits); should a third gate-infrastructure failure follow, it consumes the budget like any infra failure, and the receipts keep the attempt numbers 1, 2, 3, … without gaps or repeats.
 
 ### Requirement: Single-writer state lock
 
@@ -380,7 +426,13 @@ treat the previous run as dead: tasks persisted as `running` SHALL be
 reconciled before dispatch — each such task is either (a) re-dispatched
 through the existing stale-attempt heal path when its retry budget
 allows, or (b) marked `failed` with last error `previous run interrupted
-(no pid <N>)`. `af status` SHALL additionally print a warning line
+(no pid <N>)`. An attempt interrupted by a dead orchestrator SHALL NOT
+consume the task's retry budget for the first two interruptions of a
+task — through the same ceiling credit a gate-infrastructure failure
+earns — and SHALL count from the third on, so a crash loop still reaches
+`max_attempts`. Committed work on the interrupted attempt's branch SHALL
+be preserved on an archived branch before it is cleared (see the
+lifecycle capability). `af status` SHALL additionally print a warning line
 `warning: orchestrator pid <N> is dead; <k> task(s) stuck in running`
 when it observes a dead pid with `running` tasks. A live pid SHALL
 reconcile nothing. Absent or unreadable pid file SHALL keep today's
@@ -403,6 +455,12 @@ behavior (self-heal on startup only, no status warning).
 - GIVEN a live `af run` orchestrator pid
 - WHEN another `af run` or `af status` inspects the state
 - THEN no task state is changed by reconciliation.
+
+#### Scenario: interrupted attempts spend the budget only twice
+
+- GIVEN `max_attempts = 3` and a task whose running attempt is interrupted by a dead orchestrator three times in a row
+- WHEN `af run` reconciles the task each time
+- THEN the first two interruptions leave the budget unchanged and the task is re-dispatched; after the third the budget is consumed and the task is marked `failed` with the interrupted error.
 
 ### Requirement: Receipt provenance
 

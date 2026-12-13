@@ -84,7 +84,21 @@ the model itself:
   af never stores the key in the config file.
 - `enabled: true` — a disabled worker is skipped; a config with no enabled
   workers fails validation.
-- `defaults` — retry (`max_attempts`) and gate timeout shared by all workers.
+- `defaults` — the knobs shared by every worker: the retry budget
+  (`max_attempts`), the gate timeout (`accept_timeout_s`), the per-attempt
+  wall-clock limit (`agent_timeout_s`, default `3600`; `AF_AGENT_TIMEOUT_S`
+  in the environment overrides it), the backoff between retries
+  (`retry_delay_s`), and the cost basis (below).
+- `defaults.assume_price_per_mtok_usd` — a campaign-wide price used only for
+  a worker that declares NO cost basis of its own, so an undeclared worker is
+  still comparable with a declared one in routing and in `af cost`. It never
+  outranks a worker's own `price_per_mtok_usd` / `params_b`, and `af cost`
+  marks a basis that came from the assumption as assumed. Omit it and a
+  basis-less worker stays neutral, as before.
+- `defaults.require_cost_basis: true` — make a basis-less ENABLED worker a
+  load-time error instead of a warning. For a campaign whose ledger is the
+  point, a neutral row is a config bug worth refusing before any agent is
+  paid.
 
 ## 4. Point af at your repository
 

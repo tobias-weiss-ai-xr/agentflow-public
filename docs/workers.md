@@ -18,6 +18,29 @@ model id matches an EXCLUDED entry — the denylist lives in
 - Prices/turn caps change; the *usable* verdict is about failure modes, not
   cost.
 
+## Cost basis: making every worker comparable
+
+Routing and the ledger can only compare workers that declare how their
+expense is measured. The ladder, most specific first:
+
+1. the worker's own `price_per_mtok_usd` (real USD per million tokens),
+2. the worker's own `params_b` (a size proxy — never converted into money),
+3. the campaign-wide `defaults.assume_price_per_mtok_usd`,
+4. nothing: the worker stays **neutral**, and `af cost` shows `-` for it.
+
+The assumption exists so a fleet with undeclared workers is still ordered by
+cost instead of falling back to config order on every tie. It is the LAST
+rung on purpose — a worker that declares anything knows more about itself
+than a campaign-wide guess — and `af cost` marks a basis that came from it
+(`~<price> assumed`) so a guess never reads as a declaration. A price is
+never converted into a parameter count, and a `params_b` worker stays
+incomparable with a priced one.
+
+`defaults.require_cost_basis: true` turns a basis-less ENABLED worker from a
+warning into a load-time error naming it — for a campaign whose ledger is the
+point. Disabled workers are exempt (they are never dispatched), and with no
+`defaults` block at all the behaviour is exactly what it always was.
+
 ## Instance defaults (2026-11-25, fleet `write_workers()`)
 
 Two TUD workers carry **explicit `max_in_flight`** in the default fleet —

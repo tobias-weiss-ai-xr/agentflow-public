@@ -83,6 +83,8 @@ fn status_with(pairs: &[(&str, TaskState, u32)]) -> HashMap<String, TaskStatus> 
             (
                 id.to_string(),
                 TaskStatus {
+                    budget_credit: 0,
+                    interruptions: 0,
                     state: state.clone(),
                     attempts: *attempts,
                     last_error: None,

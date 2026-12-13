@@ -31,6 +31,8 @@ fn payload(len: usize) -> HashMap<String, TaskStatus> {
     m.insert(
         "A".to_string(),
         TaskStatus {
+            budget_credit: 0,
+            interruptions: 0,
             state: TaskState::Running,
             attempts: 1,
             last_error: Some("x".repeat(len)),

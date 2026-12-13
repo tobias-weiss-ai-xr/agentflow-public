@@ -326,6 +326,15 @@ pub fn dry_run(cfg: &Config, st: &Settings) -> i32 {
         cfg.tasks.len(),
         cfg.workers.len()
     );
+    // The two knobs that decide how long an attempt may run and how many
+    // run at once (spec: config/environment-overrides). Printed so the
+    // operator sees what the campaign ACTUALLY got — `defaults.
+    // agent_timeout_s` was documented and dead until this ladder existed,
+    // and a campaign that sized it found out at the hour mark.
+    println!(
+        "  limits: max_parallel={}, agent_timeout_s={}",
+        st.max_parallel, st.agent_timeout_s
+    );
     println!(
         "  {:<12} {:<5} {:<24} {:<8} SCOPE",
         "TASK", "DEPTH", "READINESS", "WORKER"

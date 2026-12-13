@@ -144,7 +144,7 @@ THEN the output names the director and the decision points, and the director wor
 
 ### Requirement: Status and inspection commands
 
-`af status` SHALL print a human-readable status board whose first line is `state dir: <resolved path>`; `af api status [--json]` SHALL output machine-readable status; `af api results --task <id>` SHALL show gate output and result; `af attach <id>` SHALL tail a running task's live log. The resolved path SHALL be the XDG default when `AF_STATE_DIR` is unset. When the campaign declares a director, `af status` SHALL additionally print one director summary line (consultations used of max, tasks added of max, last consultation reason) and `af api status --json` SHALL carry a `director` object with `rounds_used`, `max_rounds`, `tasks_added`, `max_new_tasks`, `last_reason`, and `journal` (path of `director.jsonl`); without a declared director the JSON output SHALL be unchanged. When `af status` is run without a tasks or workers file and synthesizes its display config from run-state, it SHALL NOT print validation warnings about that synthetic config (a missing acceptance gate or cost basis on the synthetic `_status` worker is not a campaign defect); warnings about the repository or the workspace SHALL still print.
+`af status` SHALL print a human-readable status board whose first line is `state dir: <resolved path>`; `af api status [--json]` SHALL output machine-readable status; `af api results --task <id>` SHALL show gate output and result; `af attach <id>` SHALL tail a running task's live log. The resolved path SHALL be the XDG default when `AF_STATE_DIR` is unset. The board SHALL tag a task whose latest failure is infrastructure-class with `[infra]` on its line (the class of its `last_error`, through the same shared classifier the receipts use), so the operator can tell a broken host from a rejected attempt without `--json`. When the campaign declares a director, `af status` SHALL additionally print one director summary line (consultations used of max, tasks added of max, last consultation reason) and `af api status --json` SHALL carry a `director` object with `rounds_used`, `max_rounds`, `tasks_added`, `max_new_tasks`, `last_reason`, and `journal` (path of `director.jsonl`); without a declared director the JSON output SHALL be unchanged. When `af status` is run without a tasks or workers file and synthesizes its display config from run-state, it SHALL NOT print validation warnings about that synthetic config (a missing acceptance gate or cost basis on the synthetic `_status` worker is not a campaign defect); warnings about the repository or the workspace SHALL still print.
 
 #### Scenario: json status
 
@@ -173,6 +173,12 @@ GIVEN a state dir with a run-state naming one task
 AND no tasks.json / workers.json is supplied to `af status`
 WHEN `af status` prints the board
 THEN the task's state is printed and no line mentions `no acceptance gate` or `no cost basis`.
+
+#### Scenario: board tags infrastructure failures
+
+GIVEN a task whose `last_error` is an infrastructure-class reason (for example a gate that could not run: `No space left on device`)
+WHEN `af status` prints the board
+THEN that task's line carries `[infra]`, while a task whose last error is a gate verdict on the work carries no tag.
 
 ### Requirement: Cost report
 
@@ -555,3 +561,22 @@ THEN the command exits non-zero, prints one line naming the id on standard error
 
 WHEN `af evidence --task ID --out pack.json` runs
 THEN `pack.json` parses as one JSON document and no temporary file is left behind in its directory.
+
+### Requirement: Help for every subcommand
+
+`af <subcommand> --help` and `af <subcommand> -h` SHALL print the usage text
+and exit `0`, exactly as bare `af --help` does, without loading a tasks or
+workers file, printing validation warnings, or touching run state. The
+subcommand name SHALL be validated first: an unknown subcommand keeps
+today's error even when `--help` follows it.
+
+#### Scenario: subcommand help exits zero without a config
+
+GIVEN no tasks.json and no workers.json in the working directory
+WHEN `af run --help` runs
+THEN the usage text is printed, the exit status is 0, and stderr is empty.
+
+#### Scenario: unknown subcommand help is still an error
+
+WHEN `af bogus --help` runs
+THEN the exit status is non-zero and the error names `bogus`.

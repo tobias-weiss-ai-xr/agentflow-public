@@ -82,7 +82,30 @@ reuse is NOT an attempt (no receipt, no worker, no cost). `AF_NO_REUSE=1`
 disables it. The gate stays the sole arbiter of what merges, so reuse can only
 ever save money.
 
-## 6.3 Crash / resume scenario
+A task whose LAST attempt died at the gate has its archive treated as JUDGED:
+re-validating it would loop the same rejected work and starve the
+fresh-attempt fallback, so the task's same-run consideration is burned and the
+next attempt is a fresh agent. The exception is a gate that could not EVALUATE
+the work at all (a host fault, or the accept timeout killing it) — no verdict
+exists, so its archive stays salvageable and the task earns a **budget
+credit**: the attempt ceiling rises by one, at most twice per task. A credit
+raises the ceiling; it never renumbers or refunds an attempt.
+
+## 6.3 Kept work: continuing from the archive
+
+A turn-cap continuation, and the attempt that replaces an interrupted one, do
+not start from an empty tree. `execute::seed_from_archives` picks the task's
+newest archived branch whose committed work the task's CURRENT `scope` covers
+— the same predicate pre-dispatch reuse applies, decided WITHOUT the gate —
+and the attempt branch is cut at that branch's tip. The paid commits are in
+the worktree from the first second, the gate judges them like any other commit,
+and the merge is unchanged.
+
+The prompt says which of the three cases applies: the work is already present
+(no restore instruction), an archive exists but was not seeded (branch name
+plus the restore command), or nothing was kept (no section).
+
+## 6.4 Crash / resume scenario
 
 - `state/` is updated **before** each visible transition — an attempt that is
   spawned but not yet recorded cannot lose work; a merge is recorded only after
@@ -90,13 +113,17 @@ ever save money.
 - If `af` is killed: the attempt is recorded as `interrupted` (outcome, not a
   verdict) with the worker and an upper-bound duration. On restart,
   `heal_stale_attempt` archives the stale worktree's branch (preserving the
-  work) and removes the worktree. State JSON is written atomically (temp +
+  work — the receipt names it as `work kept on branch <name>`) and removes the
+  worktree; the attempt that replaces it is seeded from that archive. The
+  first two interruptions of a task earn a budget credit each, so an
+  orchestrator that dies repeatedly does not spend the task's budget — while
+  the third and later do, so a crash loop still reaches `max_attempts`. State JSON is written atomically (temp +
   fsync + rename), so a torn kill never leaves corrupt JSON — a torn write is
   reported by name, never silently empty.
 - A lock file (`state/state.lock`, pid-recorded) prevents two `af` processes
   from sharing one state dir; a dead pid is accepted (stale lock does not block).
 
-## 6.4 Retry scenario
+## 6.5 Retry scenario
 
 - On gate failure, scheduler increments attempt counter; if `attempt < max_attempts`
   the task is re-queued. Each retry gets a **fresh branch + fresh worktree**
@@ -166,7 +193,7 @@ exit status and bounded tail (`rejected: gate failed (exit <code>): <tail>`)
 and the task's `last_error` starts with `reuse rejected <branch>:`, so the
 next agent sees why the kept work was not merged.
 
-## 6.5 Recovery scenario (`af recover`)
+## 6.6 Recovery scenario (`af recover`)
 
 - `af recover --task ID [--attempt N] [--dry-run]` selects the newest archived
   branch (`<branch>-rejected-[<attempt>-]<ts>`) for the task, re-checks scope,
@@ -181,7 +208,7 @@ next agent sees why the kept work was not merged.
   `RECOVERED:` line, excluding the salvaged failed receipt from `WASTED`.
 - The failed attempt's receipt is never rewritten — history is append-only.
 
-## 6.6 Cost report (`af cost`)
+## 6.7 Cost report (`af cost`)
 
 - The per-worker trust table shows `WORKER`, `WINS/TOTAL`, `TRUST`, `MEAN_S`,
   and `COST`. When any worker in the selection has infra-class failures, an
@@ -193,7 +220,7 @@ next agent sees why the kept work was not merged.
   `--task`) as the rest of the report, so a worker's drift over a specific
   window is visible next to its trust.
 
-## 6.7 Director decision points (campaign with `goal.director`)
+## 6.8 Director decision points (campaign with `goal.director`)
 
 Only when the campaign declares a director; a campaign without `goal`
 behaves exactly as in 6.1. The director is consulted at five decision
@@ -236,7 +263,7 @@ The director worker never executes campaign tasks (`pick_worker` skips
 it); `--no-director` short-circuits `Control::new` before the journal is
 even read; `--dry-run` prints the decision points without a consultation.
 
-## 6.8 Decision layer (campaign with a `decisions` block — ADR-18)
+## 6.9 Decision layer (campaign with a `decisions` block — ADR-18)
 
 A campaign with `decisions` consults a decide worker — an ordinary
 `command` worker (`scripts/decide-shim.py` → decide-server, one forward
@@ -278,7 +305,7 @@ zero-cost `__decide__` receipt so deciding time shows in `af cost`; the
 decide worker is excluded from all task routing. Absent `decisions`: byte-
 for-byte 6.1/6.7. `af decisions` reports the journal (§ 6.6 family).
 
-## 6.9 Concurrency model
+## 6.10 Concurrency model
 
 - One process; per-attempt threads via `std::thread::scope`; git/agent/gate run
   as subprocesses awaited with timeouts and kill-trees (no zombies).
@@ -292,7 +319,7 @@ for-byte 6.1/6.7. `af decisions` reports the journal (§ 6.6 family).
   a worker grows the pool and one that disables a worker shrinks it — no
   restart needed. An explicit `AF_MAX_PARALLEL=N` stays a fixed ceiling.
 
-## 6.10 Run-hygiene behaviors
+## 6.11 Run-hygiene behaviors
 
 Five behaviors keep campaigns healthy across dead runs, leftover state,
 dirty bases, turn-cap stops, and merge conflicts. Each is a delta over the

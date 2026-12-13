@@ -57,13 +57,16 @@ receipts accumulate. `af cost`'s TRUST column deliberately shows the RAW rate
 ### 8.2.2 Tie-breaking rules
 
 On a score tie within `SCORE_TIE_EPSILON` (1e-9):
-1. **Declared cost** — cheaper basis wins (via `cost::compare`; only when an
-   ordering exists; incomparable bases fall through)
+1. **Effective cost basis** — the cheaper basis wins (via `cost::compare` on
+   `effective_basis`, i.e. the worker's own declaration or else the campaign's
+   assumed price; only when an ordering exists; incomparable bases fall
+   through)
 2. **Mean duration** — strictly lower mean duration wins (missing duration
    never swaps; treats `None` as "no history", not zero)
 3. **Config order** — the worker that appears first in `workers.json` wins
 
-Ordering principle: **measured trust > declared cost > measured duration**.
+Ordering principle: **measured trust > effective cost basis > measured
+duration**.
 Duration is a tie-break only, never a score term, because wall-clock is
 confounded by task difficulty and would penalize trusted workers given hard
 tasks.
@@ -78,6 +81,44 @@ reliability. Excluded from all trust calculations:
 
 `Receipt::counts_as_verdict()` encodes this; `af cost` excludes both from its
 WINS/TOTAL denominator and trust percentage.
+
+### 8.2.4 Failure class: whose fault was it?
+
+A `failed` receipt also carries `failure_class`, and the answer decides what
+the attempt costs beyond itself:
+
+| Class | Meaning | Consequence |
+|---|---|---|
+| `agent` | The work was judged wrong, missing, or out of scope | Spends the retry budget |
+| `infra` | The environment failed; no verdict on the work exists | Cools the worker down; a gate-infrastructure failure ALSO earns a budget credit |
+
+Classification is **two-tier**, and the order matters:
+
+1. An acceptance-gate failure is decided by the gate's OWN evidence — a host
+   fault in its output (`no space left on device`, `StorageFull`,
+   `os error 28`, `command not found`), an exit status the gate binary could
+   not produce by rejecting work (126, 127, 128+), or no exit status at all
+   (the accept timeout killed it) → `infra`. Anything else the gate printed,
+   including nothing at all, is a **verdict** → `agent`.
+2. Every other reason is decided by its controlled prefix and the agent's own
+   diagnosis line — never by the gate's output.
+
+The second rule is a correction, not a refinement: the signals used to be
+matched against the whole reason string, so a gate that merely PRINTED `cannot`
+while rejecting the work flipped a real verdict to `infra`. A gate that ran
+and rejected work is a verdict whatever it said; a gate that could not run is
+infrastructure whatever the work looked like.
+
+### 8.2.5 Budget credits
+
+A failure that produced no verdict should not consume the worker's budget —
+but a boundless exemption is a retry loop. `TaskStatus::budget_credit` raises
+the attempt CEILING by one for a gate-infrastructure failure, and by one for
+each of the first two interruptions of a task, capped at
+`BUDGET_CREDIT_MAX = 2` each. Attempt numbers stay monotonic: a credit never
+renumbers or refunds an attempt, and cost totals still include it. A
+permanently broken host and a crash loop therefore both converge, at
+`max_attempts + 2` rather than `max_attempts`.
 
 
 ## 8.3 Scope Enforcement
@@ -163,6 +204,27 @@ named `<branch>-rejected-[<attempt>-]<unix-ts>[-<n>]`:
 `af recover --task ID [--attempt N] [--dry-run]` selectively re-validates
 and merges them.
 
+### 8.5.1 Resuming, not just preserving
+
+Preserving work is only half the value: an archive nobody reads is still a
+re-derivation. Two paths start an attempt AT an archive instead of from an
+empty tree — a **turn-cap continuation**, and the attempt that replaces an
+**interrupted** one (whose work `heal` archives before clearing the branch,
+naming it on the `interrupted` receipt).
+
+The seed is chosen by `execute::seed_from_archives`: the task's newest
+archive whose committed work the task's CURRENT `scope` covers, decided by
+the same matcher pre-dispatch reuse uses and **never** by the acceptance gate
+(the gate judges the result like any other commit). Scope decides
+seedability; an out-of-scope archive is named in the prompt instead. Every
+choice here is best-effort — a git error costs an opportunity, never an
+attempt.
+
+The prompt states which case applies: the work is already in the worktree
+(and the archive it was cut from), an archive exists but was not seeded (its
+name plus the restore command), or nothing was kept. The instruction is
+advice, never a shortcut.
+
 ## 8.6 Recovery Ledger
 
 When `af recover` or `af run`'s auto-reuse merges an archived branch:
@@ -196,6 +258,25 @@ pub enum Basis {
 
 **No conversion.** `compare(a, b)` returns `None` when variants differ; never
 invents a conversion rate between dollars and parameters.
+
+### 8.7.1a The effective-basis ladder
+
+A worker with no declaration of its own is not simply left out of comparison:
+`cost::effective_basis` applies the ladder
+
+```text
+own price_per_mtok_usd  >  own params_b  >  assume_price_per_mtok_usd  >  None
+```
+
+so a campaign-wide assumed price makes an undeclared worker comparable
+instead of neutral. The assumption is the LAST rung — a worker that declares
+anything knows more about itself than a campaign-wide guess — and it never
+converts a price into a parameter count. An unusable assumed price (non-finite
+or non-positive) is a load-time error, and defensively the pure function
+still refuses to fabricate a basis from it. `Config::resolve_effective_basis`
+is the single place the ladder is applied, so the router, the cost report and
+the JSON Lines export cannot disagree; the report marks an assumed basis as
+assumed rather than letting a guess read as a declaration.
 
 ### 8.7.2 Truthfulness ladder
 

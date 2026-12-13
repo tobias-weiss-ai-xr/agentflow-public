@@ -143,9 +143,14 @@ fn receipt(task: &str, attempt: u32, worker: &str, outcome: &str, ts: u64) -> Re
 // spec: state/cost-receipts#interrupted-attempts-are-recorded-as-non-verdicts
 // spec: cli/cost-report
 // spec: cli/cost-report#interrupted-attempts-are-reported-distinctly
+// spec: lifecycle/interrupted-work-is-kept-and-resumed#interrupted-committed-work-survives-the-orchestrator
 #[test]
 fn a_killed_attempt_is_recorded_as_interrupted_and_excluded_from_trust() {
-    let f = fixture(&tasks_json(), &worker_json(3));
+    // max_attempts 1 with both interruption credits already spent (see the
+    // fixture below): the ceiling is 1 + BUDGET_CREDIT_MAX = 3, so the counted
+    // attempt reaches it and the task goes terminal — the "exhausted budget"
+    // these tests assert.
+    let f = fixture(&tasks_json(), &worker_json(1));
     let store = Store::new(f.st.state_dir.clone());
 
     // A worker with a known track record on a DIFFERENT task: 2 merged,
@@ -180,6 +185,13 @@ fn a_killed_attempt_is_recorded_as_interrupted_and_excluded_from_trust() {
     status.insert(
         "A".to_string(),
         TaskStatus {
+            // Both interruption credits already earned and spent, so the
+            // ceiling is max_attempts + BUDGET_CREDIT_MAX. The fixture's
+            // worker_json sets max_attempts to 0 for this reason: with the
+            // credits spent, even the counted attempt is past the ceiling and
+            // the task goes terminal — which is what these tests assert.
+            budget_credit: agentflow::state::BUDGET_CREDIT_MAX,
+            interruptions: agentflow::state::INTERRUPTION_CREDIT_MAX,
             state: TaskState::Running,
             attempts: 2,
             last_error: None,
@@ -320,7 +332,11 @@ fn interrupted_outcome_is_not_a_worker_verdict() {
 // spec: state/cost-receipts#a-healed-receipt-names-the-worker-and-an-upper-bound-duration
 #[test]
 fn the_healed_receipt_names_the_worker_and_an_upper_bound_duration() {
-    let f = fixture(&tasks_json(), &worker_json(3));
+    // max_attempts 1 with both interruption credits already spent (see the
+    // fixture below): the ceiling is 1 + BUDGET_CREDIT_MAX = 3, so the counted
+    // attempt reaches it and the task goes terminal — the "exhausted budget"
+    // these tests assert.
+    let f = fixture(&tasks_json(), &worker_json(1));
     let store = Store::new(f.st.state_dir.clone());
 
     // A known track record for w1 on a DIFFERENT task: 2 merged, 1 failed →
@@ -343,6 +359,13 @@ fn the_healed_receipt_names_the_worker_and_an_upper_bound_duration() {
     status.insert(
         "A".to_string(),
         TaskStatus {
+            // Both interruption credits already earned and spent, so the
+            // ceiling is max_attempts + BUDGET_CREDIT_MAX. The fixture's
+            // worker_json sets max_attempts to 0 for this reason: with the
+            // credits spent, even the counted attempt is past the ceiling and
+            // the task goes terminal — which is what these tests assert.
+            budget_credit: agentflow::state::BUDGET_CREDIT_MAX,
+            interruptions: agentflow::state::INTERRUPTION_CREDIT_MAX,
             state: TaskState::Running,
             attempts: 2,
             last_error: None,
@@ -417,13 +440,24 @@ fn the_healed_receipt_names_the_worker_and_an_upper_bound_duration() {
 // spec: state/cost-receipts#a-state-without-attempt-identity-heals-with-the-placeholder
 #[test]
 fn a_state_without_attempt_identity_heals_as_before() {
-    let f = fixture(&tasks_json(), &worker_json(3));
+    // max_attempts 1 with both interruption credits already spent (see the
+    // fixture below): the ceiling is 1 + BUDGET_CREDIT_MAX = 3, so the counted
+    // attempt reaches it and the task goes terminal — the "exhausted budget"
+    // these tests assert.
+    let f = fixture(&tasks_json(), &worker_json(1));
     let store = Store::new(f.st.state_dir.clone());
 
     let mut status = HashMap::new();
     status.insert(
         "A".to_string(),
         TaskStatus {
+            // Both interruption credits already earned and spent, so the
+            // ceiling is max_attempts + BUDGET_CREDIT_MAX. The fixture's
+            // worker_json sets max_attempts to 0 for this reason: with the
+            // credits spent, even the counted attempt is past the ceiling and
+            // the task goes terminal — which is what these tests assert.
+            budget_credit: agentflow::state::BUDGET_CREDIT_MAX,
+            interruptions: agentflow::state::INTERRUPTION_CREDIT_MAX,
             state: TaskState::Running,
             attempts: 2,
             last_error: None,

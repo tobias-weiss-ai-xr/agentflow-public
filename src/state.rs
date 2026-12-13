@@ -80,6 +80,19 @@ pub struct TaskStatus {
     /// pre-pin behavior).
     #[serde(default)]
     pub base_branch: Option<String>,
+    /// Credits earned for failures that produced NO verdict on the work: a
+    /// gate that could not evaluate it (host fault) or an attempt an
+    /// orchestrator exit interrupted. Raises [`attempt_ceiling`](Self::
+    /// attempt_ceiling) by one each, capped at [`BUDGET_CREDIT_MAX`]. Absent
+    /// in an older state file = 0, exactly as before this field existed.
+    #[serde(default)]
+    pub budget_credit: u8,
+    /// How many times an orchestrator exit has interrupted THIS task. Counts
+    /// toward the interruption credit only up to
+    /// [`INTERRUPTION_CREDIT_MAX`]; beyond that an interruption spends the
+    /// budget like any other failure. Absent in an older state file = 0.
+    #[serde(default)]
+    pub interruptions: u8,
 }
 
 /// Everything the eventual `merged` receipt needs about a PARKED attempt
@@ -138,13 +151,43 @@ pub struct ParkedMerge {
 
 impl TaskStatus {
     /// Attempts this task may spend in total: the configured `max_attempts`
-    /// plus any director-granted `hint_budget`. Every "exhausted?" check
+    /// plus any director-granted `hint_budget`, plus the earned
+    /// [`budget_credit`](Self::budget_credit). Every "exhausted?" check
     /// (scheduler readiness, reap, startup heal) goes through here so a
     /// re-armed task is dispatched and judged consistently everywhere.
     pub fn attempt_ceiling(&self, max_attempts: u32) -> u32 {
-        max_attempts.saturating_add(self.hint_budget.unwrap_or(0))
+        max_attempts
+            .saturating_add(self.hint_budget.unwrap_or(0))
+            .saturating_add(u32::from(self.budget_credit))
+    }
+
+    /// Earn one BUDGET CREDIT for a failure that was not the worker's fault
+    /// and produced no verdict: a gate that could not evaluate the work, or
+    /// an attempt an orchestrator exit interrupted. Bounded at
+    /// [`BUDGET_CREDIT_MAX`] so a permanently broken host cannot turn into a
+    /// retry loop.
+    ///
+    /// A credit RAISES THE CEILING; it never refunds an attempt number. The
+    /// receipts keep their monotonic numbering (r17-attempt-counted-at-dispatch)
+    /// and the attempt still counts toward cost totals — only the ceiling moves.
+    pub fn earn_budget_credit(&mut self) {
+        if self.budget_credit < BUDGET_CREDIT_MAX {
+            self.budget_credit += 1;
+        }
     }
 }
+
+/// The most budget credits ONE task can earn, from any combination of
+/// gate-infrastructure failures and interruptions. Two is the deliberate
+/// ceiling: it covers "the host broke, got fixed, broke again" without making
+/// an endlessly broken host unfinishable-but-never-looping.
+pub const BUDGET_CREDIT_MAX: u8 = 2;
+
+/// How many orchestrator-exit interruptions of ONE task earn a budget credit.
+/// The same ceiling as [`BUDGET_CREDIT_MAX`], counted separately so a task
+/// that was both interrupted twice AND hit two broken gates still has a
+/// bounded (not unbounded) worst case.
+pub const INTERRUPTION_CREDIT_MAX: u8 = 2;
 
 impl Default for TaskStatus {
     fn default() -> Self {
@@ -160,6 +203,8 @@ impl Default for TaskStatus {
             hint_budget: None,
             cascade_top: false,
             base_branch: None,
+            budget_credit: 0,
+            interruptions: 0,
         }
     }
 }
@@ -833,6 +878,8 @@ mod tests {
         m.insert(
             "A".to_string(),
             TaskStatus {
+                budget_credit: 0,
+                interruptions: 0,
                 state: TaskState::Done,
                 attempts: 1,
                 last_error: None,
@@ -896,6 +943,8 @@ mod tests {
         m.insert(
             "A".to_string(),
             TaskStatus {
+                budget_credit: 0,
+                interruptions: 0,
                 state: TaskState::Ready,
                 attempts: 1,
                 last_error: Some("harness: turn cap 16 reached".into()),
@@ -948,6 +997,8 @@ mod tests {
         m.insert(
             "A".to_string(),
             TaskStatus {
+                budget_credit: 0,
+                interruptions: 0,
                 state: TaskState::Running,
                 attempts: 1,
                 last_error: None,
@@ -977,6 +1028,8 @@ mod tests {
         m.insert(
             "B".to_string(),
             TaskStatus {
+                budget_credit: 0,
+                interruptions: 0,
                 state: TaskState::Running,
                 attempts: 1,
                 last_error: None,
@@ -1025,6 +1078,8 @@ mod tests {
         m.insert(
             "A".to_string(),
             TaskStatus {
+                budget_credit: 0,
+                interruptions: 0,
                 state: TaskState::Running,
                 attempts: 1,
                 last_error: Some("waiting: merge blocked (dirty)".into()),

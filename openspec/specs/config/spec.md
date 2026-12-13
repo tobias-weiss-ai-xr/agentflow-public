@@ -66,7 +66,7 @@ THEN it loads with no context (the `{{CONTEXT}}` placeholder and its `{{#CONTEXT
 
 Each worker SHALL also support `output` — the agent CLI's output mode: `"text"` (the default when the field is absent) or `"json"`. `"text"` keeps the legacy behaviour exactly: no extra argv entry, the raw stdout/stderr stream in the task log, and no token capture (`Receipt.tokens` stays `None`). `"json"` spawns the CLI with `--mode json` (placed with the built-in flags, before the worker's own `args` and never after the `-p @file` handoff), parses the JSON Lines transcript defensively (non-JSON lines and unknown event types are ignored; parsing never panics), takes the usage from the LAST event that carries one, writes a human-readable rendering of the transcript to the task log instead of raw JSON Lines, and records that total in the attempt receipt's `tokens`. A transcript that yields no usage at all (a crash, a truncation, a CLI that ignores the flag) SHALL leave the attempt otherwise unchanged with `tokens: None` — missing telemetry never fails an attempt. Any other `output` value SHALL be rejected at load time with an error naming the worker and the accepted values.
 
-Each worker SHALL also support two optional cost-basis fields — operator DECLARATIONS used only when the provider reports no price (agentflow never guesses a model's size from its name; these are assumptions, not vendor data): `params_b` (model size in billions of parameters, a proxy for expense) and `price_per_mtok_usd` (real price in USD per million tokens; a declared price beats the `params_b` proxy). Both absent SHALL mean neutral (no opinion), so a workers.json that never mentions the fields loads unchanged. A declared value that is not finite or not strictly positive SHALL be rejected at load time with an error naming the worker and the field. An ENABLED worker declaring neither field SHALL produce exactly one warning (cost estimates will be neutral for it); a disabled worker SHALL NOT warn — it is never dispatched.
+Each worker SHALL also support two cost-basis fields — operator DECLARATIONS used only when the provider reports no price (agentflow never guesses a model's size from its name; these are assumptions, not vendor data): `params_b` (model size in billions of parameters, a proxy for expense) and `price_per_mtok_usd` (real price in USD per million tokens; a declared price beats the `params_b` proxy). A worker's **effective basis** SHALL resolve in this order: own `price_per_mtok_usd` (Priced), else own `params_b` (Sized), else the campaign's `defaults.assume_price_per_mtok_usd` (assumed Priced), else `None`. A declared value that is not finite or not strictly positive SHALL be rejected at load time with an error naming the worker and the field. An ENABLED worker whose effective basis is `None` SHALL produce exactly one warning ("cost estimates will be neutral for it") unless `defaults.require_cost_basis` is `true`, in which case it SHALL be rejected with an error naming the worker and the remedies; a disabled worker SHALL neither warn nor be rejected — it is never dispatched.
 
 Each worker SHALL also support `mcp` — an optional boolean gating the worker's memory/MCP capability surface (tri-state by absence). Absent (the default) SHALL reproduce the legacy behaviour exactly: no argv change, no prompt capability section, no memory/MCP tools for builtin workers — an existing workers.json that never mentions the field loads and dispatches unchanged. `false` SHALL disable the capabilities explicitly: for `cli: "pi"` workers the agent argv SHALL gain `--no-mcp` (pi's documented kill switch, appended with the built-in flags before the worker's own `args` and always before the `-p @file` handoff); CLIs other than pi SHALL be left untouched (af never invents flags for unmodeled CLIs, ADR-1). `true` SHALL enable the capabilities: the `{{#MEMORY}}` prompt section renders for this worker, and builtin workers get the native memory tools and the MCP stdio client (see the lifecycle capability).
 
@@ -112,21 +112,21 @@ THEN loading fails with an error naming the worker and the accepted values (`tex
 
 #### Scenario: cost basis is declared and optional
 
-GIVEN a workers.json where one worker declares `params_b` and `price_per_mtok_usd` and another declares neither
+GIVEN a workers.json where one worker declares `params_b`, one declares `price_per_mtok_usd`, one declares neither but the `defaults` block declares `assume_price_per_mtok_usd`, and one declares neither with no assumption
 WHEN the file is loaded
-THEN the declared values survive loading, the undeclared worker stays neutral (both fields `None`), and a workers.json that never mentions the fields loads unchanged.
+THEN each worker's effective basis is its own declared basis, the assumed price, or `None` respectively; a workers.json that never mentions the fields loads unchanged (all `None`).
 
 #### Scenario: unusable cost basis values are rejected
 
-GIVEN a worker declaring `params_b: 0` or a negative `price_per_mtok_usd`
+GIVEN a worker declaring `params_b: 0` or a negative `price_per_mtok_usd` (or a `defaults.assume_price_per_mtok_usd` that is not finite and strictly positive)
 WHEN `workers.json` is loaded
-THEN loading fails with an error naming the worker and the field.
+THEN loading fails with an error naming the worker (or the defaults field) and the field.
 
 #### Scenario: missing cost basis warns
 
 GIVEN an enabled worker that declares neither `params_b` nor `price_per_mtok_usd`
-WHEN `workers.json` is loaded
-THEN loading succeeds with exactly one warning naming that worker, and a worker that declares either field (or is disabled) produces no such warning.
+WHEN `workers.json` is loaded without `defaults.require_cost_basis` (or with it `false`) and without `defaults.assume_price_per_mtok_usd`
+THEN loading succeeds with exactly one warning naming that worker; a worker that declares either field (or is disabled, or is covered by `defaults.assume_price_per_mtok_usd`) produces no such warning. When `defaults.require_cost_basis` is `true`, loading instead fails with an error naming the worker.
 
 #### Scenario: mcp absent keeps workers.json unchanged
 
@@ -152,7 +152,7 @@ THEN the worker loads with `mcp == Some(true)` and is eligible for the memory/MC
 
 ### Requirement: Environment overrides
 
-`af` SHALL honor the environment variables `AF_REPO_DIR`, `AF_STATE_DIR`, `AF_MAX_PARALLEL`, `AF_BRANCH_PREFIX`, `AF_POLL`, `AF_GATE_ENV`, and `AF_PROMPT_FILE` with documented defaults, matching taskfleet semantics for drop-in compatibility. `AF_MAX_TOKENS` (campaign token spend ceiling, `0` = unlimited) SHALL be honored the same way, defaulting to `0`. `AF_PROMPT_FILE` SHALL override the prompt-template path, defaulting to `prompts/worker.md`; the template file SHALL be re-read for every rendered prompt. When `AF_STATE_DIR` is unset or empty, af SHALL resolve it to `$XDG_STATE_HOME/agentflow/<repo-basename>/` where `XDG_STATE_HOME` defaults to `~/.local/state` when unset or empty (and to `./.af-state` when `HOME` is unset too, so af never picks the bare cwd), a relative `XDG_STATE_HOME` value is malformed and ignored, and `<repo-basename>` is the final path component of `AF_REPO_DIR` — or of the current directory when `AF_REPO_DIR` is unset (`.` is useless as a namespace). af SHALL create that directory on demand. The resolution SHALL go through the same `AF_*`-then-`TF_*` lookup as every other variable, so the legacy `TF_STATE_DIR` pins the dir too. `AF_WORKTREE_ROOT` SHALL continue to default to `<state dir>/worktrees` under the resolved state dir. An explicit `AF_STATE_DIR` SHALL be honored exactly as given (relative or absolute), unchanged from before. For every such variable af SHALL read the `AF_*` name first and, only when it is unset, fall back to the legacy `TF_*` name; when a legacy `TF_*` name is consulted af SHALL print a deprecation notice to stderr (`warning: TF_X is deprecated; use AF_X instead`) at most once per legacy name per process.
+`af` SHALL honor the environment variables `AF_REPO_DIR`, `AF_STATE_DIR`, `AF_MAX_PARALLEL`, `AF_BRANCH_PREFIX`, `AF_POLL`, `AF_GATE_ENV`, and `AF_PROMPT_FILE` with documented defaults, matching taskfleet semantics for drop-in compatibility. `AF_MAX_TOKENS` (campaign token spend ceiling, `0` = unlimited) SHALL be honored the same way, defaulting to `0`. `AF_AGENT_TIMEOUT_S` (per-attempt wall-clock limit before the agent is killed) SHALL be honored the same way; its default SHALL come from the campaign: when `AF_AGENT_TIMEOUT_S` is unset, `af run` SHALL apply the workers file's `defaults.agent_timeout_s` (itself defaulting to `3600`), so a campaign sizes the limit where it sizes `max_attempts` — an explicit `AF_AGENT_TIMEOUT_S` still wins over the file. `AF_PROMPT_FILE` SHALL override the prompt-template path, defaulting to `prompts/worker.md`; the template file SHALL be re-read for every rendered prompt. When `AF_STATE_DIR` is unset or empty, af SHALL resolve it to `$XDG_STATE_HOME/agentflow/<repo-basename>/` where `XDG_STATE_HOME` defaults to `~/.local/state` when unset or empty (and to `./.af-state` when `HOME` is unset too, so af never picks the bare cwd), a relative `XDG_STATE_HOME` value is malformed and ignored, and `<repo-basename>` is the final path component of `AF_REPO_DIR` — or of the current directory when `AF_REPO_DIR` is unset (`.` is useless as a namespace). af SHALL create that directory on demand. The resolution SHALL go through the same `AF_*`-then-`TF_*` lookup as every other variable, so the legacy `TF_STATE_DIR` pins the dir too. `AF_WORKTREE_ROOT` SHALL continue to default to `<state dir>/worktrees` under the resolved state dir. An explicit `AF_STATE_DIR` SHALL be honored exactly as given (relative or absolute), unchanged from before. For every such variable af SHALL read the `AF_*` name first and, only when it is unset, fall back to the legacy `TF_*` name; when a legacy `TF_*` name is consulted af SHALL print a deprecation notice to stderr (`warning: TF_X is deprecated; use AF_X instead`) at most once per legacy name per process.
 
 #### Scenario: overrides applied
 
@@ -205,6 +205,12 @@ WHEN `AF_MAX_TOKENS=500000` is set in the environment
 THEN the campaign token ceiling is 500000.
 WHEN `AF_MAX_TOKENS` is unset
 THEN the campaign token ceiling is `0` (unlimited).
+
+#### Scenario: campaign defaults size the agent timeout
+
+GIVEN a workers.json whose `defaults` declares `agent_timeout_s: 5400` and no `AF_AGENT_TIMEOUT_S` in the environment
+WHEN `af run` starts
+THEN the agent timeout in force is 5400 s; with `AF_AGENT_TIMEOUT_S=600` set it is 600 s regardless of the file; with neither declared it is 3600 s.
 
 ### Requirement: Optional repos.json defines named repositories
 
@@ -590,3 +596,40 @@ mutate state.
 - GIVEN `AF_STATE_DIR=state-x` (relative)
 - WHEN `af run` starts
 - THEN it exits non-zero explaining that AF_STATE_DIR must be absolute.
+
+### Requirement: Campaign cost-basis defaults
+
+The `defaults` block of `workers.json` SHALL support two optional fields that close the "no declared cost basis" gap for every worker in one place:
+
+- `assume_price_per_mtok_usd` — a campaign-level **assumed price** in USD per million tokens. It SHALL be applied as the effective cost basis of every ENABLED worker that declares neither `price_per_mtok_usd` nor `params_b` (the "at least assumed" tier): such a worker resolves to `Basis::Priced(assumed)` and loses its "no cost basis" warning. A worker's OWN declaration ALWAYS outranks the assumption — own price > own `params_b` > assumed price > none. A present value that is not finite or not strictly positive SHALL be rejected at load time with an error naming the field. Absent SHALL mean legacy behaviour byte-for-byte (a bare worker warns and stays neutral). Assumption-derived dollars SHALL be marked `estimated` in the ledger (`Expense::Usd { estimated: true }`); measured `cost_micros` (provider-reported) SHALL still outrank everything.
+- `require_cost_basis` — an opt-in hard guarantee. `true` SHALL reject at load time, with an error naming the worker and both remedies, any ENABLED worker that declares neither `params_b` nor `price_per_mtok_usd`; a disabled worker SHALL NOT be rejected. `false` or absent (default) SHALL keep legacy behaviour — a bare worker loads with the existing "no cost basis" warning, so the taskfleet compatibility corpus and external drop-in examples keep loading unchanged.
+
+#### Scenario: assumed price fills undeclared workers
+
+GIVEN a workers.json whose `defaults` declares `assume_price_per_mtok_usd: 1.0` and an enabled worker declaring neither `params_b` nor `price_per_mtok_usd`
+WHEN the file is loaded
+THEN it loads without any "no cost basis" warning, and the worker's effective basis is `Basis::Priced(1.0)`.
+
+#### Scenario: own declaration always outranks the assumption
+
+GIVEN a workers.json whose `defaults` declares `assume_price_per_mtok_usd: 1.0` and an enabled worker declaring `price_per_mtok_usd: 5.0`
+WHEN the file is loaded
+THEN the worker's effective basis is `Basis::Priced(5.0)`, never the assumed price; likewise a worker declaring `params_b` keeps its `Sized` basis.
+
+#### Scenario: unusable assumed price is rejected
+
+GIVEN a workers.json whose `defaults` declares `assume_price_per_mtok_usd: 0`
+WHEN the file is loaded
+THEN loading fails with an error naming `assume_price_per_mtok_usd` (the same rule as an unusable declared price).
+
+#### Scenario: require_cost_basis rejects bare enabled workers
+
+GIVEN a workers.json whose `defaults` declares `require_cost_basis: true` and an enabled worker declaring neither `params_b` nor `price_per_mtok_usd`
+WHEN the file is loaded
+THEN loading fails with an error naming the worker and the remedies (`params_b`, `price_per_mtok_usd`); a disabled worker declaring neither field does not fail.
+
+#### Scenario: require_cost_basis absent keeps the warning
+
+GIVEN a workers.json without `require_cost_basis` (or with it `false`) and an enabled worker declaring neither cost-basis field
+WHEN the file is loaded
+THEN loading succeeds with exactly the legacy "no cost basis" warning — byte-for-byte today's behaviour.

@@ -41,6 +41,11 @@ pub struct Router {
     /// running mean duration, held as sum + count so it stays O(1) and
     /// allocation-free on every update.
     durations: HashMap<String, (f64, u64)>,
+    /// The campaign-wide assumed price (workers.json
+    /// `defaults.assume_price_per_mtok_usd`), used as the LAST rung of the
+    /// tie-break's cost comparison. `None` = no assumption, so a worker with
+    /// no declaration of its own stays neutral exactly as before.
+    assumed_price: Option<f64>,
 }
 
 impl Router {
@@ -57,6 +62,17 @@ impl Router {
             r.record(&rec.worker, rec.is_success(), dur);
         }
         r
+    }
+
+    /// Set the campaign-wide assumed price for the tie-break's cost
+    /// comparison (workers.json `defaults.assume_price_per_mtok_usd`).
+    /// `None` (the default) removes it. An unusable value (NaN, infinite,
+    /// non-positive) is stored as `None` rather than defended against at
+    /// every comparison: load-time validation rejects it, and a stray one
+    /// simply means "no assumption" instead of silently defeating the
+    /// ordering it was meant to fill in for.
+    pub fn set_assumed_price(&mut self, price: Option<f64>) {
+        self.assumed_price = price.filter(|p| cost::is_usable(*p));
     }
 
     /// Record one completed attempt. `won` updates the trust stats;
@@ -108,8 +124,10 @@ impl Router {
     /// it — a self-reinforcing bias. UCB1's exploration term still
     /// guarantees an unpicked worker is eventually tried, so no tie-break
     /// can starve one. On a tie within [`SCORE_TIE_EPSILON`] the ordering
-    /// is trust > declared price > duration > config order: the CHEAPER of
-    /// the two declared bases ([`cost::compare`]) wins when comparable;
+    /// is trust > effective cost basis > duration > config order: the CHEAPER
+    /// of the two EFFECTIVE bases ([`cost::compare`] — a worker's own
+    /// declaration, else the campaign's [`Router::set_assumed_price`]) wins
+    /// when comparable;
     /// when the costs do not decide — bases incomparable or equal — the
     /// worker with the strictly LOWER [`mean_duration_s`] wins; otherwise
     /// config order. A worker with no duration history never displaces
@@ -128,8 +146,13 @@ impl Router {
             let mean = laplace_mean(wins, n);
             let explore = (2.0 * (n_total as f64 + 1.0).ln() / (n as f64 + 1.0)).sqrt();
             let score = mean + explore;
-            // Declared cost basis and mean duration, consulted ONLY on a tie.
-            let w_basis = cost::basis(w.params_b, w.price_per_mtok_usd);
+            // EFFECTIVE cost basis and mean duration, consulted ONLY on a
+            // tie: the worker's own declaration when it has one, else the
+            // campaign's assumed price (so an undeclared worker is
+            // comparable instead of neutral). A price is never converted
+            // into a parameter count.
+            let w_basis =
+                cost::effective_basis(w.params_b, w.price_per_mtok_usd, self.assumed_price);
             let w_dur = self.mean_duration_s(&w.name);
             match best {
                 // First candidate becomes the incumbent; a strictly-greater
@@ -364,6 +387,83 @@ mod tests {
         lost.wall_clock_s = 999.0;
         let r3 = Router::from_receipts(&[merged, failed, lost]);
         assert_eq!(r3.mean_duration_s("w1"), Some(4.0));
+    }
+
+    // spec: scheduling/ucb1-worker-selection#assumed-price-makes-an-undeclared-worker-comparable
+    #[test]
+    fn an_assumed_price_makes_an_undeclared_worker_comparable() {
+        // Two workers with no receipts at all: scores tie, so the tie-break
+        // decides. With no assumption their bases are both `None`
+        // (incomparable) and config order wins.
+        let r = Router::default();
+        let mut bare = worker("bare");
+        bare.params_b = None;
+        let declared = worker("declared");
+        // `declared` is second in the pool; nothing decides, so the
+        // incumbent (config order) holds.
+        let pool = [worker("bare"), declared.clone()];
+        assert_eq!(r.pick(pool.iter()).unwrap().name, "bare");
+
+        // An assumed price makes the undeclared worker PRICED, so it is now
+        // comparable with a declared price — and the cheaper one wins the
+        // tie even from second position.
+        let mut r2 = Router::default();
+        r2.set_assumed_price(Some(0.10));
+        let mut dear = worker("dear");
+        dear.price_per_mtok_usd = Some(5.0);
+        let pool = [dear, worker("bare")];
+        assert_eq!(
+            r2.pick(pool.iter()).unwrap().name,
+            "bare",
+            "the assumed 0.10 is cheaper than the declared 5.0, so the \
+             undeclared worker wins the tie"
+        );
+    }
+
+    #[test]
+    fn an_assumed_price_never_outranks_an_own_declaration() {
+        // A cheaper assumption does NOT displace a worker's own declaration:
+        // a worker declaring params_b keeps Sized(8.0), which stays
+        // INCOMPARABLE with the assumed price (no invented conversion rate),
+        // so the declaration decides the outcome — config order holds.
+        let mut r = Router::default();
+        r.set_assumed_price(Some(0.01));
+        let mut sized = worker("sized");
+        sized.params_b = Some(8.0);
+        let pool = [worker("bare"), sized];
+        // bare effective = Priced(0.01); sized effective = Sized(8.0) —
+        // incomparable, so neither displaces the other and config order wins.
+        assert_eq!(
+            r.pick(pool.iter()).unwrap().name,
+            "bare",
+            "an incomparable basis never displaces the incumbent"
+        );
+
+        // And a worker whose OWN price is dearer than the assumption keeps
+        // that price as its basis: the assumption fills, it does not replace.
+        assert_eq!(
+            cost::effective_basis(None, Some(5.0), Some(0.01)),
+            Some(Basis::Priced(5.0)),
+            "the own price survives the cheaper assumption"
+        );
+        assert_eq!(
+            cost::effective_basis(None, None, Some(0.01)),
+            Some(Basis::Priced(0.01)),
+            "only the undeclared worker takes the assumption"
+        );
+    }
+
+    #[test]
+    fn an_unusable_assumed_price_is_stored_as_none() {
+        let mut r = Router::default();
+        r.set_assumed_price(Some(f64::NAN));
+        assert!(r.assumed_price.is_none(), "NaN is not stored");
+        r.set_assumed_price(Some(0.0));
+        assert!(r.assumed_price.is_none(), "zero is not stored");
+        r.set_assumed_price(Some(0.25));
+        assert_eq!(r.assumed_price, Some(0.25));
+        r.set_assumed_price(None);
+        assert!(r.assumed_price.is_none());
     }
 
     #[test]

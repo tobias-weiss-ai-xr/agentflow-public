@@ -23,7 +23,7 @@
 //! exports `0` — the serde default for every pre-provenance receipt).
 
 use crate::config::{Config, Settings};
-use crate::cost::{attempt_expense, basis, Basis, Expense};
+use crate::cost::{attempt_expense, Basis, Expense};
 use crate::run::CostFilter;
 use crate::state::{Receipt, Store};
 use serde::ser::{SerializeMap, Serializer};
@@ -105,15 +105,18 @@ pub(crate) fn select_receipts<'a>(
     window
 }
 
-/// Every worker in `cfg.workers` paired with its DECLARED basis
-/// ([`basis`]) — the same derivation the cost report performs. A worker
-/// present in the config but declaring nothing keeps an entry (`None`), so
-/// it stays distinguishable from a worker ABSENT from the config (no entry
-/// at all).
+/// Every worker in `cfg.workers` paired with its EFFECTIVE basis
+/// ([`Config::resolve_effective_basis`]: the worker's own declaration, else
+/// the campaign's assumed price) — the same derivation the cost report
+/// performs, so the JSON Lines ledger and `af cost` can never disagree
+/// about what a worker's basis is. A worker present in the config but
+/// declaring nothing AND covered by no assumption keeps an entry (`None`),
+/// so it stays distinguishable from a worker ABSENT from the config (no
+/// entry at all).
 fn worker_bases(cfg: &Config) -> Vec<(String, Option<Basis>)> {
     cfg.workers
         .iter()
-        .map(|w| (w.name.clone(), basis(w.params_b, w.price_per_mtok_usd)))
+        .map(|w| (w.name.clone(), cfg.resolve_effective_basis(w)))
         .collect()
 }
 

@@ -32,6 +32,8 @@ fn sample_map() -> HashMap<String, TaskStatus> {
     m.insert(
         "A".to_string(),
         TaskStatus {
+            budget_credit: 0,
+            interruptions: 0,
             state: TaskState::Done,
             attempts: 1,
             last_error: None,

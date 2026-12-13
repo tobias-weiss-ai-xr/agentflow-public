@@ -3,7 +3,7 @@
 
 use super::reuse::append_recovered_receipt;
 use super::UNKNOWN_WORKER;
-use crate::config::{Config, Settings, TaskState};
+use crate::config::{Config, Settings, Task, TaskState};
 use crate::execute;
 use crate::gate;
 use crate::state::{
@@ -512,6 +512,51 @@ pub(crate) fn resume_merge_only(
 /// carry the number it was dispatched with, and the next dispatch computes
 /// `attempts + 1` on the counted number — a strictly greater number — so
 /// `af cost` never double-counts one started attempt under two numbers.
+/// Archive the committed work of an INTERRUPTED attempt before its worktree
+/// and attempt branch are cleared; returns the archive's branch name.
+///
+/// The attempt's branch is `<branch_prefix>/<task id>` like every other; the
+/// archive carries the attempt number so `af recover --attempt N` finds it.
+/// `None` when there is nothing to keep — no branch, or no commits beyond the
+/// base — or when git fails: preserving an interruption is a courtesy, never
+/// a new failure mode.
+fn archive_interrupted_work(
+    cfg: &Config,
+    st: &Settings,
+    task: &Task,
+    attempt: u32,
+) -> Option<String> {
+    let repo = cfg.repo_dir_for(task, &st.repo_dir);
+    let branch = format!("{}/{}", st.branch_prefix, task.id);
+    if !worktree::branch_exists(&repo, &branch) {
+        return None;
+    }
+    // Only archive when the branch actually carries work: an attempt killed
+    // before its first commit has nothing to preserve.
+    let base = cfg
+        .repo_branch(&task.repo)
+        .unwrap_or_else(|| "HEAD".to_string());
+    let range = format!("{base}..{branch}");
+    let out = crate::subprocess::run(
+        "git",
+        &["rev-list".to_string(), "--count".to_string(), range.clone()],
+        Some(&repo),
+        // LC_ALL=C, like every other git call in this crate.
+        &[("LC_ALL".to_string(), "C".to_string())],
+        crate::subprocess::EnvMode::Inherit,
+        std::time::Duration::from_secs(60),
+    );
+    let ahead: u32 = if out.passed() {
+        out.stdout.trim().parse().unwrap_or(0)
+    } else {
+        0
+    };
+    if ahead == 0 {
+        return None;
+    }
+    worktree::archive_branch(&repo, &branch, Some(attempt), crate::state::now_ts())
+}
+
 pub(crate) fn heal_stale_attempt(
     cfg: &Config,
     st: &Settings,
@@ -594,7 +639,7 @@ pub(crate) fn heal_stale_attempt(
             .and_then(|name| cfg.workers.iter().find(|w| w.name == name))
             .map(|w| w.model.clone())
             .unwrap_or_else(|| UNKNOWN_WORKER.to_string());
-        let (wall_clock_s, error) = match started_ts {
+        let (wall_clock_s, mut error) = match started_ts {
             Some(ts) => (
                 crate::state::now_ts().saturating_sub(ts) as f64,
                 "orchestrator exited mid-attempt; duration is time since dispatch (the exit time is unknown, so this is an upper bound)"
@@ -605,6 +650,20 @@ pub(crate) fn heal_stale_attempt(
                 "orchestrator exited mid-attempt; attempt duration unknown".to_string(),
             ),
         };
+        // Kept work (spec: lifecycle/interrupted-work-is-kept-and-resumed):
+        // an orchestrator exit must never delete paid work. The attempt's
+        // committed work is archived on a `<prefix>/<id>-rejected-…` branch
+        // BEFORE the stale worktree and attempt branch are cleared, and the
+        // receipt names it — the next attempt then starts from it (the same
+        // seeding rule a continuation follows). Best-effort: no archive, no
+        // suffix, exactly as before.
+        let kept = cfg
+            .by_id
+            .get(id)
+            .map(|task| archive_interrupted_work(cfg, st, task, attempt));
+        if let Some(kept) = kept.flatten() {
+            error.push_str(&format!("; work kept on branch {kept}"));
+        }
         let _ = store.append_receipt(&Receipt {
             task: id.to_string(),
             attempt,
@@ -634,6 +693,16 @@ pub(crate) fn heal_stale_attempt(
         // terminal Failed once the crash loop has started `max_attempts`
         // attempts, so it can never re-buy the agent again.
         if let Some(s) = status.get_mut(id) {
+            // An interruption is not a verdict either (spec:
+            // state/stale-run-reconciliation): the first TWO earn a credit,
+            // the third and later spend the budget like any other failure,
+            // so a crash loop (OOM kill, reboot, kill -9) still reaches
+            // `max_attempts` instead of re-buying the agent forever. The
+            // counter is capped so it records the cap, not every interruption.
+            if s.interruptions < crate::state::INTERRUPTION_CREDIT_MAX {
+                s.interruptions += 1;
+                s.earn_budget_credit();
+            }
             let ceiling = s.attempt_ceiling(max_attempts);
             if s.attempts >= ceiling {
                 s.state = TaskState::Failed;
@@ -643,7 +712,15 @@ pub(crate) fn heal_stale_attempt(
                 ));
             } else {
                 s.state = TaskState::Ready;
-                s.last_error = Some("previous run interrupted".into());
+                s.last_error = Some(if s.budget_credit > 0 {
+                    format!(
+                        "previous run interrupted (budget credit {}/{})",
+                        s.budget_credit,
+                        crate::state::BUDGET_CREDIT_MAX
+                    )
+                } else {
+                    "previous run interrupted".into()
+                });
             }
             s.phase = None; // next attempt journals from Spawned again
         }

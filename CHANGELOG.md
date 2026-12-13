@@ -7,6 +7,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-13
+
+### Added
+
+- **Kept work is resumed, not re-derived**: a turn-cap continuation and the
+  attempt that replaces an interrupted one are cut at the archived branch of
+  the earlier attempt whenever the task's current scope covers it, so the
+  paid commits are in the worktree from the first second. Scope is decided by
+  the same matcher pre-dispatch reuse uses, and never by the acceptance gate.
+- **The retry prompt names the kept work**: a new section says whether the
+  work is already in the worktree (with the archive it was cut from) or has
+  to be restored (with the branch name and the `git cherry-pick` /
+  `git checkout … -- .` forms). Templates without the placeholder still get
+  it appended.
+- **Interrupted work survives an orchestrator exit**: startup heal archives
+  the committed work of a stale `running` attempt before clearing its
+  worktree and branch, and the `interrupted` receipt names the branch.
+- **Budget credits for failures that produced no verdict**: a gate that could
+  not evaluate the work (host fault, or the accept timeout) and the first two
+  interruptions of a task each raise the attempt ceiling by one, capped at two
+  per task. Attempt numbers stay monotonic — a credit never renumbers or
+  refunds an attempt — so a crash loop and a permanently broken host both
+  still converge.
+- **`defaults.assume_price_per_mtok_usd`** and **`defaults.require_cost_basis`**
+  in `workers.json`: a campaign-wide price fills a worker that declares no
+  cost basis of its own (never outranking one), and `require_cost_basis`
+  turns a basis-less enabled worker into a load-time error. `af cost` marks
+  an assumed basis as assumed.
+
+### Changed
+
+- **Acceptance-gate failures are classified by the gate's own evidence**:
+  a host fault in the gate's output, an exit status the gate binary could not
+  produce by rejecting work (126, 127, 128+), or no exit status at all is
+  `infra`; a gate that ran and rejected the work stays `agent` whatever it
+  printed — including a silent `(gate produced no output; exit 1)`. The 22
+  infrastructure signals no longer match against the gate's output tail,
+  which is how a real verdict used to be reclassified.
+- **`defaults.agent_timeout_s` is live**: `AF_AGENT_TIMEOUT_S` > the campaign
+  file > `3600`. Previously the environment was the only source, so a
+  campaign that sized the limit in `workers.json` silently got the default.
+- **The status board tags `[infra]`** on a task whose latest failure is
+  infrastructure-classified, through the same classifier the receipts use.
+- **`af <subcommand> --help` prints the usage and exits 0** without loading a
+  config; an unknown subcommand keeps its error.
+- **`af run --dry-run` prints the limits** (`max_parallel`,
+  `agent_timeout_s`) the campaign actually got.
+
+
 ## [0.6.0] - 2026-12-12
 
 ### Added
@@ -365,7 +414,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - N/A — initial release.
 
-[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.5.0...HEAD
+[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.7.0
 [0.5.2]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.5.2
 [0.5.1]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.5.1
 [0.4.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.4.0

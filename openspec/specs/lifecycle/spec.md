@@ -281,7 +281,9 @@ for pre-dispatch reuse whenever a NEWER archive appears in the same run —
 including an archive produced by a failed attempt in that same run (a native
 failure archives its work before cleanup, and the retry dispatch must
 re-validate it instead of re-buying the work from a fresh agent). The one
-exception is a task whose LAST attempt died at the acceptance gate: that work
+exception is a task whose LAST attempt was JUDGED by the acceptance gate —
+its gate ran and failed on the work; a gate-infrastructure failure (the gate
+could not evaluate the work, see the state spec) is NOT such a verdict: that work
 was already judged by the gate this run, so its same-run archive SHALL NOT be
 re-validated in a loop — pre-dispatch reuse SHALL decline and burn the task's
 same-run consideration so the NEXT attempt is a FRESH agent run (the
@@ -334,6 +336,12 @@ THEN pre-dispatch reuse declines (the task's same-run consideration is burned) a
 GIVEN `AF_NO_REUSE=1` and a ready task with a reusable archived branch
 WHEN `af run` dispatches the task
 THEN the archive is not reused and the agent is dispatched normally.
+
+#### Scenario: a gate-infrastructure failure keeps the archive salvageable
+
+- GIVEN a task whose LAST attempt failed because the acceptance gate could not evaluate the work (for example `No space left on device` from every test, or a gate binary that could not start) — no verdict on the work exists
+- WHEN the task is next ready for dispatch
+- THEN pre-dispatch reuse does not treat the archive as judged: it re-validates it (scope + gate) like any same-run native-failure archive, and only a gate that runs and fails on the work burns the task's consideration.
 
 ### Requirement: Write-time scope guard for builtin workers
 
@@ -670,11 +678,18 @@ reached (not by timeout, not by a failed gate) and the attempt's last
 verifiable state was healthy — the task's fast checks (e.g. `cargo
 check` or the task's declared quick gate prefix) pass and at least one
 commit exists on the attempt branch — af MAY dispatch one continuation
-attempt for that task. The continuation is a fresh agent run in a fresh
-worktree whose prompt carries the previous attempt's transcript tail
-(last ≤ 50 turns, rendered as `previous-attempt-context`) plus the
-standard prompt, is subject to the normal acceptance gate, and consumes
-one retry attempt from the task's budget. A task SHALL have at most one
+attempt for that task. The continuation is an agent run whose prompt carries the previous
+attempt's transcript tail (last ≤ 50 turns, rendered as
+`previous-attempt-context`) plus the standard prompt, is subject to the
+normal acceptance gate, and consumes one retry attempt from the task's
+budget. Its worktree SHALL be seeded from the capped attempt's kept work
+whenever there is any: when the task's newest archived attempt branch
+(`<branch_prefix>/<id>-rejected-<ts>`) carries committed work that the
+task's CURRENT scope covers — the same scope re-validation pre-dispatch
+reuse applies, and never the gate — the continuation branch SHALL start
+at that archive's tip, so the committed work is present in the worktree,
+the branch continues it, and the prompt names the archive it was seeded
+from; only when no in-scope kept work exists is the worktree fresh. A task SHALL have at most one
 continuation per exhausted cap; if the continuation also hits the cap,
 the attempt fails as today. Opt-out per worker via `continuation: false`.
 
@@ -682,7 +697,7 @@ the attempt fails as today. Opt-out per worker via `continuation: false`.
 
 - GIVEN a worker with `continuation` unset and an attempt that reached the turn cap with committed, compiling work
 - WHEN the attempt is judged
-- THEN exactly one continuation attempt is dispatched with the transcript tail in its prompt, instead of a plain retry.
+- THEN exactly one continuation attempt is dispatched with the transcript tail in its prompt, in a worktree seeded from the capped attempt's archived in-scope work (the commits are present and the prompt names the archive), instead of a plain retry.
 
 #### Scenario: continuation is gated and budgeted
 
@@ -700,6 +715,12 @@ the attempt fails as today. Opt-out per worker via `continuation: false`.
 - GIVEN a worker configured with `"continuation": false`
 - WHEN its attempt hits the turn cap
 - THEN no continuation attempt is dispatched.
+
+#### Scenario: continuation without kept work starts fresh
+
+- GIVEN a worker with `continuation` unset and an attempt that reached the turn cap whose archived work is out of the task's CURRENT scope, or that left no archive
+- WHEN the continuation is dispatched
+- THEN its worktree is fresh (no seeded commits), the transcript tail is still in the prompt, the archived branch (if any) is left untouched and named in the prompt.
 
 ### Requirement: A task already landed on the base is done without an agent
 
@@ -744,3 +765,90 @@ THEN the prompt's previous-error section carries the decline line.
 GIVEN an archived branch that changes a path outside the task's current scope
 WHEN pre-dispatch reuse declines it
 THEN the run-log line names that path and no attempt is spent.
+
+### Requirement: Kept work is named in the retry prompt
+
+Every agent-driven retry whose task has an archived attempt branch SHALL
+render that branch into the prompt's previous-error context, with an
+explicit restore instruction — the branch name exactly as the receipt
+names it (`work kept on branch <branch>`), and `git cherry-pick
+<oldest>^..<tip>` or `git checkout <branch> -- .` as the way to bring the
+work back — in addition to the error text itself. The section SHALL tell
+the truth about the worktree: for an attempt that was seeded from kept work
+it SHALL say the work is already present and name the branch (no restore
+instruction); for every other attempt it SHALL say the worktree starts
+without it. The instruction is advice, never a shortcut: the gate still
+judges whatever the agent does.
+
+#### Scenario: retry prompt names the kept branch
+
+GIVEN a task whose previous attempt failed at the acceptance gate with committed work kept on `tf/<id>-rejected-<attempt>-<ts>`
+WHEN the next attempt's prompt is rendered
+THEN its previous-error section carries the gate's error text AND names `tf/<id>-rejected-<attempt>-<ts>` with a restore instruction, while a first attempt's prompt names no branch.
+
+#### Scenario: a seeded attempt says the work is present
+
+GIVEN a continuation seeded from an archived branch
+WHEN its prompt is rendered
+THEN the section says the kept work is already in the worktree and names the branch, with no restore instruction.
+
+### Requirement: Interrupted work is kept and resumed
+
+When startup heal finds a stale `running` attempt that must re-run the agent
+and the attempt branch still carries committed work, `af` SHALL preserve
+that work on an archived branch (`<branch_prefix>/<id>-rejected-<attempt>-<ts>`,
+the archive a failed attempt gets) before the stale worktree and attempt
+branch are cleared, and the `interrupted` receipt SHALL name that branch
+(`; work kept on branch <name>`) — an orchestrator exit never deletes paid
+work. The attempt that replaces it follows the continuation's seeding rule:
+its worktree starts at that archive's tip when the task's CURRENT scope
+covers it, otherwise it starts fresh with the branch named in its prompt.
+The interrupted attempt SHALL NOT consume the task's retry budget for the
+first TWO interruptions of a task; a third and further interruptions count
+as before, so a crash loop (OOM kill, reboot) still reaches `max_attempts`.
+None of this makes an `interrupted` receipt a worker verdict.
+
+#### Scenario: interrupted committed work survives the orchestrator
+
+- GIVEN an attempt killed with its orchestrator mid-run whose branch holds two commits
+- WHEN the next `af run` heals the task
+- THEN the work exists on an archived `…-rejected-…` branch, the `interrupted` receipt names it, and the next attempt's worktree starts at its tip.
+
+#### Scenario: interrupted budget is bounded, not free
+
+- GIVEN a task interrupted three times by orchestrator exits and `max_attempts = 3`
+- WHEN the budget is evaluated after each interruption
+- THEN the first two interruptions leave the budget unchanged and the third consumes it: the task can start at most five attempts in total, and then fails with the interrupted error.
+
+### Requirement: A gate verdict is remembered per commit for the run
+
+Within one `af run`, the acceptance gate SHALL run at most once per task
+per commit. A verdict (exit status and output tail) for a commit SHALL be
+recorded when it is produced — by an attempt's post-agent gate or by a
+pre-dispatch re-validation — and any later gate that would run on the
+SAME task and the SAME commit during the same run SHALL reuse that
+verdict instead of running again: a remembered failure fails the attempt
+or declines the reuse with the remembered exit status and tail (receipts
+name the same commit and carry the same `error`), a remembered pass is
+only ever followed by the merge it already implies. The record SHALL live
+in memory for the run only — dropped when the process exits, since a gate
+host that was out of disk may be fixed between runs — and SHALL never
+apply across tasks or to a different commit.
+
+#### Scenario: a commit is gated once per run
+
+GIVEN a pre-dispatch re-validation whose gate fails on commit S of an archived branch, and a following agent dispatch that attaches to the same commit S as a gate-only retry
+WHEN the gate-only retry starts
+THEN the gate is not run again: the retry fails immediately with the remembered exit status and tail, and both receipts name commit S.
+
+#### Scenario: a different commit is gated anew
+
+GIVEN a remembered failing verdict for commit S of a task
+WHEN an attempt brings a commit T ≠ S of that task to the gate
+THEN the gate runs on T.
+
+#### Scenario: verdicts do not outlive the run
+
+GIVEN a remembered failing verdict for commit S
+WHEN a new `af run` gates commit S
+THEN the gate runs.

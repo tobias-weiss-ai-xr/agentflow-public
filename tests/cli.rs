@@ -252,6 +252,84 @@ fn missing_config_errors_exit_two() {
 
 // spec: cli/status-and-inspection-commands
 // spec: cli/status-and-inspection-commands#json-status
+/// The board tags a task whose LATEST failure is infrastructure, and does not
+/// tag one the gate rejected (spec: cli/status-and-inspection-commands —
+/// the `[infra]` tag comes from the same classifier the receipts use).
+// spec: cli/status-and-inspection-commands#board-tags-infrastructure-failures
+#[test]
+fn status_board_tags_infrastructure_failures() {
+    // The board lists the CAMPAIGN's tasks, so the config has to name them.
+    let tasks = r#"{ "tasks": [
+        { "id": "INFRA", "title": "t", "scope": ["x"], "accept": "true" },
+        { "id": "VERDICT", "title": "t", "scope": ["x"], "accept": "true" },
+        { "id": "TIMEOUT", "title": "t", "scope": ["x"], "accept": "true" }
+    ] }"#;
+    let cli = Cli::new_with_tasks(tasks);
+    let (_, st) = cli.settings();
+    let mut map = HashMap::new();
+    // A gate that could not evaluate the work: infrastructure.
+    map.insert(
+        "INFRA".to_string(),
+        TaskStatus {
+            state: agentflow::config::TaskState::Failed,
+            attempts: 1,
+            last_error: Some(
+                "acceptance gate failed (exit 1): thread 'main' panicked at StorageFull".into(),
+            ),
+            ..Default::default()
+        },
+    );
+    // A gate VERDICT on the work: no tag, whatever the gate printed.
+    map.insert(
+        "VERDICT".to_string(),
+        TaskStatus {
+            state: agentflow::config::TaskState::Failed,
+            attempts: 2,
+            last_error: Some(
+                "acceptance gate failed (exit 1): error[E0425]: cannot find value `x`".into(),
+            ),
+            ..Default::default()
+        },
+    );
+    // An agent failure: infrastructure by the signal table.
+    map.insert(
+        "TIMEOUT".to_string(),
+        TaskStatus {
+            state: agentflow::config::TaskState::Failed,
+            attempts: 1,
+            last_error: Some("agent exited Timeout (code -)".into()),
+            ..Default::default()
+        },
+    );
+    Store::new(st.state_dir.clone()).save(&map).unwrap();
+
+    let (code, out) = cli.af(&["status"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("INFRA") && out.contains("[infra]"),
+        "the gate-infrastructure task is tagged:\n{out}"
+    );
+    assert!(
+        out.contains("TIMEOUT"),
+        "the timeout task is on the board:\n{out}"
+    );
+    // The verdict row carries no tag: count the tags, one per infra row.
+    let tags = out.matches("[infra]").count();
+    assert_eq!(
+        tags, 2,
+        "exactly the two infrastructure rows are tagged:\n{out}"
+    );
+
+    // And `--json` still reports the raw last_error (the tag is display-only).
+    let (code, out) = cli.af(&["status", "--json"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("StorageFull"),
+        "the json keeps the reason: {out}"
+    );
+    assert!(!out.contains("[infra]"), "the tag is not a json field");
+}
+
 #[test]
 fn status_and_api_status_render_board() {
     let cli = Cli::new();

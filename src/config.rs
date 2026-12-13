@@ -486,6 +486,31 @@ pub struct WorkerDefaults {
     /// provider rate limits — a campaign that wants it sets it explicitly.
     pub retry_delay_s: u64,
     pub agent_timeout_s: u64,
+    /// Campaign-wide ASSUMED price in USD per million tokens, used as the
+    /// LAST rung of the cost-basis ladder for a worker that declares nothing
+    /// about its own expense (see [`crate::cost::effective_basis`]). Absent
+    /// (the default) = no assumption, so an existing workers.json behaves
+    /// exactly as before: a worker with no declared basis stays neutral.
+    ///
+    /// An assumption makes an undeclared worker COMPARABLE with a declared
+    /// one (same variant, so [`crate::cost::compare`] orders them) instead of
+    /// leaving it out of the ordering entirely. It is still an assumption and
+    /// the report marks it as one. It never outranks a worker's own
+    /// declaration, and a price is never converted into a parameter count.
+    ///
+    /// Must be finite and strictly positive when present: a NaN or a zero
+    /// would silently defeat every comparison it fills in for, so it is a
+    /// load-time error, not a warning.
+    #[serde(default)]
+    pub assume_price_per_mtok_usd: Option<f64>,
+    /// Require EVERY enabled worker to have an effective cost basis (its own
+    /// declaration or the assumed price above). Absent (the default) = the
+    /// historical behaviour: a worker with no basis loads and only WARNS that
+    /// its estimates are neutral. Set to `true` to turn that into a hard
+    /// error — for a campaign whose ledger is the point, a neutral row is a
+    /// config bug worth refusing at load time.
+    #[serde(default)]
+    pub require_cost_basis: bool,
 }
 
 impl Default for WorkerDefaults {
@@ -498,6 +523,8 @@ impl Default for WorkerDefaults {
             // the field; one that SETS it keeps meaning what it says.
             retry_delay_s: 0,
             agent_timeout_s: 3600,
+            assume_price_per_mtok_usd: None,
+            require_cost_basis: false,
         }
     }
 }
@@ -597,6 +624,7 @@ pub fn load(tasks_path: &Path, workers_path: &Path) -> Result<Config, String> {
         .map_err(|e| format!("parse {}: {e}", workers_path.display()))?;
 
     let mut warnings = validate(&tf.tasks, &wf.workers)?;
+    validate_cost_basis(&wf.defaults, &wf.workers, &mut warnings)?;
 
     // Campaign goal block (spec: config/campaign-goal-block): hard errors,
     // so `af validate` exits 2 naming the broken field BEFORE any agent is
@@ -972,6 +1000,46 @@ pub(crate) fn valid_task_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-')
+}
+
+/// Cost-basis checks that need the campaign `defaults` block (which
+/// [`validate`] does not receive): the assumed price must be usable, and
+/// `require_cost_basis` turns a basis-less ENABLED worker into a hard error.
+///
+/// Kept apart from `validate`'s per-worker warning because both rules are
+/// about the ASSUMPTION: an unusable assumed price would silently defeat every
+/// comparison it fills in for, and `require_cost_basis: true` is the operator
+/// saying a neutral row is a config bug rather than a note. `warnings` is
+/// taken (not returned) so the caller's existing warning vector keeps its
+/// order: the neutral-basis warning `validate` already pushed for a worker it
+/// saw as basis-less stays exactly where it was.
+pub(crate) fn validate_cost_basis(
+    defaults: &WorkerDefaults,
+    workers: &[Worker],
+    _warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    if let Some(price) = defaults.assume_price_per_mtok_usd {
+        if !crate::cost::is_usable(price) {
+            return Err(
+                "workers.json `defaults.assume_price_per_mtok_usd` must be a finite positive number"
+                    .into(),
+            );
+        }
+    }
+    let assumed = defaults
+        .assume_price_per_mtok_usd
+        .filter(|p| crate::cost::is_usable(*p));
+    for w in workers.iter().filter(|w| w.enabled) {
+        let effective = crate::cost::effective_basis(w.params_b, w.price_per_mtok_usd, assumed);
+        if effective.is_some() || !defaults.require_cost_basis {
+            continue;
+        }
+        return Err(format!(
+            "worker \"{}\": no cost basis (params_b, price_per_mtok_usd, or a usable defaults.assume_price_per_mtok_usd) and defaults.require_cost_basis is true",
+            w.name
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>, String> {
@@ -1757,6 +1825,63 @@ impl Config {
         }
         self.repo_branches.get(repo).cloned()
     }
+
+    /// The EFFECTIVE cost basis of a worker as loaded: its own declaration,
+    /// else the campaign's assumed price, else `None` (neutral). The single
+    /// place the ladder is applied, so the router, the cost report and the
+    /// load-time checks can never disagree about what a worker's basis is.
+    pub fn resolve_effective_basis(&self, worker: &Worker) -> Option<crate::cost::Basis> {
+        crate::cost::effective_basis(
+            worker.params_b,
+            worker.price_per_mtok_usd,
+            self.defaults.assume_price_per_mtok_usd,
+        )
+    }
+
+    /// Whether a worker's effective basis comes from the campaign-wide
+    /// assumption rather than its own declaration — what the cost report
+    /// marks as `~<price> assumed` instead of presenting a guess as a
+    /// declaration.
+    pub fn basis_is_assumed(&self, worker: &Worker) -> bool {
+        crate::cost::basis(worker.params_b, worker.price_per_mtok_usd).is_none()
+            && self.resolve_effective_basis(worker).is_some()
+    }
+}
+
+impl Settings {
+    /// Apply the campaign's `defaults` block to settings loaded from the
+    /// environment, for the ONE setting that is documented as a file knob and
+    /// was dead until now: `agent_timeout_s`.
+    ///
+    /// Precedence, most specific first: an explicit `AF_AGENT_TIMEOUT_S` in
+    /// the environment wins; otherwise the workers file's
+    /// `defaults.agent_timeout_s` applies (itself defaulting to 3600). Before
+    /// this, `Settings` read the environment ONLY, so a campaign that sized
+    /// the limit where it sizes `max_attempts` silently got 3600 — the
+    /// af-evidence campaign asked for 5400 and had five healthy attempts
+    /// killed at the hour.
+    ///
+    /// `Settings::from_env` runs BEFORE the workers file loads (it needs the
+    /// paths), which is why this is a separate step applied at the `run`
+    /// entry rather than folded into the loader. `af status` and `af cost`
+    /// never need it: the timeout bounds an ATTEMPT, and neither command runs
+    /// one.
+    pub fn with_config_defaults(&self, cfg: &Config) -> Settings {
+        let mut out = self.clone();
+        if !env_was_set("AF_AGENT_TIMEOUT_S") {
+            out.agent_timeout_s = cfg.defaults.agent_timeout_s;
+        }
+        out
+    }
+}
+
+/// Whether an environment variable was set AT ALL (as opposed to set to a
+/// value). The precedence rule needs the difference: `AF_AGENT_TIMEOUT_S=0`
+/// is an explicit choice, while an unset variable means "use the campaign".
+/// Goes through [`af_var`], so a legacy `TF_AGENT_TIMEOUT_S` also counts as
+/// explicit and the deprecation notice still fires exactly once.
+fn env_was_set(name: &str) -> bool {
+    af_var(name).is_some()
 }
 
 /// Lexical normalization (`a/b/../c` → `a/c`) so logs and warnings show clean
@@ -1820,7 +1945,8 @@ impl Config {
 /// use; same validation as the file path.
 pub fn load_workers_str(json: &str) -> Result<Config, String> {
     let wf: WorkersFile = serde_json::from_str(json).map_err(|e| format!("parse workers: {e}"))?;
-    let warnings = validate(&[], &wf.workers)?;
+    let mut warnings = validate(&[], &wf.workers)?;
+    validate_cost_basis(&wf.defaults, &wf.workers, &mut warnings)?;
     Ok(Config {
         tasks: Vec::new(),
         workers: wf.workers,

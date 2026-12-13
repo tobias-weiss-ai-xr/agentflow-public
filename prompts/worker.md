@@ -75,6 +75,7 @@ tools):
    honor it.
 
 {{PREVIOUS_ERROR}}
+{{KEPT_WORK}}
 {{#CONFLICT}}## If you are a merge-conflict retry
 
 Your previous attempt passed the acceptance gate but failed to merge because

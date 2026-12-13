@@ -188,6 +188,17 @@ struct Fixture {
     st: Settings,
 }
 
+impl Drop for Fixture {
+    /// Remove the fixture's scratch tree when the test ends — INCLUDING on a
+    /// panicked assertion, which is the case that used to leak. The gate host
+    /// runs out of inodes when these accumulate (636k of its 1M tmpfs inodes
+    /// were leaked test scratch), so cleanup that only runs on the happy path
+    /// is not cleanup. A directory that is already gone is not an error.
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
 fn fixture(tasks_json: &str, workers_json: &str) -> Fixture {
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -531,6 +542,48 @@ fn stop_flag_drains_without_new_dispatches() {
 }
 
 #[test]
+fn a_continuations_worktree_starts_at_the_archived_commit() {
+    // The money half of kept-work seeding (spec:
+    // lifecycle/turn-cap-continuation-attempt): the capped attempt's commit is
+    // preserved on an archive AND the continuation's worktree is CUT at it, so
+    // the agent finds its own earlier work already in the tree instead of
+    // re-deriving it. Proven from INSIDE the continuation: its first action
+    // writes a marker only if the archived file is already there, and the gate
+    // then demands that marker.
+    //
+    // Attempt 1 (max_turns=2): commits PARTIAL.txt (healthy, in scope) and
+    // does not satisfy the gate; the cap fires on turn 3. The continuation's
+    // turn 1 records whether PARTIAL.txt was already present.
+    let stub = StubLlm::spawn(vec![
+        // Attempt 1, turn 1: commit the partial work.
+        bash_turn("echo partial > PARTIAL.txt && git add PARTIAL.txt && git commit -q -m partial"),
+        // Attempt 1, turn 2: keep the loop alive so the cap fires.
+        bash_turn("echo more"),
+        // Continuation, turn 1: prove the seeded worktree.
+        bash_turn("test -f PARTIAL.txt && echo seeded > MARKER.txt || echo missing > MARKER.txt; git add MARKER.txt && git commit -q -m marker"),
+        // Continuation, turn 2: finish.
+        bash_turn("echo done"),
+        final_turn("done"),
+    ]);
+    let f = fixture(
+        &task_json_scoped(&gate_cmd("MARKER.txt"), &["PARTIAL.txt", "MARKER.txt"]),
+        &native_worker_json(&stub.url, 3, 2),
+    );
+    let code = run::run_loop(&f.cfg, &f.st, &RunOptions::default());
+    assert_eq!(code, 0, "the continuation completes: exit 0");
+    let merged = std::fs::read_to_string(f.repo.join("MARKER.txt")).unwrap_or_default();
+    assert_eq!(
+        merged.trim(),
+        "seeded",
+        "the continuation's worktree already held the capped attempt's commit"
+    );
+    assert!(
+        f.repo.join("PARTIAL.txt").exists(),
+        "the archived work reached main through the continuation"
+    );
+}
+
+#[test]
 // spec: lifecycle/turn-cap-continuation-attempt#capped-attempt-with-healthy-tree-gets-one-continuation
 fn native_harness_capped_healthy_attempt_gets_one_fresh_continuation() {
     // Attempt 1 (max_turns=2): turn 1 commits healthy work — a branch commit
@@ -596,6 +649,39 @@ fn native_harness_capped_healthy_attempt_gets_one_fresh_continuation() {
             .contains("turn cap 2"),
         "attempt 1's failure names the cap: {:?}",
         fails[0].error
+    );
+    // Kept work (spec: lifecycle/turn-cap-continuation-attempt): the capped
+    // attempt's commit is ARCHIVED, and the continuation's worktree is cut AT
+    // that archive, so the paid work is present instead of re-derived. The
+    // archive survives (af clean / a later recover can still see it) and the
+    // continuation's prompt says the work is already there.
+    let branches: Vec<String> = agentflow::worktree::archived_branches(&f.repo, "tf");
+    assert!(
+        branches.iter().any(|b| b.starts_with("tf/A-rejected-")),
+        "the capped attempt's work is archived: {branches:?}"
+    );
+    // The continuation's own prompt (the last one written for the task): it
+    // must name the archive the worktree was cut from and NOT hand the agent
+    // a restore instruction, because the work is already in its tree.
+    let prompt_path = f.st.state_dir.join("prompts").join("A.md");
+    let prompt = std::fs::read_to_string(&prompt_path)
+        .unwrap_or_else(|e| panic!("the continuation wrote a prompt: {e}"));
+    let archived = branches
+        .iter()
+        .find(|b| b.starts_with("tf/A-rejected-"))
+        .cloned()
+        .expect("an archive to name");
+    assert!(
+        prompt.contains("## Work already in your worktree"),
+        "the continuation is told the kept work is already present:\n{prompt}"
+    );
+    assert!(
+        prompt.contains(&archived),
+        "the continuation names the archive `{archived}` it was cut from:\n{prompt}"
+    );
+    assert!(
+        !prompt.contains("git cherry-pick"),
+        "a seeded continuation gets no restore instruction:\n{prompt}"
     );
 }
 

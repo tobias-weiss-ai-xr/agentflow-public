@@ -448,9 +448,50 @@ fn campaign_cmd_in(
     }
 }
 
+/// The subcommands `af <sub> --help` may name. Kept next to [`USAGE`] so the
+/// two cannot drift silently; a name missing here keeps today's
+/// unknown-command error even when `--help` follows it.
+const SUBCOMMANDS: [&str; 14] = [
+    "run",
+    "resume",
+    "status",
+    "api",
+    "attach",
+    "cost",
+    "evidence",
+    "decisions",
+    "clean",
+    "stop",
+    "recover",
+    "validate",
+    "campaign",
+    "remote-work",
+];
+
+/// `af <subcommand> --help` / `-h` prints the usage and exits 0 without
+/// loading a config (GitHub #14: only `argv[0] == "--help"` was
+/// special-cased, so `af run --help` tried to load a config and failed).
+///
+/// The SUBCOMMAND is validated first: an unknown subcommand keeps today's
+/// error even when `--help` follows it, so `af bogus --help` is still an
+/// error naming `bogus`. Flags BEFORE the subcommand (`af --help run`) keep
+/// the existing bare-help behaviour.
+fn subcommand_help(argv: &[String]) -> Option<bool> {
+    let first = argv.first()?;
+    if !SUBCOMMANDS.contains(&first.as_str()) {
+        return None;
+    }
+    // A help flag anywhere after the subcommand.
+    Some(argv[1..].iter().any(|a| a == "--help" || a == "-h"))
+}
+
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
+        println!("{USAGE}");
+        return ExitCode::SUCCESS;
+    }
+    if subcommand_help(&argv) == Some(true) {
         println!("{USAGE}");
         return ExitCode::SUCCESS;
     }
@@ -532,6 +573,12 @@ fn main() -> ExitCode {
             }
         }
     };
+
+    // The campaign's `defaults.agent_timeout_s` applies where the
+    // environment did not set it explicitly (spec:
+    // config/environment-overrides). Applied at the `run` entry ONLY: the
+    // timeout bounds an attempt, and `af status`/`af cost` never run one.
+    let st = st.with_config_defaults(&cfg);
 
     let code = match args.cmd.as_str() {
         "run" => {
