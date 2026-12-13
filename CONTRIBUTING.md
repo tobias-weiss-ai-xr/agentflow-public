@@ -97,6 +97,16 @@ runtime view, update the relevant chapter in the same PR. Other docs:
 `docs/coverage.md` (coverage ratchet), `docs/spec-traceability.md`
 (spec-to-test traceability).
 
+## Releasing and deploying (`skills/af-deploy`)
+
+`skills/af-deploy/SKILL.md` is the release-and-rollout runbook: version bump,
+the per-platform builds, the ansible fleet rollout, the public-port recipe, and
+the traps that have each burned a real cycle (a build script that prints `OK`
+while shipping a stale binary, user-level `af` shadows, the Mac's architecture,
+`diff.noprefix` breaking `git apply`, spec-sync vs active changes). It describes
+the **process** only — the fleet inventory and build host stay in the operator's
+private repository, per ADR-8.
+
 ## Pull requests
 
 Every PR must satisfy the full acceptance gate before it merges:
