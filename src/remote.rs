@@ -261,6 +261,10 @@ pub fn run() -> ExitCode {
         &o.scope,
         o.readonly,
         &log,
+        // The remote session's home is the wrapper's business (the
+        // hermetic-HOME discipline); af does not inject a local scratch home
+        // across ssh (spec: lifecycle/remote-agent-trust-boundary).
+        None,
     );
     eprintln!(
         "remote-work: stop={:?} turns={} tokens={} error={:?}",

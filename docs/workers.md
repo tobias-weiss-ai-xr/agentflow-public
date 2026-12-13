@@ -81,5 +81,13 @@ each. Kimi has no instances — it is excluded.
 ## See also
 
 - Worker field `"mcp": true` unlocks persistent memory + MCP tools for builtin workers — README §Worker memory & MCP tools.
-- `src/config.rs::KNOWN_PROBLEM_MODELS` — the enforcement side of this file.
-- `README.md` worker configuration section — worker schema (`api_base`, `model`, `max_in_flight`).
+
+- `docs/agentflow-fleet-overview.md` §2 — host/proxy inventory.
+- **Remote workers bypass the process sandbox.** A `host` worker (`af
+  remote-work`) and any wrapper running the agent on another machine execute
+  the agent OUTSIDE the orchestrator's env allowlist — the allowlist applies
+  to the ssh client, not the remote session. The remote session's containment
+  is the wrapper's responsibility (`env -i` + a clean per-host `HOME` is the
+  established pattern). See arc42 §8.8.1.
+- `scripts/wo-loop/wo-loop.sh` `write_workers()` — the operational herd
+  (single source of truth for the wo-loop fleet).

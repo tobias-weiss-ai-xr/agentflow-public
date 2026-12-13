@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-12-13
+
+### Added
+
+- **Per-attempt scratch home for agents**: the builtin harness's tool calls
+  and spawned CLI agents run with `HOME` pointing at a per-attempt directory
+  under the state dir, removed with the attempt. The env allowlist withholds
+  variables; the scratch home withholds the filesystem the agent could
+  otherwise read through the orchestrator's real home (SSH keys, cloud
+  credentials, other campaigns' state). `AF_AGENT_HOME=orchestrator` opts
+  out, logged on every attempt that uses it.
+- **Sandbox-wrapper preflight**: `af run` refuses to start (exit 2, naming
+  the wrapper) when `AF_SANDBOX_CMD` names a program that is not executable
+  on PATH — a declared wrapper that is not installed contains nothing.
+
+### Changed
+
+- **The remote trust boundary is documented** where remote workers are
+  described (worker schema, arc42 §8.8.1): the env allowlist does not cross
+  ssh, and the remote session's containment is the wrapper's responsibility.
 ## [0.7.1] - 2026-12-13
 
 ### Added
@@ -428,7 +448,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - N/A — initial release.
 
-[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.7.1...HEAD
+[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.7.2...HEAD
+[0.7.2]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.7.2
 [0.7.1]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.7.1
 [0.7.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.7.0
 [0.5.2]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.5.2

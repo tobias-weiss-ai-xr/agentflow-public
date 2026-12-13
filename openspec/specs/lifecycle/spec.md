@@ -852,3 +852,74 @@ THEN the gate runs on T.
 GIVEN a remembered failing verdict for commit S
 WHEN a new `af run` gates commit S
 THEN the gate runs.
+
+### Requirement: Agent homes are per-attempt scratch
+
+The builtin harness's tool calls (and any CLI agent af spawns) SHALL run with
+`HOME` pointing at a per-attempt scratch directory under the state dir
+(`<state>/homes/<task>-<attempt>/`), not the orchestrator's real home. The
+scratch home SHALL be created for the attempt and removed with the attempt's
+cleanup. The orchestrator's home SHALL NOT be reachable through the agent's
+environment: an agent that reads `$HOME` finds its own scratch directory, and
+the SSH keys, cloud credentials, shell history and other campaigns' state that
+live in the real home are outside its view.
+
+This is the local equivalent of the discipline the big-pickle remote wrapper
+applies with `env -i` plus a clean per-host `HOME`: a session must not inherit
+the host's stored keys or plugins. The env allowlist withholds VARIABLES;
+the scratch home withholds the FILESYSTEM the agent could otherwise read
+through the home directory. Both layers are required — neither alone is
+containment.
+
+`AF_AGENT_HOME=orchestrator` SHALL opt out (the agent sees the real home),
+for the rare worker that genuinely needs the operator's credentials (a CLI
+that reads `~/.config/<tool>/`). The opt-out SHALL be logged on every attempt
+that uses it, so a campaign that silently depends on it is visible in the log.
+
+#### Scenario: the agent's home is its own scratch directory
+
+GIVEN a builtin agent whose first bash tool call is `echo $HOME`
+WHEN the attempt runs
+THEN the output is the per-attempt scratch directory under the state dir, and it is not the orchestrator's home.
+
+#### Scenario: the real home is not reachable through the environment
+
+GIVEN the orchestrator runs with `HOME=/home/op` containing `~/.ssh/id_rsa`
+WHEN an agent's bash tool calls `ls $HOME/.ssh`
+THEN it finds nothing (the scratch home has no `.ssh`), and the attempt's receipt is unaffected.
+
+#### Scenario: the opt-out is explicit and logged
+
+GIVEN `AF_AGENT_HOME=orchestrator`
+WHEN an attempt runs
+THEN the agent sees the orchestrator's real home, and the attempt log records that the opt-out was used.
+
+### Requirement: Remote agent trust boundary is documented and pinnable
+
+A `host` worker (`af remote-work`) and any wrapper that runs the agent on
+another machine (the big-pickle fleet wrapper) execute the agent OUTSIDE the
+orchestrator's process sandbox: the env allowlist applies to the ssh CLIENT,
+not to the remote session. The remote session's containment is the wrapper's
+responsibility — `env -i` plus a clean per-host `HOME`/`TMPDIR` is the
+established pattern — and `af` SHALL document this boundary where the worker
+schema and the sandbox chapter describe remote execution, so an operator does
+not assume the allowlist crosses ssh.
+
+Fleet ssh invocations SHALL support pinning host keys: a wrapper that uses
+`StrictHostKeyChecking=accept-new` (trust-on-first-use) SHALL offer a
+`known_hosts` fragment option, and `af`'s documentation SHALL recommend
+pinning for any fleet whose hosts are not re-imaged frequently. TOFU is
+acceptable for a known, stable fleet; it is not acceptable where a host name
+can be re-resolved to a different machine.
+
+#### Scenario: the boundary is stated where remote workers are documented
+
+WHEN an operator reads the worker schema or the sandbox chapter
+THEN the document states that the env allowlist does not cross ssh and that
+the remote session's containment is the wrapper's responsibility.
+
+#### Scenario: host keys can be pinned
+
+GIVEN a fleet wrapper configured with a known_hosts fragment
+WHEN it connects to a fleet host
+THEN ssh verifies the host key against the fragment instead of accepting any key on first use.

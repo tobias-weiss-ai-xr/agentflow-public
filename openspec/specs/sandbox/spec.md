@@ -14,6 +14,14 @@ COMSPEC, APPDATA, LOCALAPPDATA, PROGRAMFILES), the dispatched worker's
 `AF_AGENT_ENV_PASSTHROUGH` (comma-separated). Git invocations and acceptance
 gates SHALL inherit the full parent environment (trusted code).
 
+An allowlisted HOME SHALL be the per-attempt scratch home, not the
+orchestrator's (see `lifecycle/agent-homes-are-per-attempt-scratch`): the
+env var names the directory the agent's tools read and write, and pointing
+it at the orchestrator's real home would hand an untrusted agent its SSH
+keys, cloud credentials and every other campaign's state. The allowlist
+governs ENVIRONMENT VARIABLES; the home governs the FILESYSTEM the agent
+can read — both are needed, and the env allowlist alone is not containment.
+
 #### Scenario: foreign secrets are not leaked
 
 GIVEN the orchestrator process has env `TEST_AF_LEAK=leak-456`
@@ -25,6 +33,12 @@ THEN the agent child sees `TEST_AF_KEY` but does NOT see `TEST_AF_LEAK`.
 GIVEN `AF_AGENT_ENV_PASSTHROUGH=TEST_AF_EXTRA`
 WHEN an agent runs
 THEN the agent child sees `TEST_AF_EXTRA`.
+
+#### Scenario: the allowlisted HOME is the scratch home
+
+GIVEN the orchestrator runs with `HOME=/home/op`
+WHEN an agent child's environment is built
+THEN its `HOME` is the per-attempt scratch directory under the state dir, and `/home/op` appears nowhere in the agent's environment.
 
 ### Requirement: Git hygiene for agent children
 
@@ -46,6 +60,14 @@ prepended to the agent argv (e.g. `firejail --net=none`). When unset, the
 agent argv is unchanged. `af` SHALL document that real filesystem/network
 containment requires such a wrapper and give per-OS recipes.
 
+A configured wrapper SHALL be verified at launch preflight: its program
+must exist and be executable, or `af run` refuses to start (exit 2, naming
+the wrapper). A wrapper that is merely declared is not containment — an
+operator who sets `AF_SANDBOX_CMD=firejail` on a host without firejail
+would otherwise believe the agent was contained while it ran with the
+orchestrator's full filesystem view. Preflight checks the PROGRAM only;
+what the wrapper contains is the wrapper's business.
+
 #### Scenario: wrapper prepended
 
 GIVEN `AF_SANDBOX_CMD="echo wrapped"`
@@ -57,6 +79,18 @@ THEN the child argv starts with `echo wrapped <agent-cli> …`.
 GIVEN `AF_SANDBOX_CMD` is unset
 WHEN an agent dispatches
 THEN the child argv starts with the agent CLI as before.
+
+#### Scenario: a missing wrapper refuses the launch
+
+GIVEN `AF_SANDBOX_CMD="definitely-not-installed-12345"` and no such program on PATH
+WHEN `af run` starts
+THEN preflight fails with exit 2 naming the wrapper, before any agent is dispatched.
+
+#### Scenario: an installed wrapper passes preflight
+
+GIVEN `AF_SANDBOX_CMD` naming an executable on PATH
+WHEN `af run` starts
+THEN preflight passes and the wrapper is prepended to the agent argv.
 
 ### Requirement: MCP and memory server child environment
 

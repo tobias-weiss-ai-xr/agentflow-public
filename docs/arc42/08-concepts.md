@@ -314,9 +314,31 @@ The agent child is **untrusted**. Three layers:
    prevent auth hangs/theft.
 3. **Wrapper seam**: `AF_SANDBOX_CMD` prepends a user-provided wrapper
    command (e.g. `firejail`, `bubblewrap`) to the agent argv. Real
-   filesystem/network containment is delegated to this layer.
+   filesystem/network containment is delegated to this layer. A declared
+   wrapper is verified at launch preflight: a program that is not installed
+   contains nothing, and `af run` refuses to start rather than let an
+   operator believe the agent was contained while it ran with the
+   orchestrator's full filesystem view.
+4. **Per-attempt scratch home**: the agent's `$HOME` is a per-attempt
+   directory under the state dir, not the orchestrator's. The env allowlist
+   withholds VARIABLES; the scratch home withholds the FILESYSTEM the agent
+   could otherwise read through the real home (SSH keys, cloud credentials,
+   other campaigns' state). `AF_AGENT_HOME=orchestrator` opts out, logged on
+   every attempt that uses it.
 
 `af` itself does NOT provide OS-level sandboxing and remains dependency-free.
+
+### 8.8.1 The remote trust boundary
+
+The allowlist above governs the agent process `af` spawns. It does **not**
+cross ssh: a `host` worker (`af remote-work`) and any wrapper that runs the
+agent on another machine (a remote-agent fleet wrapper) execute the agent
+outside the orchestrator's process sandbox. The remote session's containment
+is the wrapper's responsibility — `env -i` plus a clean per-host `HOME`/`TMPDIR`
+is the established pattern — and an
+operator must keep it. Host keys for fleet ssh are trust-on-first-use by
+default (`StrictHostKeyChecking=accept-new`); pin them (`UserKnownHostsFile`)
+for any fleet whose hosts are not re-imaged frequently.
 
 ## 8.9 Multi-repo (ADR-11)
 

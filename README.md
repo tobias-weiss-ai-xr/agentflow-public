@@ -229,11 +229,11 @@ nix build .#image -o result-image         # docker image         → result-imag
 docker load < result-image
 docker run --rm -v "$AF_REPO_DIR":/repo -v "$PWD/config":/config \
     -e AF_REPO_DIR=/repo -e AF_STATE_DIR=/state \
-    agentflow:0.7.1 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
+    agentflow:0.7.2 run --dry-run --tasks /config/tasks.json --workers /config/workers.json
 ```
 
 With the entrypoint set, everything after the image name is af arguments
-(`docker run agentflow:0.7.1 --version`).
+(`docker run agentflow:0.7.2 --version`).
 
 For fleet rollouts, container-built Linux binaries (no nix required) come from
 `scripts/dist/build-x64.sh` / `scripts/dist/build-arm64.sh` → `/tmp/af-dist/`

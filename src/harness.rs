@@ -676,6 +676,11 @@ pub fn run(
     task_scope: &[String],
     readonly: bool,
     log: &dyn Fn(&str),
+    // The per-attempt scratch home (spec:
+    // lifecycle/agent-homes-are-per-attempt-scratch), injected so the
+    // harness's own tool calls see the agent's private home instead of the
+    // orchestrator's. `None` = the opt-out (`AF_AGENT_HOME=orchestrator`).
+    agent_home: Option<(String, String)>,
 ) -> Output {
     let max_turns = effective_max_turns(worker, st, task_max_turns);
     let deadline = Instant::now() + Duration::from_secs(st.agent_timeout_s);
@@ -727,10 +732,15 @@ pub fn run(
     let mut final_text = String::new();
 
     let (env_pairs, env_allow) = crate::execute::agent_env(worker, &|k| std::env::var(k).ok());
-    let env_pairs: Vec<(String, String)> = env_pairs
+    let mut env_pairs: Vec<(String, String)> = env_pairs
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
+    // Per-attempt scratch home: the same injection the CLI spawn path does,
+    // so the harness's bash/write/edit tools see the agent's private home.
+    if let Some(pair) = agent_home {
+        env_pairs.push(pair);
+    }
 
     // spec: worker-context-memory-mcp — mcp:true unlocks the memory tools
     // (native pi-memory access) and the MCP stdio clients for THIS attempt.
@@ -1550,7 +1560,7 @@ mod tests {
             api_key_env: Some("AF_TEST_NO_SUCH_KEY".into()), // unset
             ..Worker::default()
         };
-        let out = run(&w, "do it", &d, &st, None, &[], false, &|_| {});
+        let out = run(&w, "do it", &d, &st, None, &[], false, &|_| {}, None);
         assert_eq!(out.stop, Stop::ProviderError);
         let e = out.error.unwrap_or_default();
         assert!(

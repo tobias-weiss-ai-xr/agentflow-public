@@ -1239,6 +1239,7 @@ impl Drop for EnvVar {
 /// af-evidence campaign asked for 5400 and had five healthy attempts killed
 /// at the hour). Precedence: env > file > 3600.
 // spec: config/environment-overrides#campaign-defaults-size-the-agent-timeout
+// spec: config/environment-overrides#af-agent-home-selects-the-agent-home-mode
 #[test]
 fn agent_timeout_precedence_is_env_then_file_then_default() {
     static ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1297,6 +1298,11 @@ fn agent_timeout_precedence_is_env_then_file_then_default() {
 /// timeout bounds an ATTEMPT, and `af status`/`af cost` never run one.
 #[test]
 fn with_config_defaults_leaves_every_other_setting_untouched() {
+    // Hermetic: a sibling test in this binary sets AF_AGENT_TIMEOUT_S, and
+    // without clearing it here the precedence ladder reads the leaked value
+    // instead of the file's (the test then asserts against the wrong number).
+    let _timeout = EnvVar::remove("AF_AGENT_TIMEOUT_S");
+    let _legacy = EnvVar::remove("TF_AGENT_TIMEOUT_S");
     let d = fresh_dir("with-defaults");
     let (tasks, workers) = write_config(
         &d,

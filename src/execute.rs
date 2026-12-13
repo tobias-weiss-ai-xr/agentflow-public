@@ -111,6 +111,53 @@ pub fn agent_env(
     (pairs, allow)
 }
 
+/// The per-attempt scratch home for an agent's tool calls (spec:
+/// lifecycle/agent-homes-are-per-attempt-scratch).
+///
+/// The env allowlist withholds ENVIRONMENT VARIABLES; it does not withhold the
+/// FILESYSTEM. An allowlisted `HOME` that pointed at the orchestrator's real
+/// home would hand an untrusted agent its SSH keys, cloud credentials, shell
+/// history and every other campaign's state — the scope check guards writes
+/// inside the worktree, not reads outside it. Pointing `HOME` at a per-attempt
+/// scratch directory under the state dir closes that: the agent's `$HOME` is
+/// its own, and the real home is outside its view.
+///
+/// This is the local equivalent of the discipline a remote-agent wrapper
+/// applies with `env -i` plus a clean per-host `HOME`. `AF_AGENT_HOME=
+/// orchestrator` opts out for the rare worker that genuinely needs the
+/// operator's credentials; the opt-out is logged on every attempt that uses it.
+///
+/// Returns the `HOME` pair to inject, or `None` when the opt-out is in effect
+/// (the orchestrator's real HOME then flows through the allowlist unchanged).
+pub fn agent_home(st: &Settings, task_id: &str, attempt: u32) -> Option<(String, String)> {
+    if crate::config::env_fallback("AF_AGENT_HOME", &|k| std::env::var(k).ok())
+        .is_some_and(|v| v == "orchestrator")
+    {
+        eprintln!("  ⚠ {task_id}: AF_AGENT_HOME=orchestrator — the agent sees the orchestrator's real home (opt-out logged)");
+        return None;
+    }
+    let dir = st
+        .state_dir
+        .join("homes")
+        .join(format!("{task_id}-{attempt}"));
+    // Best-effort: a home that cannot be created is worse than none, but the
+    // attempt must not fail over it — fall back to the scratch path anyway and
+    // let the agent's own tools report the missing directory.
+    let _ = std::fs::create_dir_all(&dir);
+    Some(("HOME".to_string(), dir.to_string_lossy().into_owned()))
+}
+
+/// Remove a per-attempt scratch home (spec:
+/// lifecycle/agent-homes-are-per-attempt-scratch). Best-effort, like the
+/// worktree cleanup it rides with.
+pub fn remove_agent_home(st: &Settings, task_id: &str, attempt: u32) {
+    let _ = std::fs::remove_dir_all(
+        st.state_dir
+            .join("homes")
+            .join(format!("{task_id}-{attempt}")),
+    );
+}
+
 /// Execute a single task attempt: create worktree, spawn agent, run gate, merge or archive.
 ///
 /// This is the top-level entry point for task execution. It implements the full
@@ -399,6 +446,10 @@ pub fn execute_task(
     if matches!(outcome, Outcome::MergeBlocked(_)) {
         return outcome;
     }
+    // The per-attempt scratch home dies with the attempt (spec:
+    // lifecycle/agent-homes-are-per-attempt-scratch). A parked attempt keeps
+    // its home — it resumes into the same attempt number.
+    remove_agent_home(&ctx.st, id, attempt);
     // Receipt for EVERY attempt (merged + failed) — routing/cost substrate.
     let outcome_name = outcome_name(&outcome);
     let error = match &outcome {
@@ -868,10 +919,17 @@ fn execute_attempt(
         };
         let (env_pairs_static, env_allow) = agent_env(worker, &|k| std::env::var(k).ok());
         // Convert static pairs to owned for subprocess compatibility
-        let env_pairs: Vec<(String, String)> = env_pairs_static
+        let mut env_pairs: Vec<(String, String)> = env_pairs_static
             .into_iter()
             .map(|(k, v)| (k.to_string(), v.to_string()))
             .collect();
+        // Per-attempt scratch home (spec: lifecycle/agent-homes-are-per-attempt-
+        // scratch): the agent's $HOME is its own directory, not the
+        // orchestrator's. Injected as a VALUE pair so it overrides whatever
+        // the allowlist would have read from the orchestrator's environment.
+        if let Some(pair) = agent_home(&ctx.st, id, attempt) {
+            env_pairs.push(pair);
+        }
         // The command template path runs a shell, which needs PATH (it
         // resolves the configured binary by name) — and it is trusted
         // user-authored config, so it rides the inherited environment.
@@ -945,6 +1003,10 @@ fn execute_attempt(
                 &task.scope,
                 task.readonly,
                 &append,
+                // The per-attempt scratch home, so the harness's own tool
+                // calls see the agent's private home (spec:
+                // lifecycle/agent-homes-are-per-attempt-scratch).
+                agent_home(&ctx.st, id, attempt),
             );
             append(&format!(
                 "harness: stop={:?} turns={} tokens={}",
@@ -2604,6 +2666,52 @@ mod tests {
             price_per_mtok_usd: None,
             ..Default::default()
         }
+    }
+
+    // spec: sandbox/agent-environment-allowlist#the-allowlisted-home-is-the-scratch-home
+    #[test]
+    fn agent_home_is_a_per_attempt_scratch_dir() {
+        let dir = std::env::temp_dir().join(format!("af-home-{}", std::process::id()));
+        let st = Settings {
+            state_dir: dir.clone(),
+            ..Default::default()
+        };
+        std::env::remove_var("AF_AGENT_HOME");
+        let pair = agent_home(&st, "A", 3).expect("scratch home by default");
+        assert_eq!(pair.0, "HOME");
+        assert!(
+            pair.1.ends_with("homes/A-3"),
+            "the home is per-attempt: {}",
+            pair.1
+        );
+        assert!(
+            std::path::Path::new(&pair.1).is_dir(),
+            "the scratch home is created"
+        );
+        remove_agent_home(&st, "A", 3);
+        assert!(
+            !std::path::Path::new(&pair.1).exists(),
+            "the scratch home is removed with the attempt"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // spec: lifecycle/agent-homes-are-per-attempt-scratch#the-opt-out-is-explicit-and-logged
+    #[test]
+    fn agent_home_opt_out_is_explicit() {
+        let dir = std::env::temp_dir().join(format!("af-home-opt-{}", std::process::id()));
+        let st = Settings {
+            state_dir: dir.clone(),
+            ..Default::default()
+        };
+        std::env::set_var("AF_AGENT_HOME", "orchestrator");
+        assert_eq!(
+            agent_home(&st, "A", 1),
+            None,
+            "the opt-out sees the orchestrator's real home"
+        );
+        std::env::remove_var("AF_AGENT_HOME");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

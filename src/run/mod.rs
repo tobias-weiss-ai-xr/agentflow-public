@@ -145,11 +145,77 @@ pub fn preflight(cfg: &Config, st: &Settings, allow_dirty: bool) -> Result<(), S
         }
     }
 
+    // (d) The sandbox wrapper seam (spec: sandbox/sandbox-wrapper-hook): a
+    //     DECLARED wrapper that is not installed is not containment. An
+    //     operator who sets AF_SANDBOX_CMD=firejail on a host without firejail
+    //     would otherwise believe the agent was contained while it ran with the
+    //     orchestrator's full filesystem view. Refuse the launch, naming the
+    //     wrapper, BEFORE any agent is dispatched. Only the PROGRAM is checked;
+    //     what the wrapper contains is the wrapper's business.
+    if let Some(program) = st.sandbox_cmd.first() {
+        if !sandbox_program_resolves(program) {
+            return Err(format!(
+                "AF_SANDBOX_CMD names '{program}', which is not an executable on PATH — \
+                 a declared sandbox wrapper that is not installed contains nothing. \
+                 Install it, or unset AF_SANDBOX_CMD to run without a wrapper."
+            ));
+        }
+    }
+
     Ok(())
+}
+
+/// Whether a sandbox-wrapper program resolves to an executable: an absolute
+/// path that is executable, or a bare name found on PATH. Pure enough to test
+/// (the PATH lookup goes through the real environment).
+fn sandbox_program_resolves(program: &str) -> bool {
+    let path = std::path::Path::new(program);
+    if path.is_absolute() {
+        return is_executable(path);
+    }
+    match std::env::var_os("PATH") {
+        Some(p) => std::env::split_paths(&p).any(|dir| is_executable(&dir.join(program))),
+        None => false,
+    }
+}
+
+/// Whether a path exists and is executable by this process.
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .map(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    // spec: sandbox/sandbox-wrapper-hook#a-missing-wrapper-refuses-the-launch
+    // spec: sandbox/sandbox-wrapper-hook#an-installed-wrapper-passes-preflight
+    #[test]
+    fn sandbox_wrapper_preflight_resolves_installed_programs() {
+        // A bare name on PATH resolves.
+        assert!(sandbox_program_resolves("sh"), "sh is on PATH");
+        // An absolute executable path resolves.
+        assert!(sandbox_program_resolves("/bin/sh"), "/bin/sh is executable");
+        // A missing program does not.
+        assert!(
+            !sandbox_program_resolves("definitely-not-installed-12345"),
+            "a missing wrapper is refused"
+        );
+        // A non-executable file does not.
+        let dir = std::env::temp_dir().join(format!("af-sbx-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("not-executable");
+        std::fs::write(&f, "#!/bin/sh\n").unwrap();
+        assert!(
+            !sandbox_program_resolves(f.to_str().unwrap()),
+            "a non-executable file is not a wrapper"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     use super::cost::{
         basis_line, basis_of, cost, mean_duration_cell, measured_task_cell, measured_worker_cell,
         parse_since, task_cost_cell, waste_cause, worker_cost_cell, CostFilter,

@@ -224,6 +224,9 @@ impl Fixture {
 /// Happy path: the host fetches the base from the exchange, runs the agent
 /// loop, commits the work and pushes the attempt branch back. The verdict is
 /// `ok:true` and the worktree is cleaned up afterwards.
+// spec: lifecycle/remote-agent-trust-boundary-is-documented-and-pinnable
+// spec: lifecycle/remote-agent-trust-boundary-is-documented-and-pinnable#the-boundary-is-stated-where-remote-workers-are-documented
+// spec: lifecycle/remote-agent-trust-boundary-is-documented-and-pinnable#host-keys-can-be-pinned
 #[test]
 fn remote_work_runs_agent_commits_and_pushes() {
     let fx = Fixture::new("happy");

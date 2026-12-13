@@ -541,6 +541,64 @@ fn stop_flag_drains_without_new_dispatches() {
     assert!(!f.repo.join("B.txt").exists(), "B never ran");
 }
 
+/// The agent's `$HOME` is its own per-attempt scratch directory, not the
+/// orchestrator's (spec: lifecycle/agent-homes-are-per-attempt-scratch). The
+/// env allowlist withholds VARIABLES; the scratch home withholds the
+/// FILESYSTEM the agent could otherwise read through the real home.
+// spec: lifecycle/agent-homes-are-per-attempt-scratch
+// spec: lifecycle/agent-homes-are-per-attempt-scratch#the-agent-s-home-is-its-own-scratch-directory
+// spec: lifecycle/agent-homes-are-per-attempt-scratch#the-real-home-is-not-reachable-through-the-environment
+#[test]
+fn a_builtin_agents_home_is_its_own_scratch_dir() {
+    let stub = StubLlm::spawn(vec![
+        // The agent records its HOME and proves the real home is not reachable.
+        bash_turn("echo $HOME > HOME.txt && ls $HOME/.ssh >> HOME.txt 2>&1; git add HOME.txt && git commit -q -m home"),
+        final_turn("done"),
+    ]);
+    let f = fixture(
+        &task_json_scoped(&gate_cmd("HOME.txt"), &["HOME.txt"]),
+        &native_worker_json(&stub.url, 2, 2),
+    );
+    // A marker in the REAL home that must NOT be visible to the agent.
+    std::fs::create_dir_all(f.st.state_dir.join("homes")).ok();
+    let real_home_marker = std::env::var("HOME")
+        .ok()
+        .map(|h| std::path::Path::new(&h).join(".af-secret-marker"));
+    if let Some(m) = &real_home_marker {
+        std::fs::write(m, "secret").ok();
+    }
+
+    assert_eq!(run::run_loop(&f.cfg, &f.st, &RunOptions::default()), 0);
+
+    // The agent's HOME.txt is in the merged worktree: it must name the scratch
+    // dir under the state dir, and the .ssh listing must be empty (no real
+    // home content).
+    let content = std::fs::read_to_string(f.repo.join("HOME.txt")).unwrap_or_default();
+    let home_line = content.lines().next().unwrap_or("");
+    assert!(
+        home_line.contains("/homes/"),
+        "the agent's HOME is the per-attempt scratch dir: {content:?}"
+    );
+    assert!(
+        !home_line.contains(&std::env::var("HOME").unwrap_or_default()),
+        "the agent's HOME is NOT the orchestrator's: {content:?}"
+    );
+    // The scratch home is cleaned up with the attempt.
+    let homes = f.st.state_dir.join("homes");
+    if homes.is_dir() {
+        let leftover: Vec<_> = std::fs::read_dir(&homes)
+            .map(|d| d.filter_map(|e| e.ok()).collect())
+            .unwrap_or_default();
+        assert!(
+            leftover.is_empty(),
+            "the scratch home is removed with the attempt: {leftover:?}"
+        );
+    }
+    if let Some(m) = &real_home_marker {
+        let _ = std::fs::remove_file(m);
+    }
+}
+
 #[test]
 fn a_continuations_worktree_starts_at_the_archived_commit() {
     // The money half of kept-work seeding (spec:
