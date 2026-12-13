@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.1] - 2026-12-13
+
+### Added
+
+- **`skills/af-deploy`**: the release-and-rollout runbook as a project skill —
+  version bump, the per-platform builds, the ansible fleet rollout, the
+  public-port recipe, and the traps that have each burned a real cycle (a build
+  script printing `OK` while shipping a stale binary, user-level `af` shadows
+  the playbook does not replace, the Mac's architecture being assumed wrong,
+  `diff.noprefix` breaking `git apply`, the public repo carrying synced specs
+  rather than active changes, an unimplemented requirement archived as a spec
+  the code does not honour). The process only — the fleet inventory and build
+  host stay in the operator's private repository (ADR-8).
+
 ## [0.7.0] - 2026-12-13
 
 ### Added
@@ -414,7 +428,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - N/A — initial release.
 
-[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.7.0...HEAD
+[unreleased]: https://github.com/tobias-weiss-ai-xr/agentflow-public/compare/v0.7.1...HEAD
+[0.7.1]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.7.1
 [0.7.0]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.7.0
 [0.5.2]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.5.2
 [0.5.1]: https://github.com/tobias-weiss-ai-xr/agentflow-public/releases/tag/v0.5.1
