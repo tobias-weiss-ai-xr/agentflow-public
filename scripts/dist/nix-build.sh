@@ -5,7 +5,11 @@
 set -euo pipefail
 export PATH="$HOME/.nix-profile/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 export NIX_CONFIG="experimental-features = nix-command flakes"
-cd /mnt/c/Users/Tobias/git/agentflow
+# Resolve the repo root from this script's location (not a hardcoded path):
+# the script lives in <repo>/scripts/dist/.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+cd "$REPO_ROOT"
 
 attr="${1:-default}"
 case "$attr" in
