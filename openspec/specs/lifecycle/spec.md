@@ -864,7 +864,7 @@ environment: an agent that reads `$HOME` finds its own scratch directory, and
 the SSH keys, cloud credentials, shell history and other campaigns' state that
 live in the real home are outside its view.
 
-This is the local equivalent of the discipline the big-pickle remote wrapper
+This is the local equivalent of the discipline a remote-agent wrapper
 applies with `env -i` plus a clean per-host `HOME`: a session must not inherit
 the host's stored keys or plugins. The env allowlist withholds VARIABLES;
 the scratch home withholds the FILESYSTEM the agent could otherwise read
@@ -897,7 +897,7 @@ THEN the agent sees the orchestrator's real home, and the attempt log records th
 ### Requirement: Remote agent trust boundary is documented and pinnable
 
 A `host` worker (`af remote-work`) and any wrapper that runs the agent on
-another machine (the big-pickle fleet wrapper) execute the agent OUTSIDE the
+another machine (a remote-agent fleet wrapper) execute the agent OUTSIDE the
 orchestrator's process sandbox: the env allowlist applies to the ssh CLIENT,
 not to the remote session. The remote session's containment is the wrapper's
 responsibility — `env -i` plus a clean per-host `HOME`/`TMPDIR` is the
