@@ -85,6 +85,65 @@ pub(crate) fn merge_commit_in_base(repo: &Path, id: &str) -> bool {
     out.passed() && !out.stdout.trim().is_empty()
 }
 
+/// Does the branch carry commits beyond the base branch's own line?
+///
+/// An attempt branch is cut from the base at dispatch time. An EMPTY
+/// branch — the orchestrator killed before the agent committed — still
+/// sits AT the base: its tip WAS the base's tip when the branch was cut,
+/// so it is one of the base's first-parent commits and carries no work.
+/// A branch with real work has commits that are NOT on the base's
+/// first-parent line, whether or not they were later merged. `false`
+/// when the branch does not exist or the base cannot be read — callers
+/// then treat the task as NOT landed (the safe direction: dispatch, and
+/// the gate re-verifies whatever the agent redoes).
+pub(crate) fn branch_carries_work_beyond_base(repo: &Path, branch: &str, base: &str) -> bool {
+    let tip_out = git_run(repo, &["rev-parse", "--verify", branch]);
+    if !tip_out.passed() {
+        return false;
+    }
+    let tip = tip_out.stdout.trim().to_string();
+    let log_out = git_run(repo, &["rev-list", "--first-parent", base]);
+    if !log_out.passed() {
+        return false;
+    }
+    !log_out.stdout.lines().any(|line| line == tip)
+}
+
+/// Pre-dispatch "already landed" decision (spec:
+/// lifecycle/a-task-already-landed-on-the-base-is-done-without-an-agent).
+///
+/// True when the task's work DEMONSTRABLY reached the base:
+/// - the base history contains the task's own `af: <id>` merge commit
+///   (af's merges always create one; it survives the attempt branch's
+///   cleanup — the crash window after a merge whose cleanup already
+///   deleted the branch), OR
+/// - the attempt branch's tip is an ancestor of the checkout AND the
+///   branch carries work beyond the base's own line — a manual merge of
+///   the task branch (the e2e spec case: a landed branch is not
+///   re-dispatched).
+///
+/// The ancestor arm is GUARDED by the work check because an ancestor tip
+/// alone cannot tell a landed branch from an EMPTY one: a dispatch cuts
+/// `<prefix>/<id>` from the live base, and if the orchestrator dies
+/// before the agent commits, the branch sits AT the base — once the base
+/// advances (sibling merges land on it), the empty branch's tip is
+/// trivially "an ancestor of HEAD", and an unguarded check marks such an
+/// untouched task done with zero attempts and zero work (the silent-skip
+/// bug observed live on 2026-12-26: five funnel guides skipped that way
+/// after a killed orchestrator).
+pub(crate) fn attempt_landed_on_base(repo: &Path, id: &str, branch: &str) -> bool {
+    if merge_commit_in_base(repo, id) {
+        return true;
+    }
+    if !branch_merged_into_head(repo, branch) {
+        return false;
+    }
+    match crate::worktree::current_branch(repo) {
+        Ok(base) if !base.is_empty() => branch_carries_work_beyond_base(repo, branch, &base),
+        _ => false,
+    }
+}
+
 /// Keep/repair the dead attempt's worktree so the gate can re-run inside
 /// it: a valid worktree is reused as-is; anything else (missing dir, or a
 /// raw leftover directory without git metadata) is rebuilt from the

@@ -14,7 +14,7 @@ use crate::director::{campaign_spend_usd, reason, Consulted, Control};
 use crate::execute::{self, ExecCtx, Outcome};
 use crate::gate;
 use crate::router::Router;
-use crate::run::{branch_merged_into_head, merge_commit_in_base};
+use crate::run::attempt_landed_on_base;
 use crate::scheduler;
 use crate::state::{Receipt, Store, TaskStatus};
 use crate::worktree;
@@ -1696,21 +1696,13 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 // lifecycle/a-task-already-landed-on-the-base-is-done-
                 // without-an-agent): before paying for an agent, check
                 // whether the task's work is ALREADY on the base branch —
-                // the attempt branch's tip is an ancestor of the checkout
-                // (the pinned pre-flight above guarantees HEAD is the
-                // campaign base when a pin exists), or the base history
-                // contains the task's own `af: <id>` merge commit (the
-                // crash window after a merge whose cleanup already deleted
-                // the branch). Either way the goal is satisfied: mark the
-                // task done WITHOUT an agent, gate, receipt or spent
+                // see attempt_landed_on_base in recover.rs for the decision
+                // and its empty-branch guard. The goal is satisfied: mark
+                // the task done WITHOUT an agent, gate, receipt or spent
                 // attempt, and remove the stale attempt worktree + branch.
-                // A branch with commits that are not on the base is not
-                // "landed" and dispatches normally.
                 {
                     let attempt_branch = format!("{}/{}", st.branch_prefix, t.id);
-                    if branch_merged_into_head(&target, &attempt_branch)
-                        || merge_commit_in_base(&target, &t.id)
-                    {
+                    if attempt_landed_on_base(&target, &t.id, &attempt_branch) {
                         let base = worktree::current_branch(&target).unwrap_or_default();
                         worktree::remove(
                             &target,

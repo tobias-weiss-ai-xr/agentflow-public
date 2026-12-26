@@ -35,7 +35,7 @@ pub use self::results::{attach, results};
 pub use self::status::{status_board, status_json, stop_cmd};
 
 pub(crate) use self::recover::{
-    branch_is_task_branch, branch_merged_into_head, merge_commit_in_base,
+    attempt_landed_on_base, branch_is_task_branch, branch_merged_into_head,
 };
 
 // ---------------------------------------------------------------------------
@@ -491,6 +491,72 @@ mod tests {
             &["commit", "--allow-empty", "-m", "af: T1 — do the thing"],
         );
         assert!(merge_commit_in_base(&repo, "T1"));
+
+        cleanup(&repo);
+    }
+
+    /// Regression: the empty-attempt-branch silent skip (article-improve
+    /// incident, 2026-12-26). A dispatch cuts `<prefix>/<id>` from the live
+    /// base; the orchestrator dies before the agent commits; the base then
+    /// advances (sibling merges land on it). The empty branch's tip is now
+    /// trivially an ancestor of HEAD — the pre-dispatch check's former
+    /// UNGUARDED ancestor arm marked such an untouched task done WITHOUT an
+    /// agent. The landed check must additionally require that the branch
+    /// carries work beyond the base's own line (see attempt_landed_on_base
+    /// in recover.rs).
+    #[test]
+    fn empty_attempt_branch_on_advanced_base_is_not_landed() {
+        let repo = scratch_repo();
+        // The attempt branch, cut from the base and never committed to.
+        git_cmd(&repo, &["branch", "tf/T1"]);
+        // The base moves on: sibling work lands on main.
+        git_cmd(
+            &repo,
+            &["commit", "--allow-empty", "-m", "sibling: other work"],
+        );
+        // The trap: the empty branch's tip IS an ancestor of HEAD — the old
+        // unguarded arm fired here and silently skipped the task.
+        assert!(
+            branch_merged_into_head(&repo, "tf/T1"),
+            "the empty branch sits on the advanced base — the old arm fired here"
+        );
+        // But it carries no work beyond the base's own line (its tip WAS the
+        // base's tip when cut), so the task must NOT count as landed.
+        assert!(
+            !attempt_landed_on_base(&repo, "T1", "tf/T1"),
+            "an empty attempt branch must never count as landed work"
+        );
+
+        cleanup(&repo);
+    }
+
+    /// The e2e spec case at unit level (lifecycle/a-task-already-landed-on-
+    /// the-base-is-done-without-an-agent): a task branch whose work was
+    /// merged manually (a plain merge commit, NOT an `af: T1 —` one) IS
+    /// landed — its work commit is off the base's first-parent line, so no
+    /// agent is re-run.
+    #[test]
+    fn manually_merged_task_branch_is_landed() {
+        let repo = scratch_repo();
+        git_cmd(&repo, &["checkout", "-b", "tf/T1"]);
+        std::fs::write(repo.join("DONE.txt"), "landed work\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "landed attempt work"]);
+        git_cmd(&repo, &["checkout", "main"]);
+        git_cmd(
+            &repo,
+            &[
+                "merge",
+                "--no-ff",
+                "tf/T1",
+                "-m",
+                "manual merge of landed work",
+            ],
+        );
+        assert!(
+            attempt_landed_on_base(&repo, "T1", "tf/T1"),
+            "manually merged work is landed — no agent re-run"
+        );
 
         cleanup(&repo);
     }
