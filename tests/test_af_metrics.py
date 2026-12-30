@@ -620,9 +620,14 @@ def test_textfile_is_replaced_never_deleted(tmp_path):
         ["bash", str(sh)], env=env, capture_output=True, timeout=60, check=True
     )
     assert out.is_file(), "the textfile must survive a collector run"
-    assert "rm -f" not in sh.read_text().replace("rm -f \"$tmp\"", ""), (
+    sh_text = sh.read_text()
+    assert 'rm -f "$OUT"' not in sh_text and 'rm -rf "$OUT"' not in sh_text, (
         "the wrapper must never delete the textfile itself"
     )
+    # the only rm targets are the temp file and the .err side file
+    for line in sh_text.splitlines():
+        if "rm " in line:
+            assert "$tmp" in line or "OUT}.err" in line, line
 
 
 SH_PUSH = REPO_ROOT / "scripts" / "af-metrics-push.sh"
