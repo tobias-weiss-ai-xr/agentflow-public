@@ -50,7 +50,7 @@ pub(crate) fn branch_exists(repo: &Path, branch: &str) -> bool {
 /// ("only report merged when the base really contains the work") reuses the
 /// exact same ancestor check as the resume machinery.
 ///
-/// CAVEAT (parked checkout, 2026-12-11): this answers "is the work in HEAD", NOT "is the
+/// CAVEAT (World-Office, 2026-12-11): this answers "is the work in HEAD", NOT "is the
 /// work in the campaign base". When the main checkout is parked on the TASK branch
 /// itself, HEAD == branch and the check passes TAUTOLOGICALLY while the base never
 /// moved. Use [`branch_merged_into_branch`] for the base-contains-the-work claim.
@@ -622,7 +622,7 @@ pub(crate) fn heal_stale_attempt(
     status: &mut HashMap<String, TaskStatus>,
     id: &str,
     max_attempts: u32,
-) {
+) -> Option<Receipt> {
     // Count the interrupted attempt BEFORE any resume decision, so every
     // resume outcome — the reset below, and `mark_resumed_failure`'s
     // budget check inside the gate/merge resumes — sees the budget as
@@ -680,7 +680,8 @@ pub(crate) fn heal_stale_attempt(
         // (`attempts + 1`), exactly the incremented count above.
         // NOTE: a successful gate/merge resume is NOT lost — its agent work
         // is durable and finishes as merged — so it records no receipt here.
-        let store = Store::new(st.state_dir.clone());
+        // (The receipt is NOT appended here: the caller saves the reset
+        // state first, then appends the returned receipt — see below.)
         let attempt = status.get(id).map(|s| s.attempts).unwrap_or(0);
         let identity = status
             .get(id)
@@ -723,28 +724,11 @@ pub(crate) fn heal_stale_attempt(
         if let Some(kept) = kept.flatten() {
             error.push_str(&format!("; work kept on branch {kept}"));
         }
-        let _ = store.append_receipt(&Receipt {
-            task: id.to_string(),
-            attempt,
-            worker,
-            model,
-            wall_clock_s,
-            tokens: None,
-            turns: None,
-            prompt_tokens: None,
-            completion_tokens: None,
-            ts: crate::state::now_ts(),
-            outcome: OUTCOME_INTERRUPTED.to_string(),
-            error: Some(error),
-            cost_micros: None,
-            contracts: None,
-            failure_class: None,
-            receipt_version: 1,
-            af_version: None,
-            base_commit: None,
-            commit: None,
-            gate: None,
-        });
+        // The interrupted receipt is handed back UNAPPENDED: the caller must
+        // save the reset state first, then append the receipt. An observer
+        // polling receipts + run-state must never see the receipt while the
+        // state still shows the killed attempt's Running/Spawned — two files
+        // that disagree about the same attempt (pinned by interrupted_r22).
         // RerunAgent, or a resume that lost its artifacts (always safe):
         // apply the budget to the now-counted attempt — Ready for a fresh
         // agent attempt while budget remains (the stale worktree is
@@ -782,7 +766,38 @@ pub(crate) fn heal_stale_attempt(
                 });
             }
             s.phase = None; // next attempt journals from Spawned again
+                            // The receipt is returned so the caller can append it AFTER the
+                            // state save: the interrupted receipt must never become visible
+                            // while the on-disk state still shows the killed attempt's
+                            // Running/Spawned (an observer would reconcile two files that
+                            // disagree about the same attempt).
+            Some(Receipt {
+                task: id.to_string(),
+                attempt,
+                worker,
+                model,
+                wall_clock_s,
+                tokens: None,
+                turns: None,
+                prompt_tokens: None,
+                completion_tokens: None,
+                ts: crate::state::now_ts(),
+                outcome: OUTCOME_INTERRUPTED.to_string(),
+                error: Some(error),
+                cost_micros: None,
+                contracts: None,
+                failure_class: None,
+                receipt_version: 1,
+                af_version: None,
+                base_commit: None,
+                commit: None,
+                gate: None,
+            })
+        } else {
+            None
         }
+    } else {
+        None
     }
 }
 
@@ -821,12 +836,13 @@ pub fn reconcile_stale_run(cfg: &Config, st: &Settings, max_attempts: u32) -> us
         .map(|(k, _)| k.clone())
         .collect();
     for id in &running {
-        heal_stale_attempt(cfg, st, &mut status, id, max_attempts);
-    }
-    if !running.is_empty() {
-        // Persist the healed state before the new run loads it, and journal
-        // the interrupted attempts exactly once (dead orchestrator `{pid}`).
+        let receipt = heal_stale_attempt(cfg, st, &mut status, id, max_attempts);
+        // Same ordering as run_loop's heal: the reset state is durable
+        // BEFORE the interrupted receipt becomes visible (interrupted_r22).
         let _ = store.save(&status);
+        if let Some(r) = receipt {
+            let _ = store.append_receipt(&r);
+        }
     }
     running.len()
 }

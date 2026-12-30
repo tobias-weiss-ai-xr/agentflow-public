@@ -82,7 +82,7 @@ impl StubLlm {
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { break };
-                // Last entry REPEATS forever (a provider-blip campaign: in-attempt
+                // Last entry REPEATS forever (onlyoffice-hunt-r1/r2: in-attempt
                 // provider retry means a stub's single 500 answer was consumed
                 // by the first round-trip and the retry saw a 200/{}). The
                 // provider-error test relies on the 500 persisting through the
@@ -416,7 +416,7 @@ fn native_harness_turn_cap_fails_and_archives() {
 fn native_harness_provider_error_fails_with_reason() {
     // The attempt's only LLM round-trip is a 500 → harness ProviderError →
     // Outcome::Failed with the precise reason on the receipt; no tokens.
-    // NOTE: 5xx is a TRANSIENT class (in-attempt retry)
+    // NOTE: 5xx is a TRANSIENT class (in-attempt retry, onlyoffice-hunt-r1/r2)
     // — the stub must stay down through the retry window, and the 429/502/500
     // window is short (5s..60s) while the stub lives for the whole run, so
     // the harness eventually exhausts and reports the SAME provider reason.
@@ -433,7 +433,7 @@ fn native_harness_provider_error_fails_with_reason() {
     let receipts = Store::new(f.st.state_dir.clone()).load_receipts();
     let r = receipts.iter().find(|r| r.task == "A").expect("receipt");
     let err = r.error.as_deref().unwrap_or("");
-    // After the in-attempt retry window the reason is
+    // After the in-attempt retry window (onlyoffice-hunt-r1/r2) the reason is
     // the harness's own exhaustion verdict — the 500 still names the root cause
     // via the receipt, and the exit code/state contract is unchanged.
     assert!(
@@ -579,8 +579,14 @@ fn a_builtin_agents_home_is_its_own_scratch_dir() {
         home_line.contains("/homes/"),
         "the agent's HOME is the per-attempt scratch dir: {content:?}"
     );
-    assert!(
-        !home_line.contains(&std::env::var("HOME").unwrap_or_default()),
+    // NOT the orchestrator's home ITSELF: the scratch dir legitimately lives
+    // UNDER the orchestrator's home (the state dir does), so a substring
+    // check is wrong — the invariant is that HOME points at the per-attempt
+    // scratch dir, never at $HOME itself, and carries no real-home content
+    // (the .ssh listing above is the load-bearing check).
+    assert_ne!(
+        home_line,
+        std::env::var("HOME").unwrap_or_default(),
         "the agent's HOME is NOT the orchestrator's: {content:?}"
     );
     // The scratch home is cleaned up with the attempt.

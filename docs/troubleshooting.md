@@ -173,6 +173,30 @@ test -f DONE.txt && grep -q TODO src/lib.rs
 test -f DONE.txt || { echo "DONE.txt missing"; exit 1; }
 ```
 
+### "My gate failed and printed nothing" (af-selfimprove-r2)
+
+The receipt no longer leaves you guessing. Since SI-SILENT-GATE the failure
+reason carries the accept command itself:
+
+```
+acceptance gate failed (exit 1): (gate produced no output; exit 1); accept command: test -f DONE.txt && grep -q TODO src/lib.rs
+```
+
+Read the `; accept command:` line first — in r1 this exact slot hid a
+`{{ }}` launcher-template typo (a plain bash accept containing double braces
+gets substituted before the shell runs it, mangles into a syntax error, and
+fails with zero output; four attempts died that way invisibly). Two config
+warnings catch the shapes at load time now:
+
+- **brace tokens** — an accept containing `{{` or `}}` warns; move
+  brace-bearing logic into a script the accept calls.
+- **quiet grep tail** — an accept ending in `grep -q`/`grep -c` warns that
+  the gate is silent on failure; end with something that speaks
+  (`|| echo why >&2`) or drop `-q`.
+
+The verdict is untouched: a silent gate is a real `agent` verdict, and the
+attempt spends budget like any other failure.
+
 ### Fixing a full or exhausted gate host
 
 The gates run on a build host reached over ssh. When its disk or inodes fill,
@@ -195,6 +219,7 @@ rest:
 ```sh
 af clean --dry-run    # report what would go; change nothing
 af clean              # actually sweep
+af clean --all        # ALSO sweep FINISHED campaigns' branches
 ```
 
 `af clean` removes orphaned worktrees under the worktree root plus the
@@ -203,6 +228,48 @@ Tasks still marked `running` are preserved in both passes, so you can run
 it against a live campaign without destroying in-flight work — but prefer
 `af stop` first, then `af clean` once the drain completes. A stale
 `af.pid` file is reported as a warning, never fatal.
+
+`af clean --all` extends the sweep to FINISHED campaigns: the merged
+attempt branches left by campaigns that ended before post-merge deletion
+existed, plus their `-rejected-*` archives, across every configured repo.
+The keep rule is the union of tasks Running in ANY nearby campaign state
+dir, and `--dry-run` still lists first. Nothing is auto-deleted — a plain
+`af clean` never touches a finished campaign's branches (QR#1).
+
+## Which base did this task merge into?
+
+A clean-looking `done` is not evidence that `main` moved — the §15
+wo-parity-truth lesson. Since SI-BASE-STATUS you no longer reverse-engineer
+it from the reflog:
+
+- `af status` shows a `BASE` column naming each task's base branch per repo
+  (`-` when unset), and tags a row `[base not adv]` when the task's latest
+  merge commit is conclusively NOT an ancestor of the base tip.
+- The postmortem prints one `base <branch>: advanced|not advanced|no merge
+  yet|unknown` line per repo the campaign pinned.
+
+`not advanced` appears only when the ancestry check is conclusive (repo and
+branch resolve); an unreachable repo stays `unknown`, never a false alarm.
+If you do see `not advanced`, verify by hand — `git -C <repo> rev-parse
+<base>` and `git -C <repo> merge-base --is-ancestor <merge-commit> <base>` —
+and repair with `git checkout <base> && git merge --ff-only <branch>`, then
+push. Never trust `git push`'s "up-to-date" (the §15 lie).
+
+## A task keeps dying at the turn cap
+
+A turn-cap death (`harness: turn cap N reached`) means the worker needed
+more interaction turns than the worker's `max_turns` allows. One death is
+noise; kept-work seeding resumes the attempt automatically. Two in a row
+is a shape problem: the board tags the task
+`[split? max_turns hit twice — consider deps]` and the postmortem repeats
+it. Split the task — narrower scope, or `deps` so each attempt delivers
+one slice — instead of burning more attempts on the same wall.
+
+Related knobs: a task may declare `agent_timeout_s` (env
+`AF_AGENT_TIMEOUT_S` > task > `defaults.agent_timeout_s` > 3600) when the
+default hour kills healthy long attempts; and `af cost` reports INTERRUPTED
+seconds bounded by the attempt heartbeat, so a dead orchestrator no longer
+hides how much wall-clock it burned.
 
 ## Quick reference
 
@@ -213,4 +280,7 @@ it against a live campaign without destroying in-flight work — but prefer
 | Run exited 2 | deadlocked DAG: cycle or failed dependency |
 | Run exited 3 | `AF_MAX_WALL_CLOCK_S` / `AF_MAX_TOKENS` ceiling hit; in-flight work was not killed |
 | Leftover `af-*/` worktrees | `af clean --dry-run` |
+| Branch pileup after finished campaigns | `af clean --all --dry-run` (merged attempt branches + rejected archives of finished campaigns) |
+| "My gate failed and printed nothing" | the receipt's `; accept command:` line; look for `{{ }}` tokens or a `-q`/`-c` tail |
+| "Which base did this task merge into?" | `af status` BASE column; `[base not adv]` means the base tip did not take the merge |
 | "Which campaign is this?" | `af status` names the state dir it consulted at the top of the board |

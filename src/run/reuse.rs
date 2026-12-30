@@ -1,6 +1,16 @@
 //! Pre-dispatch archived-branch reuse: validate an archived rejected
 //! branch against the CURRENT scope + gate and merge it when it passes,
 //! so `af run` never re-buys work that is already durable on disk.
+//!
+//! GitHub #7 (gate-scheduling): the gate half runs OFF the dispatch loop,
+//! on the re-validation thread the loop spawns — `accept_timeout_s` can be
+//! 3000 s, and running that inline stalled every unrelated ready task for
+//! the gate's whole wall-clock. The loop-side half ([`reuse_candidate`]) is
+//! deliberately CHEAP (git only); the expensive half
+//! ([`revalidate_archived_branch`]) is pure re-validation work a thread can
+//! do while the loop keeps dispatching; the verdict
+//! ([`apply_reuse_verdict`]) is applied by the LOOP thread, so run-state
+//! writes stay single-threaded exactly as before.
 
 use super::UNKNOWN_WORKER;
 use crate::config::{Config, Settings, TaskState};
@@ -9,6 +19,7 @@ use crate::gate;
 use crate::state::{AttemptPhase, GateProof, Receipt, Store, TaskStatus, OUTCOME_RECOVERED};
 use crate::worktree;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 use std::time::Duration;
 
 /// Operator escape hatch for pre-dispatch reuse: `AF_NO_REUSE=1` (also
@@ -26,7 +37,7 @@ pub(crate) fn reuse_disabled() -> bool {
 /// Why a pre-dispatch reuse candidate did not let the run skip the agent.
 /// Every outcome except `Reused` falls through to the normal dispatch; the
 /// variants exist so the loop can log the decision without re-deriving it.
-enum ReuseOutcome {
+pub(crate) enum ReuseOutcome {
     /// The archived branch re-passed scope + gate and is now merged.
     Reused,
     /// The newest archived branch changes files the CURRENT scope forbids.
@@ -112,20 +123,25 @@ pub(crate) fn append_recovered_receipt(
 /// [`recover`]. The gate remains the SOLE arbiter, so this can only ever save
 /// money, never accept work a fresh attempt would have had to redo.
 ///
-/// On success the task is marked `Done`/`GatePassed` in `status` (the run
-/// loop's in-memory map is the source of truth, so the caller's later saves
-/// cannot clobber it), the archived branch is consumed, and a non-verdict
+/// Runs on the re-validation THREAD the dispatch loop spawns (GitHub #7), so
+/// it touches NOTHING the loop owns in memory: the merge-target branch comes
+/// from `base_branch_hint` (the value the loop's run-state map holds for the
+/// task), and the run-state change a success requires is RETURNED as data for
+/// [`apply_reuse_verdict`] to apply on the loop thread — a thread must never
+/// write the run-state map a concurrent whole-map save could clobber. On
+/// success the task's `Done`/`GatePassed` marking therefore happens in the
+/// loop's reap, the archived branch is consumed here, and a non-verdict
 /// `recovered` receipt is appended so `af cost` can pair it with the failed
 /// attempt it reclaims. On every failure the temporary worktree is removed
 /// but the archived branch is LEFT ALONE for `af clean` or a later
 /// `af recover`, and no receipt is written (nothing was merged).
-fn reuse_archived_branch(
+pub(crate) fn revalidate_archived_branch(
     cfg: &Config,
     st: &Settings,
     merge_locks: &worktree::MergeLocks,
     task: &crate::config::Task,
     branch: &str,
-    status: &mut HashMap<String, TaskStatus>,
+    base_branch_hint: Option<String>,
     gate_verdicts: &super::gate_verdicts::GateVerdictsRef,
 ) -> ReuseOutcome {
     let repo = cfg.repo_dir_for(task, &st.repo_dir);
@@ -135,7 +151,7 @@ fn reuse_archived_branch(
     // worktree/merge-target-is-pinned-per-attempt). With no record — a
     // branch archived by a legacy run — the repository's pin wins, else the
     // checkout's current branch, exactly as before.
-    let base_branch = match status.get(&task.id).and_then(|s| s.base_branch.clone()) {
+    let base_branch = match base_branch_hint {
         Some(b) => b,
         None => match cfg.repo_branch(&task.repo) {
             Some(p) => p,
@@ -209,8 +225,11 @@ fn reuse_archived_branch(
             }
         }
     }
-    // Success: merge with the standard message, mark the task done, persist,
-    // and consume the archived branch (its content now lives in the base).
+    // Success: merge with the standard message, consume the archived branch
+    // (its content now lives in the base), and append the non-verdict
+    // `recovered` receipt. The `Done`/`GatePassed` marking is DATA for the
+    // loop thread's `apply_reuse_verdict` — this function runs on the
+    // re-validation thread and must not write the run-state map.
     let msg = format!("af: {} \u{2014} {}", task.id, task.title);
     let commit = match worktree::merge_onto(&repo, branch, &base_branch, merge_locks, &msg) {
         Ok(commit) => commit,
@@ -220,11 +239,6 @@ fn reuse_archived_branch(
         }
     };
     let store = Store::new(st.state_dir.clone());
-    let s = status.entry(task.id.clone()).or_default();
-    s.state = TaskState::Done;
-    s.last_error = None;
-    s.phase = Some(AttemptPhase::GatePassed);
-    let _ = store.save(status);
     append_recovered_receipt(&store, st, &task.id, branch, Some(commit), gate_proof);
     worktree::remove(&repo, &wt);
     ReuseOutcome::Reused
@@ -274,39 +288,78 @@ fn record_reuse_decline(
     let _ = Store::new(st.state_dir.clone()).save(status);
 }
 
-/// Pre-dispatch reuse decision for one ready task: `true` means the task's
-/// work was recovered from an archived branch and the caller must skip the
-/// agent dispatch. A SPECIFIC archive is judged at most once per run (an
-/// out-of-scope or gate-failing candidate is never re-judged in a loop, and
-/// its WHY line is logged once), but the TASK stays reconsiderable whenever
-/// a NEWER archive appears in the same run — in particular an archive
-/// produced by a failed attempt in this very run (a native failure archives
-/// its work before cleanup, and the retry re-dispatch must re-validate it
-/// instead of re-buying the work from a fresh agent). The one exception is
-/// a task whose LAST attempt died at the acceptance gate: that work was
-/// already judged by the gate this run, so revalidating its archive would
-/// loop the same rejected work through the gate and starve the fresh-attempt
-/// fallback (scheduling spec) — the task's same-run consideration is burned
-/// and a fresh agent spawns instead (see the gate check below).
-pub(crate) fn reuse_before_dispatch(
+/// Does an archived rejected branch carry af's "work preserved before
+/// cleanup" commit — i.e. an attempt that died at the turn cap / timeout /
+/// provider error with UNCOMMITTED files, which [`execute::preserve_work`]
+/// committed before archiving (`af: <id> attempt <n> — work preserved before
+/// cleanup`)?
+///
+/// Such an archive is KNOWN to be INCOMPLETE by construction: the agent never
+/// finished, its last edits were only made durable by the cleanup, and the
+/// work was never meant to satisfy the acceptance gate yet. A full
+/// pre-dispatch gate on it is pure waste (it fails on the wip and the task
+/// dispatches a fresh agent anyway), so reuse skips the gate and goes
+/// STRAIGHT to the seeded continuation. Conversely, an archive whose commits
+/// are the agent's OWN (committed before the death — e.g. a turn-cap death
+/// after a clean `git commit`) may be gate-worthy, so T-AF-REUSE keeps
+/// re-validating it.
+fn archive_known_incomplete(repo: &Path, branch: &str) -> bool {
+    let args: Vec<String> = [
+        "log".to_string(),
+        "--format=%s".to_string(),
+        branch.to_string(),
+    ]
+    .into_iter()
+    .collect();
+    let env = vec![("LC_ALL".to_string(), "C".to_string())];
+    let out = crate::subprocess::run(
+        "git",
+        &args,
+        Some(repo),
+        &env,
+        crate::subprocess::EnvMode::Inherit,
+        Duration::from_secs(60),
+    );
+    if !out.passed() {
+        return false;
+    }
+    out.stdout
+        .lines()
+        .any(|l| l.contains("work preserved before cleanup"))
+}
+
+/// Pre-dispatch reuse CANDIDATE for one ready task: the archive branch the
+/// run should re-validate, or `None` when the task must take the normal
+/// dispatch path. This is the CHEAP, loop-side half of the pre-dispatch
+/// reuse decision (GitHub #7: the expensive half — the gate — runs on the
+/// re-validation thread, never on the dispatch loop); it performs git reads
+/// only, no gate, so a pass over the ready list never stalls.
+///
+/// A SPECIFIC archive is judged at most once per run (an out-of-scope or
+/// gate-failing candidate is never re-judged in a loop, and its WHY line is
+/// logged once), but the TASK stays reconsiderable whenever a NEWER archive
+/// appears in the same run — in particular an archive produced by a failed
+/// attempt in this very run (a native failure archives its work before
+/// cleanup, and the retry re-dispatch must re-validate it instead of
+/// re-buying the work from a fresh agent). The one exception is a task whose
+/// LAST attempt died at the acceptance gate: that work was already judged
+/// by the gate this run, so revalidating its archive would loop the same
+/// rejected work through the gate and starve the fresh-attempt fallback
+/// (scheduling spec) — the task's same-run consideration is burned and a
+/// fresh agent spawns instead (see the gate check below).
+pub(crate) fn reuse_candidate(
     cfg: &Config,
     st: &Settings,
-    merge_locks: &worktree::MergeLocks,
     task: &crate::config::Task,
-    status: &mut HashMap<String, TaskStatus>,
+    status: &HashMap<String, TaskStatus>,
     considered: &mut HashSet<String>,
-    // One gate verdict per (task, commit) per run: this path RECORDS what the
-    // gate answered so the attempt that may follow it on the same commit is
-    // not gated a second time (spec:
-    // lifecycle/a-gate-verdict-is-remembered-per-commit-for-the-run).
-    gate_verdicts: &super::gate_verdicts::GateVerdictsRef,
-) -> bool {
+) -> Option<String> {
     if matches!(
         status.get(&task.id).map(|s| &s.state),
         Some(TaskState::Done)
     ) {
         // Defensive: a done task is never re-dispatched or reused.
-        return false;
+        return None;
     }
     // GATE-FAILURE FALLBACK (scheduling spec — regression canary): align the
     // reason the LAST attempt failed with the reuse decision. A task whose
@@ -335,8 +388,24 @@ pub(crate) fn reuse_before_dispatch(
         })
     {
         considered.insert(task.id.clone());
-        return false;
+        return None;
     }
+    // INCOMPLETE ARCHIVE SHORTCUT (GitHub #12, spec:
+    // lifecycle/interrupted-work-is-kept-and-resumed): an archive whose last
+    // attempt died with UNCOMMITTED files — a turn cap / timeout / provider
+    // error, whose dirty edits [`execute::preserve_work`] committed under its
+    // "work preserved before cleanup" marker before archiving — is KNOWN to be
+    // incomplete. Re-running the full acceptance gate on it pre-dispatch is
+    // pure waste: the wip was never meant to satisfy the gate yet, so the
+    // gate fails on it and the task then dispatches a fresh agent anyway. Go
+    // STRAIGHT to the seeded continuation instead: the next attempt's
+    // worktree is cut at the archive (execute.rs materializes the seed) and
+    // the acceptance gate judges the attempt's result at its end, like any
+    // other commit. Nothing is burned here — a later, complete archive
+    // (agent's own commits, no preserved-dirty marker) is still considered.
+    // The gate-failure fallback above still wins for gate-rejected work; an
+    // archive from an agent that COMMITTED its work before dying (no marker)
+    // stays gate-reusable (T-AF-REUSE).
     let repo = cfg.repo_dir_for(task, &st.repo_dir);
     let branches = worktree::archived_branches(&repo, &st.branch_prefix);
     let Some(branch) = worktree::newest_archived_branch(&branches, &st.branch_prefix, &task.id)
@@ -349,22 +418,82 @@ pub(crate) fn reuse_before_dispatch(
             "  \u{21ba} {} no archived branch to reuse (searched {}/{}-rejected-<ts>); dispatching agent",
             task.id, st.branch_prefix, task.id
         );
-        return false;
+        return None;
     };
+    if archive_known_incomplete(&repo, &branch) {
+        println!(
+            "  \u{21ba} {} skipped pre-dispatch reuse: the archive is known incomplete (work preserved from uncommitted files) — go straight to the seeded continuation",
+            task.id
+        );
+        return None;
+    }
     // The consideration is keyed on the ARCHIVE BRANCH NAME, not the task:
     // re-judging the SAME archive in a loop is forbidden, but arriving at a
     // NEWER archive (fresh branch name) re-opens the decision for the task.
     if !considered.insert(branch.clone()) {
         // Already judged this exact archive this run: never re-judge it.
-        return false;
+        return None;
     }
-    match reuse_archived_branch(cfg, st, merge_locks, task, &branch, status, gate_verdicts) {
+    Some(branch)
+}
+
+/// A finished pre-dispatch re-validation, as the re-validation thread
+/// reports it to the loop's reap (GitHub #7): WHO was re-validated, WHICH
+/// archive was judged, and WHAT the scope check + gate answered. The loop
+/// thread applies it ([`apply_reuse_verdict`]); the thread itself never
+/// writes run-state.
+pub(crate) struct ReuseDone {
+    pub task_id: String,
+    pub branch: String,
+    pub outcome: ReuseOutcome,
+}
+
+/// Apply a completed pre-dispatch re-validation on the LOOP thread: print
+/// the verdict line (the requirement: the 'reuse' verdict line is still
+/// printed when the gate completes) and make the run-state change the
+/// verdict demands. `Reused` marks the task `Done`/`GatePassed` and persists
+/// the whole map exactly as the old synchronous path did; a gate decline
+/// records its evidence in the READY task's `last_error` BEFORE the task can
+/// be re-dispatched (design D2: the task leaves `running` only through this
+/// function, so the dispatched prompt always reads the verdict); scope and
+/// error declines only log — the dispatch pass re-consideration is already
+/// burned for this archive, so the task falls through to a fresh agent.
+///
+/// Journal reconciliation (the reap pattern) runs before any whole-map save:
+/// attempt threads persist phase boundaries via load-modify-save, and the
+/// loop's in-memory map must not clobber a concurrent attempt's journal
+/// when it saves.
+pub(crate) fn apply_reuse_verdict(
+    done: ReuseDone,
+    status: &mut HashMap<String, TaskStatus>,
+    st: &Settings,
+    store: &Store,
+) {
+    let ReuseDone {
+        task_id,
+        branch,
+        outcome,
+    } = done;
+    // Same reconciliation `reap` performs before its whole-map saves: copy
+    // every entry's freshest persisted journal fields over, so this save
+    // cannot roll back a concurrently-journaled attempt.
+    for (k, persisted) in &store.load() {
+        if let Some(s) = status.get_mut(k) {
+            s.phase = persisted.phase.clone();
+            s.base_branch = persisted.base_branch.clone();
+        }
+    }
+    match outcome {
         ReuseOutcome::Reused => {
             println!(
                 "\u{21ba} {} reused archived branch {} (scope allows it; gate re-run, agent not re-run)",
-                task.id, branch
+                task_id, branch
             );
-            true
+            let s = status.entry(task_id.clone()).or_default();
+            s.state = TaskState::Done;
+            s.last_error = None;
+            s.phase = Some(AttemptPhase::GatePassed);
+            let _ = store.save(status);
         }
         ReuseOutcome::OutOfScope(violations) => {
             // A scope decline keeps naming the offending paths so the
@@ -372,30 +501,27 @@ pub(crate) fn reuse_before_dispatch(
             // branch (the requirement's third scenario).
             println!(
                 "  \u{21ba} {} archived branch {} rejected: out of scope: {}; dispatching agent",
-                task.id,
+                task_id,
                 branch,
                 violations.join(", ")
             );
-            false
         }
         ReuseOutcome::GateFailed { exit_code, tail } => {
             let code = exit_code_s(exit_code);
             // GitHub #6: the decline names the gate's evidence — exit status
             // and bounded tail — at most once per candidate archive (the
-            // caller's `considered` set guarantees that).
+            // `considered` set guarantees that).
             println!(
                 "  \u{21ba} {} archived branch {} rejected: gate failed (exit {}): {}",
-                task.id, branch, code, tail
+                task_id, branch, code, tail
             );
-            record_reuse_decline(st, status, &task.id, &branch, &code, &tail);
-            false
+            record_reuse_decline(st, status, &task_id, &branch, &code, &tail);
         }
         ReuseOutcome::Error(e) => {
             println!(
                 "  \u{21ba} {} archived branch {} not reused: {}; dispatching agent",
-                task.id, branch, e
+                task_id, branch, e
             );
-            false
         }
     }
 }
@@ -484,5 +610,209 @@ mod tests {
             Some("reuse rejected tf/A-rejected-1-7: gate exit 1: FAIL t"),
             "the verdict is persisted before the agent is dispatched"
         );
+    }
+
+    /// A reuse verdict is applied by the LOOP thread (GitHub #7: the gate ran
+    /// on the re-validation thread, but run-state writes stay on the loop):
+    /// `Reused` marks the task `Done`/`GatePassed` and persists it, exactly
+    /// as the old synchronous path did inline.
+    #[test]
+    fn apply_reuse_verdict_marks_a_reused_task_done_and_persists() {
+        let dir = std::env::temp_dir().join(format!("af-reuse-applied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::config::Settings {
+            state_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut status: HashMap<String, TaskStatus> = HashMap::new();
+        status.insert("A".to_string(), TaskStatus::default());
+        let store = Store::new(dir.clone());
+
+        apply_reuse_verdict(
+            ReuseDone {
+                task_id: "A".into(),
+                branch: "tf/A-rejected-1-7".into(),
+                outcome: ReuseOutcome::Reused,
+            },
+            &mut status,
+            &st,
+            &store,
+        );
+
+        assert_eq!(status["A"].state, TaskState::Done, "reused work is done");
+        assert!(status["A"].last_error.is_none());
+        assert_eq!(
+            status["A"].phase,
+            Some(AttemptPhase::GatePassed),
+            "the recovery re-ran the gate, so the phase says so"
+        );
+        let loaded = store.load();
+        assert_eq!(
+            loaded["A"].state,
+            TaskState::Done,
+            "the verdict is persisted when the gate completes"
+        );
+    }
+
+    /// The decline arm of the verdict application: a gate-failed
+    /// re-validation records its evidence in the READY task's `last_error`
+    /// (design D2) and leaves the task re-dispatchable — no state change,
+    /// no attempt spent.
+    #[test]
+    fn apply_reuse_verdict_records_a_gate_decline_in_the_ready_task() {
+        let dir = std::env::temp_dir().join(format!("af-reuse-declined-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::config::Settings {
+            state_dir: dir.clone(),
+            ..Default::default()
+        };
+        let mut status: HashMap<String, TaskStatus> = HashMap::new();
+        status.insert("A".to_string(), TaskStatus::default());
+        let store = Store::new(dir.clone());
+
+        apply_reuse_verdict(
+            ReuseDone {
+                task_id: "A".into(),
+                branch: "tf/A-rejected-1-7".into(),
+                outcome: ReuseOutcome::GateFailed {
+                    exit_code: Some(1),
+                    tail: "FAIL t".into(),
+                },
+            },
+            &mut status,
+            &st,
+            &store,
+        );
+
+        assert_eq!(
+            status["A"].state,
+            TaskState::Ready,
+            "a decline is not a judgment: the task stays dispatchable"
+        );
+        assert_eq!(
+            status["A"].last_error.as_deref(),
+            Some("reuse rejected tf/A-rejected-1-7: gate exit 1: FAIL t")
+        );
+        assert_eq!(status["A"].attempts, 0, "a decline spends no attempt");
+        let loaded = store.load();
+        assert_eq!(
+            loaded["A"].last_error.as_deref(),
+            Some("reuse rejected tf/A-rejected-1-7: gate exit 1: FAIL t"),
+            "the decline is on disk before the task can be re-dispatched"
+        );
+    }
+
+    /// The candidate half is CHEAP and pure bookkeeping: the same archive is
+    /// judged at most once per run, while a task whose last attempt died at
+    /// the gate burns its consideration (the gate-failure fallback) so its
+    /// same-run archive is never re-judged — and a task with no last_error
+    /// keeps today's semantics (a pre-seeded archive is reusable).
+    #[test]
+    fn reuse_candidate_judges_an_archive_once_and_burns_gate_failed_tasks() {
+        let dir = std::env::temp_dir().join(format!("af-reuse-cand-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let st = crate::config::Settings {
+            state_dir: dir.clone(),
+            ..Default::default()
+        };
+        let task = crate::config::Task {
+            id: "A".into(),
+            title: "t".into(),
+            ..Default::default()
+        };
+        let cfg = Config::default();
+        let mut considered: HashSet<String> = HashSet::new();
+        let mut status: HashMap<String, TaskStatus> = HashMap::new();
+        status.insert("A".to_string(), TaskStatus::default());
+
+        // No repo, no branches: no candidate, and nothing is recorded (the
+        // task stays reconsiderable for an archive a later failure creates).
+        assert!(
+            reuse_candidate(&cfg, &st, &task, &status, &mut considered).is_none(),
+            "no archive on disk means no candidate"
+        );
+        assert!(considered.is_empty(), "no judgment was made");
+
+        // A task whose last attempt died at the gate is burned for the run:
+        // the gate-failure fallback applies even when an archive exists.
+        status.get_mut("A").unwrap().last_error =
+            Some("acceptance gate failed (exit 1): boom".into());
+        assert!(
+            reuse_candidate(&cfg, &st, &task, &status, &mut considered).is_none(),
+            "a gate-failed task never re-validates its own same-run archive"
+        );
+        assert!(
+            considered.contains("A"),
+            "the task's same-run consideration is burned"
+        );
+    }
+
+    // GitHub #12: an archive that is KNOWN to be incomplete (turn cap /
+    // timeout with uncommitted files — a native failure that preserved its
+    // wip under `; work kept on branch …`) must be skipped by pre-dispatch
+    // reuse: gating it is pure waste, so the task goes straight to the
+    // seeded continuation. A gate verdict or an infra gate failure is NOT
+    // "known incomplete" and keeps today's semantics.
+    #[test]
+    fn archive_known_incomplete_only_for_preserved_uncommitted_work() {
+        // A scratch repo with two archived branches: one whose tip includes
+        // af's "work preserved before cleanup" marker (an attempt died with
+        // UNCOMMITTED files), and one with only the agent's own commits.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("af-reuse-inc-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("repo")).unwrap();
+        let repo = dir.join("repo");
+        let g = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .expect("git runs");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        g(&["init", "-b", "main"]);
+        g(&["config", "user.name", "af test"]);
+        g(&["config", "user.email", "af@test"]);
+        std::fs::write(repo.join("f.txt"), "x\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-m", "init"]);
+        // Agent commits its own work first, then dies at the turn cap — the
+        // tree is CLEAN, so preserve_work commits nothing. Not incomplete.
+        g(&["checkout", "-b", "tf/C"]);
+        std::fs::write(repo.join("full.txt"), "done\n").unwrap();
+        g(&["add", "."]);
+        g(&["commit", "-m", "agent work"]);
+        g(&["checkout", "main"]);
+        // An attempt that died with UNCOMMITTED files: the preserved-dirty
+        // marker is in the branch's history. Incomplete.
+        g(&["checkout", "-b", "tf/I"]);
+        std::fs::write(repo.join("dirty.txt"), "wip\n").unwrap();
+        g(&["add", "."]);
+        g(&[
+            "commit",
+            "-m",
+            "af: A attempt 1 — work preserved before cleanup",
+        ]);
+        g(&["checkout", "main"]);
+
+        assert!(
+            !archive_known_incomplete(&repo, "tf/C"),
+            "the agent's own committed work is NOT known incomplete — T-AF-REUSE gate-verifies it"
+        );
+        assert!(
+            archive_known_incomplete(&repo, "tf/I"),
+            "preserved UNCOMMITTED files ARE known incomplete — go to the seeded continuation"
+        );
+        // Foreign/missing branch → nothing known (fail closed on reusing).
+        assert!(!archive_known_incomplete(&repo, "no-such-branch"));
     }
 }

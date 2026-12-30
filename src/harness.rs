@@ -84,6 +84,12 @@ pub struct Output {
     /// round-trip's `usage` accumulates into both).
     pub prompt_tokens: Option<u64>,
     pub completion_tokens: Option<u64>,
+    /// Provider-reported cost, accumulated in MICRO-USD across round-trips.
+    /// Accepted from either provider shape: litellm's root-level `cost`
+    /// (USD float) or OpenAI-style `usage.cost.total`. `None` when the
+    /// provider reports no cost anywhere — a missing or `0` value is "not
+    /// tracked", never "free" (same rule as the transcript parser).
+    pub cost_micros: Option<u64>,
     pub turns: u32,
     pub stop: Stop,
     /// Machine-readable failure reason for the receipt (`harness: …`).
@@ -493,7 +499,7 @@ fn project_store_dir() -> PathBuf {
 /// Campaign project name for memory entries: `AF_MEMORY_PROJECT` when the
 /// operator names one, else the repo dir's basename. The override matters
 /// because a checkout's directory name is not the project: `server-leptos-port`
-/// is a worktree of a different project, and memory filed under the
+/// is a worktree of the `world-office` project, and memory filed under the
 /// basename is invisible to every session (and director) that knows the
 /// project by its name. Both the workers' `memory_store` and the director's
 /// snippet lookup go through here, so they always agree.
@@ -519,7 +525,7 @@ pub(crate) fn project_name(st: &Settings) -> String {
 /// provider's limit; bounds a model that would otherwise ramble.
 const MAX_OUTPUT_TOKENS: u32 = 32_768;
 
-/// Provider-blip retry policy (a long-running campaign: three attempts died on
+/// Provider-blip retry policy (onlyoffice-hunt-r1/r2: three attempts died on
 /// one 502 blinker each). Transient = transport-level or 5xx/429; everything
 /// else (4xx auth/bad-request, parse errors) stays fatal — the old behaviour.
 const PROVIDER_RETRY_BASE: u64 = 5;
@@ -554,7 +560,7 @@ Run the task's acceptance command with bash before you finish; the result is \
 merged only if the acceptance command passes. Finish with a short summary.";
 
 /// What the knowledge tools are FOR. A model handed extra function schemas it was
-/// never told about ignores them (a long-running campaign: 66 turns, zero graph calls) — the
+/// never told about ignores them (wo-finish: 66 turns, zero graph calls) — the
 /// base prompt names bash/write/edit and nothing else, so the memory and MCP
 /// tools were orphans. One sentence, present only when the tools are.
 const KNOWLEDGE_TOOLS_PROMPT: &str = " You also have memory_search and memory_store \
@@ -576,7 +582,7 @@ fn chat_once(
     url: &str,
     key: Option<&str>,
     body: &Value,
-) -> Result<Value, String> {
+) -> Result<(Value, Option<u64>), String> {
     let mut req = agent.post(url).header("Content-Type", "application/json");
     if let Some(k) = key {
         req = req.header("Authorization", &format!("Bearer {k}"));
@@ -588,6 +594,14 @@ fn chat_once(
             // response here and the body head is read ourselves (contract:
             // non-2xx -> error carrying status + body head).
             let code = resp.status().as_u16();
+            // litellm reports the measured cost in this response header
+            // (1.82.x: the body carries no cost at all). Strictly-positive
+            // only, like every measured-cost source.
+            let header_cost = resp
+                .headers()
+                .get("x-litellm-response-cost")
+                .and_then(|v| v.to_str().ok())
+                .and_then(header_cost_micros);
             // Cap guards against hostile/runaway bodies; an oversized response
             // exceeds any legitimate chat reply and fails JSON parse with its
             // head in the error.
@@ -603,8 +617,10 @@ fn chat_once(
                     truncate_chars(&text, 512)
                 ));
             }
-            serde_json::from_str(&text)
-                .map_err(|e| format!("provider json: {e} (head: {})", truncate_chars(&text, 512)))
+            let json = serde_json::from_str(&text).map_err(|e| {
+                format!("provider json: {e} (head: {})", truncate_chars(&text, 512))
+            })?;
+            Ok((json, header_cost))
         }
         Err(ureq::Error::StatusCode(code)) => Err(format!("provider http {code}")),
         Err(e) => Err(format!("provider transport: {e}")),
@@ -612,6 +628,30 @@ fn chat_once(
 }
 
 /// Extract (assistant-message, tool_calls) from a chat response.
+/// One response's provider-reported cost, in MICRO-USD. Both provider
+/// shapes: litellm's root-level `cost` (USD float — what that gateway emits
+/// when cost tracking is on) or OpenAI-style `usage.cost.total`. Strictly
+/// positive and finite only: a reported `0` is "not tracked", never
+/// "free", and a missing/malformed value is no measurement at all
+/// (mirrors transcript::cost_micros_from).
+fn round_cost_micros(resp: &Value) -> Option<u64> {
+    let usd = resp
+        .get("cost")
+        .or_else(|| resp.pointer("/usage/cost/total"))?
+        .as_f64()?;
+    let micros = (usd * 1_000_000.0).round();
+    (micros.is_finite() && micros > 0.0).then_some(micros as u64)
+}
+
+/// The `x-litellm-response-cost` header value (USD, may be scientific
+/// notation like `2.764e-05`) to MICRO-USD. Strictly positive and finite
+/// only — `0` is "not tracked/free-tier", never a measurement.
+fn header_cost_micros(v: &str) -> Option<u64> {
+    let usd: f64 = v.trim().parse().ok()?;
+    let micros = (usd * 1_000_000.0).round();
+    (micros.is_finite() && micros > 0.0).then_some(micros as u64)
+}
+
 fn parse_message(resp: &Value) -> Result<(Value, Vec<Value>), String> {
     let msg = resp
         .pointer("/choices/0/message")
@@ -697,7 +737,7 @@ pub fn run(
         .as_ref()
         .and_then(|k| std::env::var(k).ok())
         .filter(|v| !v.is_empty());
-    // Preflight (2026-12-05): a declared api_key_env that is unset in
+    // Preflight (kb-r19, 2026-12-05): a declared api_key_env that is unset in
     // the orchestrator environment used to surface as an opaque provider 401
     // HTML page and burned whole attempts. Fail the attempt IMMEDIATELY with
     // an infra-classified reason ("API key" matches classify_failure's
@@ -709,6 +749,7 @@ pub fn run(
                 total_tokens: 0,
                 prompt_tokens: None,
                 completion_tokens: None,
+                cost_micros: None,
                 turns: 0,
                 stop: Stop::ProviderError,
                 error: Some(format!(
@@ -729,6 +770,7 @@ pub fn run(
     ];
     let (mut total_tokens, mut turns) = (0u64, 0u32);
     let (mut prompt_tokens, mut completion_tokens) = (None::<u64>, None::<u64>);
+    let mut cost_micros: Option<u64> = None;
     let mut final_text = String::new();
 
     let (env_pairs, env_allow) = crate::execute::agent_env(worker, &|k| std::env::var(k).ok());
@@ -795,13 +837,13 @@ pub fn run(
             // ContextWindowExceededError). 32k bounds runaway outputs, too.
             "max_tokens": MAX_OUTPUT_TOKENS,
         });
-        // Provider blips are retried IN-ATTEMPT (long-running campaign lesson:
+        // Provider blips are retried IN-ATTEMPT (onlyoffice-hunt-r1/r2 lesson:
         // a 502/refused blinker burned the whole attempt budget on a task that
         // was otherwise fine). Transient = transport-level or 5xx/429; a 4xx
         // (bad request/auth) is fatal and keeps the old fast-fail behaviour.
         // Deadline is the outer bound: never sleep past the agent timeout.
-        let resp = match chat_once(&agent, &url, key.as_deref(), &body) {
-            Ok(r) => r,
+        let (resp, header_cost) = match chat_once(&agent, &url, key.as_deref(), &body) {
+            Ok((r, hc)) => (r, hc),
             Err(e) => {
                 if !is_transient(&e) {
                     log(&format!("harness: {e}"));
@@ -809,7 +851,7 @@ pub fn run(
                 }
                 let mut delay = PROVIDER_RETRY_BASE;
                 let mut attempt = 0u32;
-                let mut got: Option<Value> = None;
+                let mut got: Option<(Value, Option<u64>)> = None;
                 loop {
                     attempt += 1;
                     let slept = delay.min(left.as_secs().saturating_sub(1));
@@ -826,8 +868,8 @@ pub fn run(
                         "harness: transient {e} — retry {attempt} in {slept}s"
                     ));
                     match chat_once(&agent2, &url, key.as_deref(), &body) {
-                        Ok(r) => {
-                            got = Some(r);
+                        Ok((r, hc)) => {
+                            got = Some((r, hc));
                             break;
                         }
                         Err(e2) => {
@@ -840,7 +882,7 @@ pub fn run(
                     }
                 }
                 match got {
-                    Some(r) => r,
+                    Some((r, hc)) => (r, hc),
                     None => {
                         break (
                             Stop::ProviderError,
@@ -869,6 +911,16 @@ pub fn run(
             .and_then(|t| t.as_u64())
         {
             completion_tokens = Some(completion_tokens.map_or(c, |acc: u64| acc.saturating_add(c)));
+        }
+        // Cost accumulation (dogfood-r1 ledger defect: the builtin path never
+        // extracted cost, so `cost_micros` was None in every receipt and the
+        // ledger ran estimate-only). Both provider shapes: litellm's
+        // root-level `cost` (USD float, what that gateway emits when cost
+        // tracking is on) or OpenAI-style `usage.cost.total`. Strictly
+        // positive and finite only — a reported 0 is "not tracked", never
+        // "free" (mirrors transcript::cost_micros_from).
+        if let Some(m) = header_cost.or_else(|| round_cost_micros(&resp)) {
+            cost_micros = Some(cost_micros.map_or(m, |acc| acc.saturating_add(m)));
         }
         let (msg, calls) = match parse_message(&resp) {
             Ok(m) => m,
@@ -933,6 +985,7 @@ pub fn run(
         total_tokens,
         prompt_tokens,
         completion_tokens,
+        cost_micros,
         turns,
         stop,
         error,
@@ -966,7 +1019,7 @@ pub fn complete_once(
         .as_ref()
         .and_then(|k| std::env::var(k).ok())
         .filter(|v| !v.is_empty());
-    // Preflight (2026-12-05): a declared api_key_env that is unset in
+    // Preflight (kb-r19, 2026-12-05): a declared api_key_env that is unset in
     // the orchestrator environment used to surface as an opaque provider 401
     // HTML page and burned whole attempts. Fail the attempt IMMEDIATELY with
     // an infra-classified reason ("API key" matches classify_failure's
@@ -978,6 +1031,7 @@ pub fn complete_once(
                 total_tokens: 0,
                 prompt_tokens: None,
                 completion_tokens: None,
+                cost_micros: None,
                 turns: 0,
                 stop: Stop::ProviderError,
                 error: Some(format!(
@@ -1002,7 +1056,7 @@ pub fn complete_once(
     });
     log("harness: director consultation (single turn, no tools)");
     let resp = match chat_once(&agent, &url, key.as_deref(), &body) {
-        Ok(r) => r,
+        Ok((r, _hc)) => r,
         Err(e) => {
             log(&format!("harness: {e}"));
             return Output {
@@ -1010,6 +1064,7 @@ pub fn complete_once(
                 total_tokens: 0,
                 prompt_tokens: None,
                 completion_tokens: None,
+                cost_micros: None,
                 turns: 1,
                 stop: Stop::ProviderError,
                 error: Some(format!("harness: {e}")),
@@ -1034,6 +1089,7 @@ pub fn complete_once(
                 total_tokens,
                 prompt_tokens,
                 completion_tokens,
+                cost_micros: None,
                 turns: 1,
                 stop: Stop::ProviderError,
                 error: Some(format!("harness: {e}")),
@@ -1059,6 +1115,7 @@ pub fn complete_once(
             total_tokens,
             prompt_tokens,
             completion_tokens,
+            cost_micros: None,
             turns: 1,
             stop: Stop::ProviderError,
             error: Some(format!("harness: {reason}")),
@@ -1072,6 +1129,7 @@ pub fn complete_once(
         total_tokens,
         prompt_tokens,
         completion_tokens,
+        cost_micros: None,
         turns: 1,
         stop: Stop::Normal,
         error: None,
@@ -1081,9 +1139,44 @@ pub fn complete_once(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Deref;
+
+    /// RAII guard for a scratch directory under std::env::temp_dir()
+    /// (agentflow#10): the directory is removed when the guard drops — on
+    /// success OR panic — so test runs never leak `af-*` scratch dirs.
+    pub struct TmpDirGuard {
+        path: PathBuf,
+    }
+
+    impl TmpDirGuard {
+        fn new(path: PathBuf) -> Self {
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TmpDirGuard { path }
+        }
+    }
+
+    impl Deref for TmpDirGuard {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TmpDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     /// Without the sentence the memory/MCP tools are orphans: the base prompt names
-    /// bash/write/edit and a model never discovers the rest (long-running campaign, attempt 2).
+    /// bash/write/edit and a model never discovers the rest (wo-finish, attempt 2).
     #[test]
     fn system_prompt_names_the_knowledge_tools_only_when_they_are_present() {
         let plain = system_prompt(false);
@@ -1093,9 +1186,58 @@ mod tests {
         assert!(aware.contains("memory_store") && aware.contains("BEFORE you plan"));
     }
 
+    // spec: cost/measured-cost-outranks-declared (dogfood-r1 ledger defect:
+    // cost_micros was None in every builtin-harness receipt because this
+    // path never extracted cost — the ledger silently ran estimate-only).
+    #[test]
+    fn round_cost_micros_accepts_both_provider_shapes_and_rejects_nonmeasurements() {
+        let usd = |v: serde_json::Value| serde_json::json!({ "cost": v });
+        let usage_cost = |v: serde_json::Value| serde_json::json!({ "usage": { "total_tokens": 30, "cost": { "total": v } } });
+        // litellm root shape (what a litellm gateway emits when cost tracking
+        // is on) and OpenAI-style usage.cost.total both count.
+        assert_eq!(
+            round_cost_micros(&usd(serde_json::json!(0.000123))),
+            Some(123)
+        );
+        assert_eq!(
+            round_cost_micros(&usage_cost(serde_json::json!(1.5))),
+            Some(1_500_000)
+        );
+        // A reported 0 is "not tracked", never "free" — no measurement.
+        assert_eq!(round_cost_micros(&usd(serde_json::json!(0))), None);
+        assert_eq!(round_cost_micros(&usage_cost(serde_json::json!(0))), None);
+        // Negative, string, null, missing — none is a measurement.
+        assert_eq!(round_cost_micros(&usd(serde_json::json!(-0.5))), None);
+        assert_eq!(round_cost_micros(&usd(serde_json::json!("0.1"))), None);
+        assert_eq!(round_cost_micros(&usd(serde_json::Value::Null)), None);
+        assert_eq!(round_cost_micros(&serde_json::json!({})), None);
+        // Sub-micro costs round to 0 and are then not a measurement (never
+        // a fake 1 µUSD floor).
+        assert_eq!(round_cost_micros(&usd(serde_json::json!(0.0000001))), None);
+    }
+
+    // spec: cost/measured-cost-outranks-declared — litellm 1.82.x reports
+    // the measured cost ONLY in the `x-litellm-response-cost` header (the
+    // body carries no cost at all); measured live against a litellm 1.82.x
+    // (groq 200: `x-litellm-response-cost: 2.764e-05`).
+    #[test]
+    fn header_cost_micros_parses_litellm_scientific_notation_and_rejects_zero() {
+        // Live-observed values.
+        assert_eq!(header_cost_micros("2.764e-05"), Some(28));
+        assert_eq!(header_cost_micros("0.0000123"), Some(12));
+        assert_eq!(header_cost_micros(" 1.5 "), Some(1_500_000));
+        // Free-tier / not-tracked values are not measurements.
+        assert_eq!(header_cost_micros("0"), None);
+        assert_eq!(header_cost_micros("0.0"), None);
+        assert_eq!(header_cost_micros("-1e-05"), None);
+        assert_eq!(header_cost_micros("abc"), None);
+        assert_eq!(header_cost_micros(""), None);
+        assert_eq!(header_cost_micros("nan"), None);
+    }
+
     /// A checkout's directory name is not the project: without the override,
-    /// `server-leptos-port` files its memory where no session (nor a director
-    /// filtering on the project) will ever look.
+    /// `server-leptos-port` files its memory where no `world-office` session
+    /// (nor a director filtering on the project) will ever look.
     #[test]
     fn project_name_honours_the_named_project_over_the_dirname() {
         let st = Settings {
@@ -1103,14 +1245,14 @@ mod tests {
             ..Settings::from_env()
         };
         assert_eq!(project_name(&st), "server-leptos-port");
-        std::env::set_var("AF_MEMORY_PROJECT", " acme-project ");
-        assert_eq!(project_name(&st), "acme-project");
+        std::env::set_var("AF_MEMORY_PROJECT", " world-office ");
+        assert_eq!(project_name(&st), "world-office");
         std::env::set_var("AF_MEMORY_PROJECT", "   ");
         assert_eq!(project_name(&st), "server-leptos-port");
         std::env::remove_var("AF_MEMORY_PROJECT");
     }
 
-    fn wt() -> PathBuf {
+    fn wt() -> TmpDirGuard {
         // Parallel tests share one process, hence one pid: without a unique
         // suffix they clobber each other's temp dir (remove_dir_all in one
         // test deletes f.txt another test is mid-write).
@@ -1121,9 +1263,7 @@ mod tests {
             std::process::id(),
             N.fetch_add(1, Ordering::Relaxed)
         ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        TmpDirGuard::new(d)
     }
 
     #[test]

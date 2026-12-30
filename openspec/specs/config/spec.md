@@ -523,7 +523,7 @@ THEN up to two attempts run concurrently on that worker.
 
 #### Scenario: the fleet defaults encode the campaign concurrency lessons
 
-GIVEN the default fleet (`write_workers()` in the fleet generation script
+GIVEN the wo-loop default fleet (`scripts/wo-loop/wo-loop.sh`
 `write_workers()`)
 THEN `tud/mistral-medium-3.5-128b` has `max_in_flight: 2` (strongest verified
 tool-caller), `tud/glm-5.2-awq` has `max_in_flight: 1` (serialized — its
@@ -640,3 +640,23 @@ THEN loading fails with an error naming the worker and the remedies (`params_b`,
 GIVEN a workers.json without `require_cost_basis` (or with it `false`) and an enabled worker declaring neither cost-basis field
 WHEN the file is loaded
 THEN loading succeeds with exactly the legacy "no cost basis" warning — byte-for-byte today's behaviour.
+
+### Requirement: A task may override the agent timeout
+
+A task SHALL be able to declare `agent_timeout_s`, resolved as
+env `AF_AGENT_TIMEOUT_S` > task > `defaults.agent_timeout_s` > 3600.
+
+#### Scenario: per-task timeout wins over defaults
+
+- **WHEN** a task declares `agent_timeout_s: 5400` and defaults declare 3600
+- **THEN** the attempt's agent timeout is 5400
+
+#### Scenario: env still wins
+
+- **WHEN** `AF_AGENT_TIMEOUT_S` is set and a task declares `agent_timeout_s`
+- **THEN** the environment value is used (env > task > defaults > 3600)
+
+#### Scenario: invalid task timeout is a load error
+
+- **WHEN** a task declares `agent_timeout_s: 0` (or a non-u64 value)
+- **THEN** config loading fails with an error naming the task

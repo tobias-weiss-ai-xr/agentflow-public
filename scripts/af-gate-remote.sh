@@ -112,7 +112,16 @@ ssh -o BatchMode=yes "$host" "
 
 # A disk-backed TMPDIR for the build itself: the compile's scratch (rustc's
 # incremental dirs, llvm-cov's profraw merge) then lives on the host's disk
-# instead of the /tmp tmpfs whose inodes test scratch exhausts.
+# instead of the /tmp tmpfs whose inodes test scratch exhausts. The directory
+# is cleaned before each run to prevent stale build artefacts from affecting
+# the gate (agentflow#10).
+#
+# BASE MUST BE ABSOLUTE in the exports below: a relative TMPDIR ("builds/…")
+# leaks into std::env::temp_dir(), and tests that scratch under temp_dir()
+# then hand relative XDG_STATE_HOME paths to code that rightly rejects
+# non-absolute XDG values (campaign::state_home) — the XDG unit tests flip
+# to the .af-state fallback and the gate fails on files the attempt never
+# touched. The host resolves its own absolute base once, below.
 git push -q --force "$host:$base/af-gate-$id.git" HEAD:refs/heads/main
 exec ssh -o BatchMode=yes "$host" \
-    "mkdir -p \"$base/af-gate-tmp-$id\"; export PATH=\"$cargo_bin:\$PATH\" TMPDIR=\"$base/af-gate-tmp-$id\" CARGO_TARGET_DIR=\"$base/af-gate-target\" CARGO_LLVM_COV_TARGET_DIR=\"$base/af-gate-cov-$id\"; cd \"$base/af-gate-$id\" && git fetch -q origin && git reset -q --hard origin/main && git clean -fdq && $body"
+    "base=\"$base\"; case \"$base\" in /*) ;; *) base=\$HOME/\"$base\" ;; esac; rm -rf \"\$base/af-gate-tmp-$id\" && mkdir -p \"\$base/af-gate-tmp-$id\"; export PATH=\"$cargo_bin:\$PATH\" TMPDIR=\"\$base/af-gate-tmp-$id\" CARGO_TARGET_DIR=\"\$base/af-gate-target-$id\" CARGO_LLVM_COV_TARGET_DIR=\"\$base/af-gate-cov-$id\"; cd \"\$base/af-gate-$id\" && git fetch -q origin && git reset -q --hard origin/main && git clean -fdq && $body"

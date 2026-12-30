@@ -82,9 +82,14 @@ pub fn create_from(
     if !is_repo(repo) {
         return Err(format!("{} is not a git repository", repo.display()));
     }
-    std::fs::create_dir_all(wt_root).map_err(|e| e.to_string())?;
     let branch = format!("{prefix}/{id}");
     let path = wt_root.join(id);
+    // Operator-supplied AF_STATE_DIR bytes are not guaranteed UTF-8; refuse
+    // with a named error instead of panicking at `to_str().unwrap()`.
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("worktree path is not valid UTF-8: {}", path.display()))?;
+    std::fs::create_dir_all(wt_root).map_err(|e| e.to_string())?;
     if path.exists() {
         // Stale worktree from a dead run: clear it before adding.
         let _ = std::fs::remove_dir_all(&path);
@@ -96,17 +101,7 @@ pub fn create_from(
     let _ = git(repo, &["worktree", "prune"]);
     let _ = git(repo, &["branch", "-D", &branch]);
     let start = start.unwrap_or("HEAD");
-    let out = git(
-        repo,
-        &[
-            "worktree",
-            "add",
-            "-b",
-            &branch,
-            path.to_str().unwrap(),
-            start,
-        ],
-    );
+    let out = git(repo, &["worktree", "add", "-b", &branch, path_str, start]);
     if !out.passed() {
         return Err(format!(
             "worktree add failed ({:?}): branch {branch} from {start} in {}: {}",
@@ -120,10 +115,11 @@ pub fn create_from(
 
 /// Best-effort removal: worktree + branch. Never fails the caller.
 pub fn remove(repo: &Path, wt: &Worktree) {
-    let _ = git(
-        repo,
-        &["worktree", "remove", "--force", wt.path.to_str().unwrap()],
-    );
+    // A non-UTF8 worktree path (operator-supplied state dir) must degrade to
+    // skipping the git call, not panicking the orchestrator thread.
+    if let Some(p) = wt.path.to_str() {
+        let _ = git(repo, &["worktree", "remove", "--force", p]);
+    }
     let _ = git(repo, &["branch", "-D", &wt.branch]);
 }
 
@@ -133,10 +129,10 @@ pub fn remove(repo: &Path, wt: &Worktree) {
 /// retry re-attaches to the branch via [`attach`] and never re-pays the
 /// agent. Best-effort, never fails the caller.
 pub fn remove_worktree_only(repo: &Path, wt: &Worktree) {
-    let _ = git(
-        repo,
-        &["worktree", "remove", "--force", wt.path.to_str().unwrap()],
-    );
+    // Non-UTF8 path: skip the git call instead of panicking (see [`remove`]).
+    if let Some(p) = wt.path.to_str() {
+        let _ = git(repo, &["worktree", "remove", "--force", p]);
+    }
 }
 
 /// Keep a COPY of `branch`'s tip under a fresh, discoverable name so the work
@@ -160,6 +156,12 @@ pub fn archive_branch(repo: &Path, branch: &str, attempt: Option<u32>, now: u64)
     };
     let mut name = base.clone();
     let mut n: u64 = 1;
+    // The collision walk is BOUNDED: a real collision resolves within a step
+    // or two, and a git that persistently cannot create the copy (a corrupt
+    // ref that still resolves so every `git branch <new> <branch>` fails, an
+    // unwritable refs dir, …) must degrade to the documented `None` instead
+    // of spinning on a fresh git subprocess per candidate name forever.
+    const MAX_COLLISIONS: u64 = 100;
     loop {
         // A COPY (`git branch <new> <branch>`), never a rename — the
         // original branch is left untouched so the existing cleanup and the
@@ -168,6 +170,9 @@ pub fn archive_branch(repo: &Path, branch: &str, attempt: Option<u32>, now: u64)
         // collision falls through to `None`.
         if !branch_exists(repo, &name) && git(repo, &["branch", &name, branch]).passed() {
             return Some(name);
+        }
+        if n > MAX_COLLISIONS {
+            return None;
         }
         name = format!("{base}-{n}");
         n += 1;
@@ -456,18 +461,20 @@ pub fn attach_existing(
         return Err(format!("{} is not a git repository", repo.display()));
     }
     let path = wt_root.join(id);
+    // Non-UTF8 bytes in the operator-supplied state dir: named Err, not a
+    // panic (same contract as [`create_from`]).
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| format!("worktree path is not valid UTF-8: {}", path.display()))?;
     if path.exists() {
-        let _ = git(
-            repo,
-            &["worktree", "remove", "--force", path.to_str().unwrap()],
-        );
+        let _ = git(repo, &["worktree", "remove", "--force", path_str]);
         let _ = std::fs::remove_dir_all(&path);
     }
     std::fs::create_dir_all(wt_root).map_err(|e| e.to_string())?;
     // Prune stale registrations (same reason as `create`) so the branch is
     // free to check out in the new worktree.
     let _ = git(repo, &["worktree", "prune"]);
-    let out = git(repo, &["worktree", "add", path.to_str().unwrap(), branch]);
+    let out = git(repo, &["worktree", "add", path_str, branch]);
     if !out.passed() {
         return Err(format!(
             "worktree attach failed ({:?}): {}",
@@ -491,7 +498,7 @@ pub fn attach_existing(
 /// Pre-flight: a dirty merge target is refused BEFORE `git merge` runs — the
 /// operator's working tree is never touched (nothing to stash, nothing to
 /// abort) and the attempt is preserved for recovery once the tree is clean.
-/// Dirty-merge-target lesson (2026-11-24): 6 gate-passing 30-minute runs were
+/// World-Office lesson (2026-11-24): 6 gate-passing 30-minute runs were
 /// lost to `Your local changes would be overwritten by merge`.
 ///
 /// Returns the id of the merge commit it created (`Ok(commit)`), read while
@@ -515,7 +522,7 @@ pub fn merge(repo: &Path, branch: &str, locks: &MergeLocks, msg: &str) -> Result
 /// Pre-flight: a dirty merge target is refused BEFORE `git merge` runs — the
 /// operator's working tree is never touched (nothing to stash, nothing to
 /// abort) and the attempt is preserved for recovery once the tree is clean.
-/// Dirty-merge-target lesson (2026-11-24): 6 gate-passing 30-minute runs were
+/// World-Office lesson (2026-11-24): 6 gate-passing 30-minute runs were
 /// lost to `Your local changes would be overwritten by merge`.
 ///
 /// Returns the id of the merge commit it created (`Ok(commit)`), read while
@@ -542,7 +549,7 @@ pub fn merge_onto(
             "merge target is dirty ({p}); commit or stash before af merges"
         ));
     }
-    // Parked-checkout lesson (2026-12-11, a multi-repo campaign): the merge target is
+    // World-Office lesson (2026-12-11, wo-odt-fidelity/O-REMEASURE): the merge target is
     // "whatever the main checkout happens to be on", and a worker can move it. When the
     // checkout sat on the TASK branch, the merge succeeded, the post-merge ancestry check
     // (`merge-base --is-ancestor <branch> HEAD`, with HEAD == <branch>) passed TAUTOLOGICALLY,
@@ -552,8 +559,8 @@ pub fn merge_onto(
     if let Ok(head) = current_branch(repo) {
         if head == branch {
             return Err(format!(
-                "merge target is the task branch itself ({branch}); the main checkout of {} is \"
-                 not on the campaign base — check it out onto the base and re-run (a merge \"
+                "merge target is the task branch itself ({branch}); the main checkout of {} is \
+                 not on the campaign base — check it out onto the base and re-run (a merge \
                  would land on {branch} and leave the base behind)",
                 repo.display()
             ));
@@ -761,10 +768,11 @@ pub fn heal(
             // the stale worktree is exactly the "af was killed mid-attempt"
             // case, where the agent may have committed real work.
             archive_stale_branch(repo, &branch);
-            let _ = git(
-                repo,
-                &["worktree", "remove", "--force", e.path().to_str().unwrap()],
-            );
+            // Non-UTF8 entry name: skip the git call instead of panicking —
+            // heal is best-effort and never fails (or crashes) the caller.
+            if let Some(p) = e.path().to_str() {
+                let _ = git(repo, &["worktree", "remove", "--force", p]);
+            }
             let _ = git(repo, &["branch", "-D", &branch]);
         }
     }
@@ -789,6 +797,82 @@ fn archive_stale_branch(repo: &Path, branch: &str) {
 /// Best-effort removal of every worktree dir under `wt_root` at startup.
 pub fn clean_all(wt_root: &Path) {
     let _ = std::fs::remove_dir_all(wt_root);
+}
+
+/// Best-effort removal of a SINGLE branch (`git branch -D`): the post-merge
+/// attempt teardown (spec: lifecycle/attempt-branch-deleted-after-merge).
+/// Mirrors [`archive_branch`]'s error tolerance — a git error NEVER fails the
+/// caller: the merge commit already lives on the base branch and the receipt
+/// records its id, so the attempt branch carries no unique provenance. A
+/// missing branch is not an error (the cleanup path may have removed it);
+/// returns true when the ref is gone afterwards.
+pub fn drop_branch(repo: &Path, branch: &str) -> bool {
+    let _ = git(repo, &["branch", "-D", branch]);
+    !branch_exists(repo, branch)
+}
+
+/// `af clean --all` teardown of FINISHED campaigns' attempt branches: every
+/// `refs/heads/<prefix>/<id>` whose id is listed in `finished_ids` (recorded
+/// in a finished campaign's state) and NOT in `keep` (still Running in ANY
+/// live campaign — QR#1) is deleted best-effort (`git branch -D`), never
+/// failing the caller. Archived `-rejected-*` refs are [`clean_rejected`]'s
+/// job and are skipped here. With `dry_run`, only LISTS. Returns the branch
+/// names (sorted, de-duplicated across repos).
+pub fn clean_finished_attempt_branches(
+    repos: &[(String, PathBuf)],
+    branch_prefix: &str,
+    finished_ids: &[String],
+    keep: &[String],
+    dry_run: bool,
+) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    let head = format!("{branch_prefix}/");
+    for (_, repo) in repos {
+        let out = git(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname:short)",
+                &format!("refs/heads/{branch_prefix}/"),
+            ],
+        );
+        if !out.passed() {
+            continue;
+        }
+        for line in out.stdout.lines() {
+            let name = line.trim();
+            if name.is_empty() || names.iter().any(|n| n == name) {
+                continue;
+            }
+            // Archived rejected refs belong to clean_rejected, not here.
+            if archived_task_id(name, branch_prefix).is_some() {
+                continue;
+            }
+            let Some(id) = name.strip_prefix(head.as_str()) else {
+                continue;
+            };
+            if id.is_empty() || !finished_ids.iter().any(|f| f == id) {
+                continue;
+            }
+            // QR#1: a task Running in ANY campaign state dir is kept — even
+            // if a finished campaign happened to reuse the same id.
+            if keep.iter().any(|k| k == id) {
+                continue;
+            }
+            names.push(name.to_string());
+        }
+    }
+    names.sort();
+    if dry_run {
+        return names;
+    }
+    for name in &names {
+        // Only one repo owns the ref; the others fail harmlessly.
+        for (_, repo) in repos {
+            let _ = git(repo, &["branch", "-D", name]);
+        }
+    }
+    names
 }
 
 /// Task ids with a worktree dir under `wt_root`, excluding `keep` (tasks still
@@ -1310,7 +1394,7 @@ mod tests {
     }
 
     // spec: worktree/merge-serialization#dirty-merge-target-never-loses-the-attempt
-    // Dirty-merge-target lesson (2026-11-24): `git merge` into a dirty checkout
+    // World-Office lesson (2026-11-24): `git merge` into a dirty checkout
     // fails with "local changes would be overwritten" and cost 6 successful
     // runs. The guard must refuse BEFORE merging and leave the tree alone.
     #[test]
@@ -1423,7 +1507,7 @@ mod tests {
     }
 
     // spec: worktree/merge-serialization#a-checkout-on-another-branch-never-receives-the-merge
-    // Parked-checkout lesson (2026-12-11, a multi-repo campaign): a worker left the
+    // World-Office lesson (2026-12-11, wo-odt-fidelity/O-REMEASURE): a worker left the
     // repo's main checkout parked on `tf/<task>`. af merged into "the current checkout
     // branch" — i.e. into the task branch itself — the post-merge HEAD ancestry check
     // passed tautologically, and the campaign's real base never moved. `git push origin
@@ -1619,6 +1703,56 @@ mod tests {
     }
 
     #[test]
+    fn drop_branch_deletes_and_tolerates_a_missing_ref() {
+        let repo = scratch_repo();
+        git_cmd(&repo, &["branch", "tf/x"]);
+        assert!(branch_exists(&repo, "tf/x"));
+        // spec: lifecycle/attempt-branch-deleted-after-merge
+        assert!(drop_branch(&repo, "tf/x"), "branch deleted");
+        assert!(!branch_exists(&repo, "tf/x"));
+        // A missing branch is not an error — the post-merge delete is a
+        // backstop over cleanup that may have removed it already; the ref
+        // is "gone" either way and the caller is never failed.
+        assert!(drop_branch(&repo, "tf/missing"));
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
+    fn clean_finished_attempt_branches_targets_only_finished_ids() {
+        let repo = scratch_repo();
+        for b in ["tf/A", "tf/B", "tf/B-rejected-1-1700000000", "other/C"] {
+            git_cmd(&repo, &["branch", b]);
+        }
+        let repos = vec![("(default)".to_string(), repo.clone())];
+        let finished = vec!["B".to_string()];
+        let keep = vec!["A".to_string()];
+        // Dry run LISTS only the finished campaign's attempt branch: the
+        // rejected archive is clean_rejected's job, a running task's branch
+        // is QR#1, a foreign prefix is not ours. Nothing is touched.
+        let names = clean_finished_attempt_branches(&repos, "tf", &finished, &keep, true);
+        assert_eq!(names, vec!["tf/B".to_string()]);
+        assert!(branch_exists(&repo, "tf/B"), "dry run deletes nothing");
+        // A finished id that is ALSO running somewhere (A) is filtered out
+        // by keep (QR#1); the other finished id still names.
+        assert_eq!(
+            clean_finished_attempt_branches(&repos, "tf", &["A".into(), "B".into()], &keep, true),
+            vec!["tf/B".to_string()],
+            "a running task's id is never swept, even if finished elsewhere"
+        );
+        // The real run deletes exactly the listed branch.
+        let names = clean_finished_attempt_branches(&repos, "tf", &finished, &keep, false);
+        assert_eq!(names, vec!["tf/B".to_string()]);
+        assert!(!branch_exists(&repo, "tf/B"));
+        assert!(branch_exists(&repo, "tf/A"), "running task's branch kept");
+        assert!(
+            branch_exists(&repo, "tf/B-rejected-1-1700000000"),
+            "rejected archives belong to clean_rejected"
+        );
+        assert!(branch_exists(&repo, "other/C"), "foreign prefix untouched");
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    #[test]
     fn clean_dry_run_reports_without_touching_and_removes_dirs_branches() {
         let repo = scratch_repo();
         // Unique root: scratch repos share a parent, so a fixed "wt" would
@@ -1757,5 +1891,145 @@ mod tests {
         assert!(w2.path.exists(), "running K2 kept");
         let _ = std::fs::remove_dir_all(&repo);
         let _ = std::fs::remove_dir_all(&wt_root);
+    }
+
+    /// PIN (regression): the self-merge refusal's message was built with
+    /// `\"` (an ESCAPED QUOTE) where a line continuation `\` was meant, so
+    /// the operator-facing error carried stray quote characters, raw
+    /// newlines and 17 spaces of source indentation. The message must be the
+    /// intended single line.
+    #[test]
+    fn regression_self_merge_error_message_is_a_single_line() {
+        let repo = scratch_repo();
+        let locks = MergeLocks::new();
+        let wt = create_ok(&repo, &repo.parent().unwrap().join("wt"), "SM1");
+        // A real commit on the attempt branch, so the merge would have
+        // something to do.
+        std::fs::write(wt.path.join("work.txt"), "task work\n").unwrap();
+        let _ = git(&wt.path, &["add", "work.txt"]);
+        let _ = git(&wt.path, &["commit", "-m", "task work"]);
+        // Park the main checkout ON the task branch (git refuses to check out
+        // a branch a worktree holds, so drop the worktree first — same setup
+        // as `merge_refuses_to_merge_a_branch_into_itself`).
+        let _ = git(
+            &repo,
+            &["worktree", "remove", "--force", wt.path.to_str().unwrap()],
+        );
+        let _ = git(&repo, &["checkout", "-B", &wt.branch, "HEAD"]);
+        let err = merge(&repo, &wt.branch, &locks, "merge SM1").unwrap_err();
+        assert!(
+            err.contains("merge target is the task branch itself")
+                && err.contains("not on the campaign base")
+                && err.contains("leave the base behind"),
+            "the refusal carries its full explanation: {err:?}"
+        );
+        assert!(!err.contains('"'), "no stray escaped quotes: {err:?}");
+        assert!(!err.contains('\n'), "single-line message: {err:?}");
+        assert!(
+            !err.contains("  "),
+            "no source indentation leaked into the message: {err:?}"
+        );
+        remove(&repo, &wt);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// PIN (regression): a non-UTF8 state dir (operator-supplied AF_STATE_DIR
+    /// bytes) panicked the orchestrator thread at `path.to_str().unwrap()`
+    /// instead of surfacing a clean error. create/attach must return a named
+    /// Err before anything is created; the never-fail teardown paths must not
+    /// panic and must still delete the branch.
+    #[cfg(unix)]
+    #[test]
+    fn regression_non_utf8_worktree_path_is_an_error_not_a_panic() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        let repo = scratch_repo();
+        let wt_root = repo.parent().unwrap().join(OsStr::from_bytes(b"wt-\xff"));
+        // create_from: clean Err, nothing created.
+        let err = create_from(&repo, &wt_root, "NU", "tf", None).unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "names the problem: {err}");
+        assert!(!wt_root.exists(), "fails before creating anything");
+        // attach: the same clean Err.
+        let err = attach(&repo, &wt_root, "NU", "tf").unwrap_err();
+        assert!(err.contains("not valid UTF-8"), "{err}");
+        assert!(!wt_root.exists(), "attach fails before creating anything");
+        // Best-effort teardown must not panic; the branch still goes.
+        git_cmd(&repo, &["branch", "tf/NU"]);
+        let wt = Worktree {
+            path: wt_root.join("NU"),
+            branch: "tf/NU".to_string(),
+        };
+        remove_worktree_only(&repo, &wt);
+        remove(&repo, &wt);
+        assert!(
+            !branch_exists(&repo, "tf/NU"),
+            "branch teardown still runs for an unspeakable worktree path"
+        );
+        // heal over a non-UTF8 dir entry name: no panic, junk left to clean.
+        std::fs::create_dir_all(wt_root.join(OsStr::from_bytes(b"ghost-\xff"))).unwrap();
+        let repos = vec![("main".to_string(), repo.clone())];
+        heal(&repos, &wt_root, "tf", &[]);
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// PIN: `archive_branch` documents "a git error … yields None", but its
+    /// collision walk was UNBOUNDED — a git that persistently cannot create
+    /// the copy (here: a corrupt ref that still resolves, so every
+    /// `git branch <new> <branch>` fails with "not a valid branch point")
+    /// spun on a fresh git subprocess per candidate name forever. It must
+    /// give up and return None.
+    #[test]
+    fn archive_branch_gives_up_when_git_cannot_copy_the_branch() {
+        let repo = scratch_repo();
+        git_cmd(&repo, &["branch", "tf/x"]);
+        // Corrupt the ref: it still resolves (branch_exists → true) but no
+        // branch can be cut FROM it.
+        let ref_path = repo.join(".git/refs/heads/tf/x");
+        std::fs::create_dir_all(ref_path.parent().unwrap()).unwrap();
+        std::fs::write(&ref_path, "0000000000000000000000000000000000000001\n").unwrap();
+        assert!(
+            branch_exists(&repo, "tf/x"),
+            "the corrupt ref still resolves as existing"
+        );
+        let t0 = std::time::Instant::now();
+        let archived = archive_branch(&repo, "tf/x", Some(1), 1_700_000_000);
+        assert!(
+            archived.is_none(),
+            "persistent git failure degrades to None, got {archived:?}"
+        );
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(60),
+            "the collision walk must terminate, not spin: {:?}",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(repo.parent().unwrap());
+    }
+
+    /// PIN (edge case): an UNBORN HEAD (fresh repo, no commits). The branch
+    /// NAME is still readable (`symbolic-ref` succeeds), while every
+    /// commit-reading helper fails safe with an Err — none of them panics or
+    /// invents a sha, and the unborn checkout reads as clean.
+    #[test]
+    fn unborn_head_reads_fail_safe() {
+        let base = std::env::temp_dir().join(format!("af-wt-unborn-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        assert_eq!(
+            current_branch(&repo).unwrap(),
+            "main",
+            "symbolic-ref still names the unborn branch"
+        );
+        assert!(head_sha(&repo).is_err(), "no HEAD commit to read");
+        assert!(
+            branch_sha(&repo, "main").is_err(),
+            "unborn branch has no sha"
+        );
+        assert!(
+            !is_dirty(&repo).unwrap(),
+            "an empty unborn checkout is clean"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

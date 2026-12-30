@@ -803,18 +803,58 @@ pub fn cost(cfg: &Config, st: &Settings, filter: &CostFilter) -> String {
     // duration (recorded as 0.0s), so they get their own outcome line
     // instead of being buried in the failed subtotal or silently dropped.
     // They stay out of the trust block above — no verdict on the worker.
+    //
+    // Bounded duration (spec: state/interrupted-attempts-carry-a-heartbeat-
+    // bounded-duration): the run loop stamps a liveness heartbeat for every
+    // in-flight attempt at every poll tick (the Store's heartbeat sidecar),
+    // so an interrupted attempt whose heartbeat is known reports
+    // `heartbeat - dispatch` (the dispatch moment `attempt_started_ts`
+    // dispatch already persisted) — bounded by the last liveness proof
+    // instead of the unbounded wall clock. An attempt WITHOUT a heartbeat
+    // (a legacy run, or one that died before its first tick) keeps today's
+    // wording exactly.
     let interrupted: Vec<&Receipt> = selected
         .iter()
         .copied()
         .filter(|r| r.outcome == OUTCOME_INTERRUPTED)
         .collect();
     if !interrupted.is_empty() {
-        let secs: f64 = interrupted.iter().map(|r| r.wall_clock_s).sum();
-        lines.push_str(&format!(
-            "\nINTERRUPTED: {:.1}s on {} attempt(s) — duration unknown (orchestrator exited mid-attempt)",
-            secs,
-            interrupted.len()
-        ));
+        let heartbeats = store.load_heartbeats();
+        let persisted = store.load();
+        let mut bounded_secs = 0.0;
+        let mut bounded_n = 0;
+        let mut unknown_secs = 0.0;
+        let mut unknown_n = 0;
+        for r in &interrupted {
+            // Bounded estimate: the last liveness proof MINUS the dispatch
+            // moment dispatch already persisted (`attempt_started_ts`).
+            let bounded = heartbeats.get(&r.task).and_then(|hb| {
+                let start = persisted.get(&r.task)?.attempt_started_ts?;
+                Some((*hb).max(0) as u64).map(|hb| hb.saturating_sub(start) as f64)
+            });
+            match bounded {
+                Some(secs) => {
+                    bounded_secs += secs;
+                    bounded_n += 1;
+                }
+                None => {
+                    unknown_secs += r.wall_clock_s;
+                    unknown_n += 1;
+                }
+            }
+        }
+        if bounded_n > 0 {
+            lines.push_str(&format!(
+                "\nINTERRUPTED: {:.1}s on {} attempt(s) — bounded by the last heartbeat (orchestrator exited mid-attempt)",
+                bounded_secs, bounded_n
+            ));
+        }
+        if unknown_n > 0 {
+            lines.push_str(&format!(
+                "\nINTERRUPTED: {:.1}s on {} attempt(s) — duration unknown (orchestrator exited mid-attempt)",
+                unknown_secs, unknown_n
+            ));
+        }
     }
     if !failed.is_empty() {
         // Primary grouping is by CAUSE (text before the first `:`), never by

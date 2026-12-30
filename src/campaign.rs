@@ -44,6 +44,10 @@ pub struct Placed {
     /// delegate to `<home>/legacy-launch.sh`. `None` for `new` and when the
     /// migrated dir had no launcher.
     pub legacy_launcher: Option<PathBuf>,
+    /// `migrate` only: the top-level entries that were moved out of the
+    /// source dir (sorted; empty for `new`). Drives the dir-by-dir summary
+    /// the CLI prints on success.
+    pub moved: Vec<String>,
 }
 
 pub fn campaigns_root(lookup: &dyn Fn(&str) -> Option<String>) -> PathBuf {
@@ -106,6 +110,72 @@ pub fn campaign_state_dirs(lookup: &dyn Fn(&str) -> Option<String>) -> Vec<(Stri
         .collect();
     rows.sort_by(|a, b| a.0.cmp(&b.0));
     rows
+}
+
+/// Legacy state entries in `cwd`: the `state/` dir or any `state-*` entry,
+/// sorted by name. Empty unless `cwd` is inside a git work tree (the same
+/// gate [`crate::config::legacy_state_entries`] applies — a scratch dir with
+/// a stray `state-x` folder is not the problem the hint solves). Names are
+/// returned, not just counted, so the hint can NAME the dirs and hand the
+/// operator the exact one-liner.
+pub fn legacy_state_entries(cwd: &Path) -> Vec<String> {
+    if !crate::config::in_git_worktree(cwd) {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(cwd) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = rd
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| n == "state" || n.starts_with("state-"))
+        .collect();
+    names.sort();
+    names
+}
+
+/// The one-line hint the status/run fallback prints when [`legacy_state_entries`]
+/// finds clutter: count, up to three named dirs (+ "more" tail) and the exact
+/// `af campaign migrate <dir> [--name <name>]` invocation to copy-paste. Panics
+/// on an empty slice — the caller gates on `!dirs.is_empty()`.
+pub fn legacy_hint_line(dirs: &[String]) -> String {
+    let n = dirs.len();
+    let plural = if n == 1 { "y" } else { "ies" };
+    let shown: Vec<&str> = dirs.iter().take(3).map(String::as_str).collect();
+    let listed = if n > shown.len() {
+        format!("{} (+{} more)", shown.join(", "), n - shown.len())
+    } else {
+        shown.join(", ")
+    };
+    let first = dirs.first().map(String::as_str).unwrap_or("<dir>");
+    format!(
+        "hint: {n} legacy state entr{plural} in this directory ({listed}); move them out with `af campaign migrate {first} [--name <name>]` (once per dir)"
+    )
+}
+
+/// The state dir `af stop` should target. `None` (no `--campaign`) keeps the
+/// caller's Settings-derived dir — correct for ad-hoc runs whose launcher
+/// env the operator's shell still carries. A NAMED campaign must resolve
+/// through its pinned state dir, because the operator's shell does NOT have
+/// the launcher's AF_STATE_DIR: `af stop` used to write its flag into a
+/// default dir no running af would ever poll, and the campaign drained only
+/// after the flag was hand-touched (incident 2026-12-14, wo-word-dom-serve).
+pub fn stop_state_dir(
+    name: Option<&str>,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<Option<PathBuf>, String> {
+    let Some(name) = name else {
+        return Ok(None);
+    };
+    validate_name(name)?;
+    let home = campaigns_root(lookup).join(name);
+    if !home.is_dir() {
+        return Err(format!(
+            "campaign {name:?} not found at {} (--campaign names a campaign created by `af campaign new`) — without it the stop flag would land where no running af looks",
+            home.display()
+        ));
+    }
+    Ok(Some(campaign_state_dir(name, lookup)))
 }
 
 /// A campaign name is a single safe path component: non-empty, no `/`, no
@@ -241,6 +311,7 @@ pub fn new(
         home,
         state_dir,
         legacy_launcher: None,
+        moved: Vec::new(),
     })
 }
 
@@ -385,17 +456,20 @@ pub fn migrate(
     name: Option<&str>,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<Placed, String> {
-    let looks_like_state = src.join("run-state.json").is_file() || src.join("receipts").is_dir();
-    if !looks_like_state {
-        return Err(format!(
-            "{} is not a state dir (no run-state.json or receipts/)",
-            src.display()
-        ));
-    }
     let base = src
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_default();
+    // The guided path is for LEGACY state-* dirs (what the status hint names);
+    // anything else is refused with the exact shape the command expects.
+    let legacy_shape = base == "state" || base.starts_with("state-");
+    let looks_like_state = src.join("run-state.json").is_file() || src.join("receipts").is_dir();
+    if !legacy_shape || !looks_like_state {
+        return Err(format!(
+            "{} is not a state dir: expected a legacy dir named `state` or `state-*` containing run-state.json or receipts/",
+            src.display()
+        ));
+    }
     let name = name
         .map(|s| s.to_string())
         .unwrap_or_else(|| base.strip_prefix("state-").unwrap_or(&base).to_string());
@@ -411,6 +485,19 @@ pub fn migrate(
     if dest.exists() {
         return Err(format!("state dir {} exists", dest.display()));
     }
+    // What is about to move, listed BEFORE the move so the success summary
+    // names the run-state/receipts/prompts/logs the operator cares about.
+    let moved: Vec<String> = {
+        let mut v: Vec<String> = std::fs::read_dir(src)
+            .map(|rd| {
+                rd.flatten()
+                    .map(|e| e.file_name().to_string_lossy().to_string())
+                    .collect()
+            })
+            .unwrap_or_default();
+        v.sort();
+        v
+    };
     // Find a sibling launcher before moving anything: `<parent>/<base>-launch.sh`,
     // `<parent>/<base>.sh`, or `<parent>/<stripped>-launch.sh`.
     let stripped = base.strip_prefix("state-").unwrap_or(&base).to_string();
@@ -432,10 +519,17 @@ pub fn migrate(
     // Create the home (atomic) — the launcher copy goes in through the same
     // temp+rename discipline as `new`.
     std::fs::create_dir_all(&home).map_err(|e| format!("create {}: {e}", home.display()))?;
-    let written = match &launcher_text {
-        Some(t) => std::fs::write(home.join("legacy-launch.sh"), rewrite_state_dir(t, &dest)),
-        None => Ok(()),
+    // `legacy-launch.sh` ALWAYS exists after a migrate: the rewritten original
+    // when a sibling launcher was found, otherwise a generated stub pinning
+    // the migrated state dir — the guided path leaves the operator one
+    // findable script no matter what.
+    let legacy_body = match &launcher_text {
+        Some(t) => rewrite_state_dir(t, &dest),
+        None => MIGRATED_STUB_SH
+            .replace("<NAME>", &name)
+            .replace("<STATE_DIR>", &dest.to_string_lossy()),
     };
+    let written = std::fs::write(home.join("legacy-launch.sh"), legacy_body);
     if let Err(e) = written {
         let _ = std::fs::remove_dir_all(&home);
         return Err(format!("write legacy-launch.sh: {e}"));
@@ -485,6 +579,7 @@ pub fn migrate(
         home,
         state_dir: dest,
         legacy_launcher: launcher,
+        moved,
     })
 }
 
@@ -496,6 +591,15 @@ const DELEGATE_SH: &str = r#"#!/bin/bash
 # AF_STATE_DIR) lives in the campaign home. Keep this file only as long as
 # old invocations of it exist.
 exec "<LEGACY>" "$@"
+"#;
+
+/// The `legacy-launch.sh` a migrate writes when the source dir had NO sibling
+/// launcher: a one-purpose stub pinning the migrated state dir, so the guided
+/// path always leaves a findable script referencing the new home.
+const MIGRATED_STUB_SH: &str = r#"#!/bin/bash
+# Written by `af campaign migrate <NAME>` (the source dir had no launcher).
+# Pins the migrated state dir; pair it with the campaign's own launch.sh.
+export AF_STATE_DIR="<STATE_DIR>"
 "#;
 
 /// `rename` when possible; recursive copy + verify + remove otherwise
@@ -560,6 +664,45 @@ fn verify_tree(src: &Path, dest: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Deref;
+
+    /// RAII guard for a scratch directory under std::env::temp_dir()
+    /// (agentflow#10): the directory is removed when the guard drops — on
+    /// success OR panic — so test runs never leak `af-*` scratch dirs.
+    pub struct TmpDirGuard {
+        path: PathBuf,
+    }
+
+    impl TmpDirGuard {
+        fn new(path: PathBuf) -> Self {
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TmpDirGuard { path }
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Deref for TmpDirGuard {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TmpDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     fn lookup(data: &str, state: &str) -> impl Fn(&str) -> Option<String> {
         let (data, state) = (data.to_string(), state.to_string());
@@ -570,7 +713,7 @@ mod tests {
         }
     }
 
-    fn scratch(tag: &str) -> PathBuf {
+    fn scratch(tag: &str) -> TmpDirGuard {
         let d = std::env::temp_dir().join(format!(
             "af-campaign-unit-{tag}-{}-{}",
             std::process::id(),
@@ -579,9 +722,7 @@ mod tests {
                 .unwrap()
                 .as_nanos()
         ));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        TmpDirGuard::new(d)
     }
 
     // spec: campaign/legacy-state-directories-can-be-migrated#migrate-moves-state-and-rewrites-the-launcher
@@ -744,7 +885,8 @@ mod tests {
         std::fs::create_dir_all(src.join("receipts")).unwrap();
         std::fs::write(src.join("run-state.json"), b"{}").unwrap();
         std::fs::write(src.join("receipts/r.json"), b"{\"a\":1}").unwrap();
-        let dest = scratch("xdev").join("state-x");
+        let _guard = scratch("xdev");
+        let dest = _guard.path().join("state-x");
         move_dir(&src, &dest).unwrap();
         assert!(!src.exists(), "source removed only after verify");
         assert_eq!(
@@ -887,6 +1029,126 @@ mod tests {
             trash_root(&l).join("finished-a"),
             root.join("trash/finished-a")
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // spec: run/stop-flag-reaches-a-campaign-launched-with-af-state-dir
+    #[test]
+    fn stop_state_dir_resolves_named_campaigns_and_refuses_unknown_ones() {
+        let root = scratch("stop");
+        let data = root.join("data");
+        let state = root.join("state");
+        let lk = lookup(data.to_str().unwrap(), state.to_str().unwrap());
+        // an unknown campaign must fail LOUDLY: a silent wrong-dir fallback is
+        // exactly the defect (the flag lands where no running af looks).
+        let err = stop_state_dir(Some("does-not-exist"), &lk).unwrap_err();
+        assert!(err.contains("not found"), "{err}");
+        // a real campaign home resolves to its pinned state dir, regardless of
+        // whatever AF_STATE_DIR the operator's shell does or does not carry.
+        let home = campaigns_root(&lk).join("demo");
+        std::fs::create_dir_all(&home).unwrap();
+        let got = stop_state_dir(Some("demo"), &lk).unwrap().unwrap();
+        assert_eq!(
+            got,
+            state.join("agentflow/campaigns/demo"),
+            "the flag must land in the campaign's pinned state dir"
+        );
+        // no --campaign: no override, the caller keeps its own state dir.
+        assert!(stop_state_dir(None, &lk).unwrap().is_none());
+        // path traversal never resolves (validate_name's contract).
+        assert!(stop_state_dir(Some("../escape"), &lk).is_err());
+    }
+
+    // spec: campaign/legacy-state-directories-can-be-migrated#migrate-moves-state-and-rewrites-the-launcher
+    #[test]
+    fn legacy_state_entries_names_the_dirs_and_the_hint_is_copy_pasteable() {
+        let d = scratch("hint");
+        // Not a git work tree: no detection at all (a scratch dir's stray
+        // `state-x` folder is not the problem the hint solves).
+        let plain = d.join("plain");
+        std::fs::create_dir_all(plain.join("state-x")).unwrap();
+        assert!(legacy_state_entries(&plain).is_empty(), "no .git: no hint");
+        // Inside a work tree: `state` and `state-*` are named, sorted.
+        std::fs::create_dir_all(d.join(".git")).unwrap();
+        std::fs::create_dir_all(d.join("state")).unwrap();
+        std::fs::create_dir_all(d.join("state-b")).unwrap();
+        std::fs::create_dir_all(d.join("state-a")).unwrap();
+        std::fs::create_dir_all(d.join("stateless-docs")).unwrap();
+        std::fs::create_dir_all(d.join("src")).unwrap();
+        assert_eq!(
+            legacy_state_entries(&d),
+            vec![
+                "state".to_string(),
+                "state-a".to_string(),
+                "state-b".to_string()
+            ]
+        );
+        // The hint line: count, named dirs, and the exact invocation.
+        let dirs = vec!["state-a".to_string(), "state-b".to_string()];
+        let line = legacy_hint_line(&dirs);
+        assert!(line.contains("2 legacy state entries"), "{line}");
+        assert!(line.contains("state-a, state-b"), "{line}");
+        assert!(
+            line.contains("`af campaign migrate state-a [--name <name>]`"),
+            "{line}"
+        );
+        // One dir is a `y`, and many dirs collapse to three + a tail.
+        assert!(
+            legacy_hint_line(&["state-x".to_string()]).contains("1 legacy state entry "),
+            "singular"
+        );
+        let many: Vec<String> = (1..=5).map(|i| format!("state-{i}")).collect();
+        let line = legacy_hint_line(&many);
+        assert!(line.contains("5 legacy state entries"), "{line}");
+        assert!(
+            line.contains("state-1, state-2, state-3 (+2 more)"),
+            "{line}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // spec: campaign/legacy-state-directories-can-be-migrated#migrate-moves-state-and-rewrites-the-launcher
+    #[test]
+    fn migrate_lists_what_moved_and_writes_a_stub_when_no_launcher_existed() {
+        let d = scratch("migrate-moved");
+        let l = lookup(
+            &d.join("data").to_string_lossy(),
+            &d.join("state").to_string_lossy(),
+        );
+        let src = d.join("state-wo-demo");
+        std::fs::create_dir_all(src.join("receipts")).unwrap();
+        std::fs::create_dir_all(src.join("prompts")).unwrap();
+        std::fs::write(src.join("run-state.json"), b"{}").unwrap();
+        std::fs::write(src.join("receipts/r.json"), b"{}").unwrap();
+        std::fs::write(src.join("prompts/p.md"), b"# prompt").unwrap();
+        let p = migrate(&src, None, &l).unwrap();
+        // The summary names every top-level entry that left the source dir.
+        assert_eq!(p.moved, vec!["prompts", "receipts", "run-state.json"]);
+        // No sibling launcher existed, yet legacy-launch.sh still exists:
+        // a stub pinning the migrated state dir.
+        let stub = std::fs::read_to_string(p.home.join("legacy-launch.sh")).unwrap();
+        assert!(
+            stub.contains(&format!(
+                "export AF_STATE_DIR=\"{}\"",
+                p.state_dir.display()
+            )),
+            "{stub}"
+        );
+        assert!(
+            p.legacy_launcher.is_none(),
+            "no delegate without a launcher"
+        );
+        // A non-legacy name is refused, naming the expected shape; the source
+        // is untouched.
+        let plain = d.join("random-dir");
+        std::fs::create_dir_all(plain.join("receipts")).unwrap();
+        std::fs::write(plain.join("run-state.json"), b"{}").unwrap();
+        let e = migrate(&plain, None, &l).unwrap_err();
+        assert!(
+            e.contains("not a state dir") && e.contains("state-*"),
+            "{e}"
+        );
+        assert!(plain.join("run-state.json").is_file(), "source untouched");
         let _ = std::fs::remove_dir_all(&d);
     }
 }

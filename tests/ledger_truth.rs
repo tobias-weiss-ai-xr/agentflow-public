@@ -16,6 +16,7 @@
 use agentflow::config::{self, Settings};
 use agentflow::run::{self, CostFilter};
 use agentflow::state::{Receipt, Store};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -446,5 +447,101 @@ fn legacy_receipts_load_as_version_zero_and_report_byte_identically() {
     assert!(
         legacy_report.contains("TOTAL: 12.5s across 1 receipt(s)"),
         "summary unchanged: {legacy_report}"
+    );
+}
+
+/// An interrupted attempt whose heartbeat the poll loop stamped reports its
+/// duration as `heartbeat - dispatch` — a BOUNDED estimate — summed across
+/// the heartbeat-carrying attempts, and never the unbounded wall clock the
+/// healed receipt carried.
+// spec: state/interrupted-attempts-carry-a-heartbeat-bounded-duration#heartbeat-present
+#[test]
+fn interrupted_attempts_with_a_heartbeat_report_a_bounded_duration() {
+    let f = Fixture::new(TASKS_AB);
+    let store = f.store();
+    // Two interrupted attempts, each with a huge unbounded wall clock on
+    // the receipt (the "time since dispatch" upper bound a killed
+    // orchestrator leaves behind): the report must NOT sum those.
+    store
+        .append_receipt(&receipt("A", 1, 1, 5000.0, "interrupted", None))
+        .unwrap();
+    store
+        .append_receipt(&receipt("B", 1, 2, 9000.0, "interrupted", None))
+        .unwrap();
+    // The run-state entries as the dispatch left them: the dispatch moment
+    // (attempt_started_ts). The heartbeat sidecar as the poll loop leaves
+    // it: the LAST tick. A: 1042 - 1000 = 42s, B: 2100 - 2000 = 100s →
+    // the bounded sum is 142.0s.
+    let mut status = HashMap::new();
+    status.insert(
+        "A".to_string(),
+        agentflow::state::TaskStatus {
+            state: agentflow::config::TaskState::Ready,
+            attempt_started_ts: Some(1000),
+            ..Default::default()
+        },
+    );
+    status.insert(
+        "B".to_string(),
+        agentflow::state::TaskStatus {
+            state: agentflow::config::TaskState::Ready,
+            attempt_started_ts: Some(2000),
+            ..Default::default()
+        },
+    );
+    store.save(&status).unwrap();
+    store
+        .stamp_heartbeats(&["A".to_string(), "B".to_string()], 1042)
+        .unwrap();
+    store.stamp_heartbeats(&["B".to_string()], 2100).unwrap();
+
+    let out = run::cost(&f.cfg, &f.st, &CostFilter::default());
+    assert!(
+        out.contains("INTERRUPTED: 142.0s on 2 attempt(s) — bounded by the last heartbeat"),
+        "the line sums heartbeat minus dispatch: {out}"
+    );
+    assert!(
+        !out.contains("duration unknown"),
+        "a heartbeat-carrying attempt is no longer unknown: {out}"
+    );
+    assert!(
+        !out.lines()
+            .any(|l| l.starts_with("INTERRUPTED:") && !l.contains("142.0s")),
+        "the ONLY interrupted line is the bounded sum: {out}"
+    );
+}
+
+/// An interrupted attempt WITHOUT a heartbeat (a legacy run, or an attempt
+/// that died before its first poll tick) keeps today's wording and today's
+/// seconds EXACTLY — the bounded line only appears when a stamp exists.
+// spec: state/interrupted-attempts-carry-a-heartbeat-bounded-duration#legacy-receipt-without-heartbeat
+#[test]
+fn interrupted_attempts_without_a_heartbeat_keep_the_legacy_wording() {
+    let f = Fixture::new(TASKS_A);
+    let store = f.store();
+    store
+        .append_receipt(&receipt("A", 1, 1, 7.5, "interrupted", None))
+        .unwrap();
+    // A state entry written BEFORE heartbeats existed — the raw legacy
+    // JSON (no heartbeat anywhere) must still load and report unchanged.
+    std::fs::create_dir_all(&f.st.state_dir).unwrap();
+    std::fs::write(
+        store.status_file(),
+        r#"{ "A": { "state": "ready", "attempts": 1, "attempt_started_ts": 100 } }"#,
+    )
+    .unwrap();
+    assert!(
+        !store.heartbeat_file().exists(),
+        "a legacy run has no sidecar file at all"
+    );
+
+    let out = run::cost(&f.cfg, &f.st, &CostFilter::default());
+    assert!(
+        out.contains("INTERRUPTED: 7.5s on 1 attempt(s) — duration unknown (orchestrator exited mid-attempt)"),
+        "the legacy line is byte-for-byte today's: {out}"
+    );
+    assert!(
+        !out.contains("bounded by the last heartbeat"),
+        "no heartbeat, no bounded line: {out}"
     );
 }

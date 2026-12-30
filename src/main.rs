@@ -18,7 +18,7 @@ USAGE:
   af evidence  --task ID [--out PATH]
   af decisions decision-layer report: per question bands, top answers, realized outcomes
   af clean     [--dry-run] [--all]
-  af stop      signal the running orchestrator and request a drain
+  af stop      [--campaign NAME]  signal the running orchestrator and request a drain
   af resume    resume an interrupted run (alias for `af run`)
   af recover   --task ID [--attempt N] [--dry-run]
   af validate  [--worker NAME] [--tasks FILE] [--workers FILE]
@@ -94,6 +94,13 @@ struct Args {
     force: bool,
     /// `af campaign migrate --name NAME`.
     name: Option<String>,
+    /// `af stop --campaign NAME`: write the stop flag (and signal the pid)
+    /// in the NAMED campaign's pinned state dir. Without it, `af stop` keys
+    /// the state dir off the operator's shell env — which does not carry the
+    /// launcher's AF_STATE_DIR, so the flag landed where no running af polled
+    /// (incident 2026-12-14: the campaign drained only after the flag was
+    /// hand-touched into the real state dir).
+    campaign: Option<String>,
 }
 
 fn parse(argv: &[String]) -> Result<Args, String> {
@@ -119,6 +126,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
         attempt: None,
         force: false,
         name: None,
+        campaign: None,
     };
     let mut it = argv.iter();
     a.cmd = it.next().cloned().unwrap_or_default();
@@ -157,6 +165,7 @@ fn parse(argv: &[String]) -> Result<Args, String> {
             "--json" => a.json = true,
             "--worker" => a.worker = Some(it.next().ok_or("--worker needs a value")?.clone()),
             "--task" => a.task = Some(it.next().ok_or("--task needs a value")?.clone()),
+            "--campaign" => a.campaign = Some(it.next().ok_or("--campaign needs a value")?.clone()),
             "--poll" => {
                 a.poll = Some(
                     it.next()
@@ -259,7 +268,7 @@ fn load_cfg_inner(
     args: &Args,
     allow_missing_tasks: bool,
 ) -> Result<(config::Config, Settings), String> {
-    let st = Settings::from_env();
+    let mut st = Settings::from_env();
     let tasks = args
         .tasks_file
         .clone()
@@ -268,6 +277,19 @@ fn load_cfg_inner(
         .workers_file
         .clone()
         .unwrap_or_else(|| st.workers_file.clone());
+    // Dogfood-r1 operator finding: run/loop.rs's hot-reload mtime gate and
+    // the af-run.meta writer watch `st.tasks_file`/`st.workers_file`. A run
+    // started as `af run --tasks <campaign>/tasks.json` left them at the
+    // env/meta/default resolution (often the nonexistent `config/tasks.json`),
+    // so `cfg_files_mtime()` silently stat-failed and hot-reload never fired
+    // for the whole run (0 reloads in 13 h, no warning). The CLI flags must
+    // win in Settings exactly as they already win for the initial load above.
+    if let Some(t) = &args.tasks_file {
+        st.tasks_file = t.clone();
+    }
+    if let Some(w) = &args.workers_file {
+        st.workers_file = w.clone();
+    }
     // §6.1: status does not need workers; if the workers file is missing,
     // fall back to an empty worker list so the operator can still inspect.
     // GitHub #4: remember that the `_status` worker is af's own scaffolding,
@@ -436,8 +458,14 @@ fn campaign_cmd_in(
                     ),
                     None => String::new(),
                 };
+                // Dir-by-dir summary: what actually left the source dir.
+                let moved = if p.moved.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n  moved: {}", p.moved.join(", "))
+                };
                 format!(
-                    "migrated {} → {}\n  home: {}{launcher}",
+                    "migrated {} → {}\n  home: {}{moved}{launcher}",
                     dir,
                     p.state_dir.display(),
                     p.home.display()
@@ -517,6 +545,37 @@ fn main() -> ExitCode {
         }
     };
 
+    // Validate required arguments BEFORE loading config so we don't
+    // print "config error: read config/tasks.json" when the real issue
+    // is a missing required arg. Usage goes to STDERR — the evidence CLI
+    // contract (tests/evidence_cli.rs) requires stdout to stay empty on
+    // error paths.
+    match args.cmd.as_str() {
+        "attach" | "evidence" | "recover" | "api-results" => {
+            if args.task.is_none() {
+                eprintln!(
+                    "error: af {} requires --task ID",
+                    args.cmd.trim_start_matches("api-")
+                );
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        }
+        "campaign-new" | "campaign-rm" | "campaign-migrate" if args.task.is_none() => {
+            eprintln!(
+                "error: af campaign {} requires a <name> / <state-dir> positional",
+                args.cmd.trim_start_matches("campaign-")
+            );
+            eprintln!("{USAGE}");
+            return ExitCode::from(2);
+        }
+        "campaign-new" | "campaign-rm" | "campaign-migrate" => {}
+        // Campaign-ls has no required args, so no validation needed.
+        // Other commands either have no required args or handle validation
+        // within their command arm (e.g., run, cost, clean).
+        _ => {}
+    }
+
     // Campaign-home management needs no run config (and must work on a
     // machine that has no tasks.json yet) — dispatch it before anything
     // reads AF_STATE_DIR or a config file.
@@ -540,14 +599,29 @@ fn main() -> ExitCode {
     if is_status_candidate(&args.cmd)
         && config::state_dir_is_xdg_default(&|n| std::env::var(n).ok())
     {
-        let n =
-            config::legacy_state_entries(&std::env::current_dir().unwrap_or_else(|_| ".".into()));
-        if n > 0 {
-            eprintln!(
-                "hint: {n} legacy state entr{} in this directory; move them out of the repo with `af campaign migrate <dir>`",
-                if n == 1 { "y" } else { "ies" }
-            );
+        let dirs =
+            campaign::legacy_state_entries(&std::env::current_dir().unwrap_or_else(|_| ".".into()));
+        if !dirs.is_empty() {
+            eprintln!("{}", campaign::legacy_hint_line(&dirs));
         }
+    }
+
+    // `af stop` needs NO run config: it writes the stop flag and signals the
+    // pid in a state dir. It must work from any cwd — the incident it fixes
+    // is exactly "operator outside the repo, no tasks.json in sight".
+    // Dispatched here, like campaign- commands, before anything reads config.
+    if args.cmd == "stop" {
+        let mut st = Settings::from_env();
+        match campaign::stop_state_dir(args.campaign.as_deref(), &|k: &str| std::env::var(k).ok()) {
+            Ok(Some(dir)) => st.state_dir = dir,
+            Ok(None) => {}
+            Err(e) => {
+                eprintln!("error: {e}");
+                return ExitCode::from(2);
+            }
+        }
+        let code = run::stop_cmd(&st);
+        return ExitCode::from(u8::try_from(code.max(0)).unwrap_or(1));
     }
 
     let is_status = args.cmd == "status" || args.cmd == "api-status";
@@ -606,7 +680,7 @@ fn main() -> ExitCode {
                 cmd.args(std::env::args().skip(1).filter(|a| a != "--detach"));
                 // Own process group: a caller that kills its group (an editor's
                 // or agent tool shell timing out) must not take the daemon down
-                // mid-dispatch — that burns a task's attempt (campaign lesson, 2026-12-02).
+                // mid-dispatch — that burns a task's attempt (wo-finish, 2026-12-02).
                 // ponytail: same session still — a session-wide kill reaches it;
                 // setsid() via libc only if that ever bites.
                 #[cfg(unix)]
@@ -774,7 +848,6 @@ fn main() -> ExitCode {
             }
         }
         "clean" => run::clean(&cfg, &st, args.dry_run, args.all),
-        "stop" => run::stop_cmd(&st),
         "recover" => match &args.task {
             Some(id) => run::recover(&cfg, &st, id, args.attempt, args.dry_run),
             None => {
@@ -948,6 +1021,57 @@ mod tests {
         campaign_cmd_in(&a, l, cwd, &|_| yes)
     }
 
+    // spec: run/cli-config-flags-reach-settings (dogfood-r1 operator
+    // finding: the hot-reload mtime gate and af-run.meta writer watch
+    // Settings.tasks_file/workers_file — a `--tasks` that never landed
+    // there silently disabled hot-reload for the whole run).
+    #[test]
+    fn load_cfg_inner_propagates_cli_tasks_workers_flags() {
+        let d = std::env::temp_dir().join(format!(
+            "af-main-cfg-flags-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let tasks = d.join("campaign-tasks.json");
+        let workers = d.join("campaign-workers.json");
+        std::fs::write(
+            &tasks,
+            r#"{ "tasks": [ { "id": "A", "title": "t", "scope": ["DONE.txt"], "accept": "test -f DONE.txt" } ] }"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &workers,
+            r#"{ "defaults": { "max_attempts": 1 }, "workers": [ { "name": "w1", "provider": "openai", "model": "gpt-4o", "enabled": true, "cli": "builtin", "api_base": "http://localhost:4000/v1" } ] }"#,
+        )
+        .unwrap();
+        let argv: Vec<String> = [
+            "run",
+            "--tasks",
+            tasks.to_str().unwrap(),
+            "--workers",
+            workers.to_str().unwrap(),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let a = parse(&argv).unwrap();
+        let (_cfg, st) = load_cfg_inner(&a, false).unwrap();
+        assert_eq!(
+            st.tasks_file, tasks,
+            "--tasks must reach Settings.tasks_file (hot-reload + af-run.meta watch it)"
+        );
+        assert_eq!(
+            st.workers_file, workers,
+            "--workers must reach Settings.workers_file"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     // spec: campaign/campaign-home-layout#new-creates-the-layout
     #[test]
     fn campaign_cmd_new_ls_rm_round_trip() {
@@ -979,6 +1103,24 @@ mod tests {
         let e = campaign_cmd_in(&a, &l, &cwd, &|_| true).unwrap_err();
         assert!(e.contains("unknown campaign command"), "{e}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    // spec: run/stop-flag-reaches-a-campaign-launched-with-af-state-dir
+    #[test]
+    fn parse_accepts_stop_campaign_flag() {
+        let a = parse(&[
+            "stop".to_string(),
+            "--campaign".to_string(),
+            "wo-demo".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(a.cmd, "stop");
+        assert_eq!(a.campaign.as_deref(), Some("wo-demo"));
+        // default stays None so every other command is untouched.
+        let a = parse(&["status".to_string()]).unwrap();
+        assert!(a.campaign.is_none());
+        // a value is required — a bare flag must not silently mean "none".
+        assert!(parse(&["stop".to_string(), "--campaign".to_string()]).is_err());
     }
 
     // spec: campaign/legacy-state-directories-can-be-migrated#migrate-moves-state-and-rewrites-the-launcher

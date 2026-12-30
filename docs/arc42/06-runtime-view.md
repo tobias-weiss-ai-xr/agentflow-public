@@ -321,9 +321,10 @@ for-byte 6.1/6.7. `af decisions` reports the journal (§ 6.6 family).
 
 ## 6.11 Run-hygiene behaviors
 
-Five behaviors keep campaigns healthy across dead runs, leftover state,
-dirty bases, turn-cap stops, and merge conflicts. Each is a delta over the
-lifecycle above; full detail in § 10 (Runtime View — run-hygiene behaviors).
+These behaviors keep campaigns healthy across dead runs, leftover state,
+dirty bases, turn-cap stops, merge conflicts, and branch/base residue. Each
+is a delta over the lifecycle above; full detail in § 10 (Runtime View —
+run-hygiene behaviors).
 
 1. **Stale-run reconciliation** — `af run` startup and `af status` /
    `af api status --json` probe the pid file (`<state dir>/af.pid`). A dead
@@ -352,3 +353,24 @@ lifecycle above; full detail in § 10 (Runtime View — run-hygiene behaviors).
    gate in the rebased worktree; pass → retry the merge (receipt journals a
    `merge_retry` phase), fail → archive the branch as today, no leftover
    merge state in the target.
+6. **Attempt instrumentation (af-selfimprove-r1)** — the dispatch loop's
+   poll tick touches `heartbeat_unix` on the in-flight attempt (bounded
+   INTERRUPTED durations in `af cost`); the router applies a one-turn
+   cooldown to a worker whose last attempt failed `[infra]`; a task may
+   override `agent_timeout_s` (env > task > defaults > 3600); the board
+   tags `[split?]` on two consecutive turn-cap deaths.
+7. **Branch teardown + base visibility (af-selfimprove-r2)** — the reap's
+   `Outcome::Merged` arm deletes the attempt branch (`worktree::drop_branch`,
+   best-effort `git branch -D`, never fails the run) BEFORE the state flips
+   to Done: the merge commit is on the base branch and its id is in the
+   receipt, so the branch carries nothing unique. `af clean --all` sits in
+   `run::clean` and additionally sweeps FINISHED campaigns' merged-attempt
+   and `-rejected-*` branches across every configured repo (keep = tasks
+   Running in ANY nearby campaign state dir; `--dry-run` lists first; a
+   plain `af clean` sweeps nothing of finished campaigns). The `af status`
+   board gained a `BASE` column naming each task's base branch per repo
+   (`-` when unset) and tags `[base not adv]` when the latest receipt's
+   merge commit is not an ancestor of the base tip — the board's rendering
+   of a **base not advanced** campaign (§15 ask (c)); the postmortem prints
+   the same ancestry check as a per-repo `base <branch>: advanced/not
+   advanced` line.

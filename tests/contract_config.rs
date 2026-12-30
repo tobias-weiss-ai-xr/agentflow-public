@@ -35,11 +35,14 @@ use agentflow::config::{detect_cycle, load, load_repos, parse_gate_env, Priority
 use agentflow::cost::Basis;
 use agentflow::router::Router;
 use agentflow::run::pick_worker;
+use agentflow::run::{run_loop, RunOptions};
+use agentflow::state::Store;
 use agentflow::{Config, Settings, Task, TaskState, Worker, WorkerDefaults};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// A tasks.json with one dep-free, gate-bearing task — the minimum valid
 /// task list, reused across fixtures.
@@ -1210,6 +1213,14 @@ struct EnvVar {
     prior: Option<String>,
 }
 
+/// The ONE serialization point for every env-mutating test in this binary.
+/// Per-test local mutexes (the old shape) exclude nothing: `std::env` is
+/// process-global, so the precedence test's AF_AGENT_TIMEOUT_S=42 raced the
+/// with-config-defaults test's `EnvVar::remove` and the assertion saw the
+/// leaked 42 instead of the file's 5400 (flaky failure, observed 2026-12-14).
+/// Every test below that touches AF_*/TF_* keys takes this lock FIRST.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
 impl EnvVar {
     fn set(key: &'static str, value: &str) -> Self {
         let prior = std::env::var(key).ok();
@@ -1242,7 +1253,6 @@ impl Drop for EnvVar {
 // spec: config/environment-overrides#af-agent-home-selects-the-agent-home-mode
 #[test]
 fn agent_timeout_precedence_is_env_then_file_then_default() {
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let d = fresh_dir("agent-timeout");
     let _env = EnvVar::remove("AF_AGENT_TIMEOUT_S");
@@ -1301,6 +1311,9 @@ fn with_config_defaults_leaves_every_other_setting_untouched() {
     // Hermetic: a sibling test in this binary sets AF_AGENT_TIMEOUT_S, and
     // without clearing it here the precedence ladder reads the leaked value
     // instead of the file's (the test then asserts against the wrong number).
+    // The removal itself races the sibling's re-set unless both hold the
+    // shared ENV_LOCK — the leaked 42 made this assertion flaky (2026-12-14).
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     let _timeout = EnvVar::remove("AF_AGENT_TIMEOUT_S");
     let _legacy = EnvVar::remove("TF_AGENT_TIMEOUT_S");
     let d = fresh_dir("with-defaults");
@@ -1335,9 +1348,8 @@ fn with_config_defaults_leaves_every_other_setting_untouched() {
 // spec: config/environment-overrides#af-wins-over-the-legacy-twin
 #[test]
 fn settings_env_defaults_and_overrides_contract() {
-    // Belt-and-braces serialization within THIS binary (see docs above):
-    // only this test takes the lock, but it documents the intent.
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    // Belt-and-braces serialization within THIS binary: every env-touching
+    // test takes the shared ENV_LOCK (see its docs for the race this kills).
     let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
 
     const KEYS_AF: [&str; 12] = [
@@ -1984,4 +1996,522 @@ fn a_zero_timeout_is_rejected() {
     );
     let err = load(&tasks, &workers).unwrap_err();
     assert!(err.contains("decisions.timeout_s"), "{err}");
+}
+
+// ---------------------------------------------------------------------------
+// Per-task `agent_timeout_s` (spec: config/a-task-may-override-the-agent-
+// timeout): the task-level rung in the resolution ladder
+// env `AF_AGENT_TIMEOUT_S` > task > `defaults.agent_timeout_s` > 3600.
+// ---------------------------------------------------------------------------
+
+/// The full precedence matrix, exercised through the same two-step
+/// resolution the `run` entry performs: `with_config_defaults` (env-else-
+/// defaults) at the entry, then `with_task_timeout` at the attempt.
+// spec: config/a-task-may-override-the-agent-timeout#per-task-timeout-wins-over-defaults
+// spec: config/a-task-may-override-the-agent-timeout#env-still-wins
+#[test]
+fn per_task_agent_timeout_resolution_ladder() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let d = fresh_dir("task-timeout-ladder");
+    let _env = EnvVar::remove("AF_AGENT_TIMEOUT_S");
+    let _legacy = EnvVar::remove("TF_AGENT_TIMEOUT_S");
+
+    // A campaign that sizes BOTH rungs: defaults 5400, the task 7200.
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "tasks": [{"id":"A","title":"a","accept":"true","agent_timeout_s":7200}] }"#,
+        r#"{ "defaults": {"agent_timeout_s": 5400},
+             "workers": [{"name":"w","provider":"p","model":"m","params_b":8}] }"#,
+    );
+    let cfg = load(&tasks, &workers).expect("the config loads");
+    assert_eq!(cfg.by_id["A"].agent_timeout_s, Some(7200));
+
+    // No env: the TASK value wins over the campaign default.
+    let st = Settings::from_env().with_config_defaults(&cfg);
+    assert_eq!(
+        st.agent_timeout_s, 5400,
+        "the defaults step applies the file value"
+    );
+    assert_eq!(
+        st.with_task_timeout(&cfg.by_id["A"]).agent_timeout_s,
+        7200,
+        "the task's own declaration outranks defaults"
+    );
+
+    // Env set: it STILL wins over the task.
+    let _override = EnvVar::set("AF_AGENT_TIMEOUT_S", "600");
+    let st_env = Settings::from_env().with_config_defaults(&cfg);
+    assert_eq!(
+        st_env.agent_timeout_s, 600,
+        "the env resolved at the defaults step"
+    );
+    assert_eq!(
+        st_env.with_task_timeout(&cfg.by_id["A"]).agent_timeout_s,
+        600,
+        "an explicit AF_AGENT_TIMEOUT_S outranks the task"
+    );
+    drop(_override);
+
+    // The legacy TF_* twin is equally explicit.
+    let _legacy_set = EnvVar::set("TF_AGENT_TIMEOUT_S", "900");
+    let st_legacy = Settings::from_env().with_config_defaults(&cfg);
+    assert_eq!(
+        st_legacy.with_task_timeout(&cfg.by_id["A"]).agent_timeout_s,
+        900,
+        "a legacy TF_AGENT_TIMEOUT_S outranks the task too"
+    );
+    drop(_legacy_set);
+
+    // A task without the field: the campaign default stands (5400), and with
+    // no defaults block anywhere the 3600 fallback applies.
+    let (tasks2, workers2) = write_config(&d.join("plain"), ONE_TASK, ONE_WORKER);
+    let plain = load(&tasks2, &workers2).expect("the legacy config loads");
+    assert_eq!(plain.by_id["A"].agent_timeout_s, None);
+    assert_eq!(
+        Settings::from_env()
+            .with_config_defaults(&plain)
+            .with_task_timeout(&plain.by_id["A"])
+            .agent_timeout_s,
+        3600,
+        "no task field, no defaults, no env: 3600"
+    );
+}
+
+/// Invalid per-task timeouts are LOAD ERRORS NAMING THE TASK (spec:
+/// config/a-task-may-override-the-agent-timeout#invalid-task-timeout-is-a-
+/// load-error): `0` would kill every attempt before the agent writes a
+/// token, and a value u64 cannot hold must not surface as a bare serde
+/// line/column error that leaves the operator hunting for the task in a
+/// generated file.
+// spec: config/a-task-may-override-the-agent-timeout#invalid-task-timeout-is-a-load-error
+#[test]
+fn per_task_agent_timeout_invalid_values_are_load_errors() {
+    // 0: parses fine (it IS a u64); `validate` rejects it naming the task.
+    let d = fresh_dir("task-timeout-zero");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "tasks": [{"id":"A","title":"a","accept":"true","agent_timeout_s":0}] }"#,
+        ONE_WORKER,
+    );
+    let err = load(&tasks, &workers).unwrap_err();
+    assert!(
+        err.contains("task 'A'") && err.contains("agent_timeout_s"),
+        "zero is rejected naming the task and the field: {err}"
+    );
+
+    // A value u64 cannot hold: rejected on the raw JSON, naming the task —
+    // serde's own error would carry only a line/column. `-5` and `5400.5`
+    // fail serde's u64 type check; a string fails it outright.
+    for (i, raw) in ["\"soon\"", "-5", "5400.5"].iter().enumerate() {
+        let d = fresh_dir(&format!("task-timeout-bad-{i}"));
+        let body = format!(
+            r#"{{ "tasks": [{{"id":"A","title":"a","accept":"true","agent_timeout_s":{raw}}}] }}"#
+        );
+        let (tasks, workers) = write_config(&d, &body, ONE_WORKER);
+        let err = load(&tasks, &workers).unwrap_err();
+        assert!(
+            err.contains('A') && err.contains("agent_timeout_s"),
+            "{raw}: the load error names the task: {err}"
+        );
+        assert!(
+            err.contains(raw.trim_matches('"')),
+            "{raw}: the offending value is echoed: {err}"
+        );
+    }
+
+    // An integer beyond u64::MAX overflows serde's u64 and lands as a float:
+    // still a load error naming the task (the raw pre-pass runs before the
+    // real parser, so the operator sees the task, not a line/column). The
+    // echoed value is the float serde_json reduced the literal to, so only
+    // the task/field naming is asserted here.
+    let d = fresh_dir("task-timeout-overflow");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "tasks": [{"id":"A","title":"a","accept":"true","agent_timeout_s":99999999999999999999}] }"#,
+        ONE_WORKER,
+    );
+    let err = load(&tasks, &workers).unwrap_err();
+    assert!(
+        err.contains(r#"task "A""#) && err.contains("agent_timeout_s"),
+        "a u64 overflow is a load error naming the task: {err}"
+    );
+
+    // A positive value loads as Some(n); `null` and an absent one as None.
+    let d = fresh_dir("task-timeout-ok");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "tasks": [{"id":"A","title":"a","accept":"true","agent_timeout_s":5400}] }"#,
+        ONE_WORKER,
+    );
+    let cfg = load(&tasks, &workers).expect("5400 loads");
+    assert_eq!(cfg.by_id["A"].agent_timeout_s, Some(5400));
+
+    let d = fresh_dir("task-timeout-null");
+    let (tasks, workers) = write_config(
+        &d,
+        r#"{ "tasks": [{"id":"A","title":"a","accept":"true","agent_timeout_s":null}] }"#,
+        ONE_WORKER,
+    );
+    let cfg = load(&tasks, &workers).expect("null loads as no override");
+    assert_eq!(cfg.by_id["A"].agent_timeout_s, None);
+
+    // A tasks entry that is not an object at all: the raw pre-pass skips it
+    // (nothing to name) and the real parser produces its canonical error.
+    let d = fresh_dir("task-not-an-object");
+    let (tasks, workers) = write_config(&d, r#"{ "tasks": ["nope"] }"#, ONE_WORKER);
+    let err = load(&tasks, &workers).unwrap_err();
+    assert!(err.contains("parse"), "serde's canonical error: {err}");
+
+    let d2 = fresh_dir("task-timeout-absent");
+    let (t2, w2) = write_config(&d2, ONE_TASK, ONE_WORKER);
+    let cfg2 = load(&t2, &w2).expect("an absent field loads");
+    assert_eq!(cfg2.by_id["A"].agent_timeout_s, None);
+}
+
+/// A scratch git repo with one commit — the minimum substrate for a real
+/// attempt (the base branch the worktree is cut from).
+fn git_init(repo: &Path) {
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(repo)
+            .output()
+            .expect("git must be available");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-b", "main"]);
+    std::fs::write(repo.join("README.md"), "# scratch\n").unwrap();
+    run(&["add", "."]);
+    run(&["commit", "-m", "init"]);
+}
+
+/// The per-task timeout reaches the ATTEMPT (spec: config/a-task-may-
+/// override-the-agent-timeout#per-task-timeout-wins-over-defaults): a task
+/// declaring `agent_timeout_s: 2` runs under a campaign whose resolved
+/// (post-`with_config_defaults`) timeout is the 3600 default — and the
+/// attempt is killed at the task's 2s, not the campaign's hour. Same
+/// offline substrate as tests/watchdog.rs: scratch git repo + an agent
+/// command that hangs forever; no network, no LLM.
+#[test]
+fn a_per_task_agent_timeout_kills_the_attempt() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _env = EnvVar::remove("AF_AGENT_TIMEOUT_S");
+    let _legacy = EnvVar::remove("TF_AGENT_TIMEOUT_S");
+    // Commit identity for the worktree/archive git calls.
+    let _an = EnvVar::set("GIT_AUTHOR_NAME", "af test");
+    let _ae = EnvVar::set("GIT_AUTHOR_EMAIL", "af@test");
+    let _cn = EnvVar::set("GIT_COMMITTER_NAME", "af test");
+    let _ce = EnvVar::set("GIT_COMMITTER_EMAIL", "af@test");
+
+    let d = fresh_dir("task-timeout-attempt");
+    // ABSOLUTE fixture paths: the gate's disk-backed scratch TMPDIR may be a
+    // RELATIVE path, and af's git subprocesses run with cwd = the repo — a
+    // relative worktree path would then resolve against the REPO directory
+    // while the orchestrator (process cwd) looks for it one level up, and
+    // the agent spawn fails to chdir. Canonicalizing the fixture root makes
+    // the test independent of where (and how) its scratch lives.
+    let d = d.canonicalize().unwrap();
+    // RAII scratch cleanup (agentflow#10): the whole fixture tree — repo,
+    // state dir, worktrees — goes away on drop, panic or not, so a failed
+    // run cannot leak inodes on the build host.
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _scratch = Scratch(d.clone());
+    let repo = d.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init(&repo);
+
+    // The agent hangs forever (`exec` replaces the shell, so the kill lands
+    // on the sleep itself); max_attempts=1 makes the killed attempt terminal.
+    let (tasks, workers) = write_config(
+        &d.join("config"),
+        r#"{ "tasks": [ {"id":"A","title":"timeout probe","scope":["DONE.txt"],
+                         "accept":"test -f DONE.txt","agent_timeout_s":2} ] }"#,
+        r#"{ "defaults": {"max_attempts": 1, "accept_timeout_s": 10},
+             "workers": [ {"name":"w1","provider":"p","model":"m","enabled":true,
+                           "command":"exec sleep 300"} ] }"#,
+    );
+    let cfg = load(&tasks, &workers).expect("the e2e config loads");
+    // The campaign's RESOLVED timeout is the 3600 default — the task's 2s
+    // must replace it for this attempt.
+    let st = Settings {
+        repo_dir: repo.clone(),
+        state_dir: d.join("state"),
+        worktree_root: d.join("wt"),
+        max_parallel: 2,
+        branch_prefix: "tf".into(),
+        poll_secs: 1,
+        gate_env: vec![],
+        tasks_file: tasks.clone(),
+        workers_file: workers.clone(),
+        prompt_file: d.join("no-template.md"),
+        agent_timeout_s: 3600,
+        agent_stall_s: 0,
+        agent_max_turns: 0,
+        max_wall_clock_s: 0,
+        max_tokens: 0,
+        sandbox_cmd: vec![],
+    };
+
+    let start = Instant::now();
+    let code = run_loop(&cfg, &st, &RunOptions::default());
+    let elapsed = start.elapsed();
+
+    // The attempt fails (the killed agent produced nothing) and the campaign
+    // exits 2; the whole run is bounded by the TASK's 2s — a wiring miss
+    // would sit out the campaign's 3600s instead.
+    assert_eq!(code, 2, "a timeout-killed attempt must fail the campaign");
+    let state = Store::new(st.state_dir.clone()).load();
+    assert_eq!(state["A"].state, TaskState::Failed);
+    assert!(
+        elapsed >= Duration::from_secs(2),
+        "the kill fires at the task timeout, not instantly (took {elapsed:?})"
+    );
+    assert!(
+        elapsed < Duration::from_secs(60),
+        "the task's 2s must bound the attempt, not the campaign's 3600s (took {elapsed:?})"
+    );
+
+    // The receipt is diagnosable: a silent, killed agent, not an exit code.
+    let receipts = Store::new(st.state_dir.clone()).load_receipts();
+    assert_eq!(receipts.len(), 1, "one receipt for the killed attempt");
+    let err = receipts[0]
+        .error
+        .as_deref()
+        .unwrap_or_else(|| panic!("failed receipt must carry an error: {receipts:?}"));
+    assert!(err.contains("no output"), "the kill is diagnosable: {err}");
+}
+
+// spec: state/cost-receipts#silent-gate-failure-names-the-missing-output
+// spec: state/cost-receipts#silent-gate-failure-reproduces-the-accept-command
+/// A gate that fails SILENTLY (`grep -q` prints nothing when it rejects) must
+/// still be diagnosable: the failure reason carries the VERBATIM accept
+/// command after the `(gate produced no output; exit N)` marker, and the
+/// verdict stays a REAL `agent` verdict (af-evidence EV-5-DOCS — a quiet
+/// failing grep IS the gate rejecting the work). Same offline substrate as
+/// `a_per_task_agent_timeout_kills_the_attempt`: scratch git repo, a stub
+/// agent that commits an empty change, no network, no LLM.
+#[test]
+fn a_silent_gate_failure_reason_carries_the_verbatim_accept() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _an = EnvVar::set("GIT_AUTHOR_NAME", "af test");
+    let _ae = EnvVar::set("GIT_AUTHOR_EMAIL", "af@test");
+    let _cn = EnvVar::set("GIT_COMMITTER_NAME", "af test");
+    let _ce = EnvVar::set("GIT_COMMITTER_EMAIL", "af@test");
+
+    let d = fresh_dir("silent-gate-echo");
+    let d = d.canonicalize().unwrap();
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _scratch = Scratch(d.clone());
+    let repo = d.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init(&repo);
+
+    // The agent exits 0 and commits (an empty commit is still a commit
+    // ahead), so the POST-AGENT gate runs and rejects SILENTLY: grep -q
+    // prints nothing when the pattern is missing, exit 1, no output.
+    let (tasks, workers) = write_config(
+        &d.join("config"),
+        r#"{ "tasks": [ {"id":"A","title":"silent gate probe",
+                         "accept":"grep -q AF_SILENT_GATE_NO_MATCH_7Q4 README.md"} ] }"#,
+        r#"{ "defaults": {"max_attempts": 1, "accept_timeout_s": 30},
+             "workers": [ {"name":"w1","provider":"p","model":"m","enabled":true,
+                           "command":"git commit --allow-empty -m af-silent-gate-probe"} ] }"#,
+    );
+    let cfg = load(&tasks, &workers).expect("the e2e config loads");
+    let st = Settings {
+        repo_dir: repo.clone(),
+        state_dir: d.join("state"),
+        worktree_root: d.join("wt"),
+        max_parallel: 2,
+        branch_prefix: "tf".into(),
+        poll_secs: 1,
+        gate_env: vec![],
+        tasks_file: tasks.clone(),
+        workers_file: workers.clone(),
+        prompt_file: d.join("no-template.md"),
+        agent_timeout_s: 3600,
+        agent_stall_s: 0,
+        agent_max_turns: 0,
+        max_wall_clock_s: 0,
+        max_tokens: 0,
+        sandbox_cmd: vec![],
+    };
+
+    let code = run_loop(&cfg, &st, &RunOptions::default());
+    assert_eq!(code, 2, "the silent gate rejection fails the campaign");
+
+    let receipts = Store::new(st.state_dir.clone()).load_receipts();
+    assert_eq!(receipts.len(), 1, "one receipt for the failed attempt");
+    let r = &receipts[0];
+    assert_eq!(r.outcome, "failed", "gate rejection: {r:?}");
+    let err = r
+        .error
+        .as_deref()
+        .unwrap_or_else(|| panic!("failed receipt must carry an error: {r:?}"));
+    assert!(
+        err.contains("(gate produced no output; exit 1)"),
+        "the no-output marker stays: {err}"
+    );
+    assert!(
+        err.contains("accept command: grep -q AF_SILENT_GATE_NO_MATCH_7Q4 README.md"),
+        "the VERBATIM accept command is in the reason: {err}"
+    );
+    assert_eq!(
+        r.failure_class.as_deref(),
+        Some("agent"),
+        "a silent gate is still a REAL verdict, never infra: {err}"
+    );
+}
+
+// spec: state/cost-receipts#gate-failure-receipts-carry-the-failing-tail
+/// A gate that SPEAKS keeps its byte-identical historical reason: the gate's
+/// own words are the verdict and the accept echo is appended ONLY when the
+/// gate printed nothing.
+#[test]
+fn a_loud_gate_failure_reason_stays_byte_identical() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _an = EnvVar::set("GIT_AUTHOR_NAME", "af test");
+    let _ae = EnvVar::set("GIT_AUTHOR_EMAIL", "af@test");
+    let _cn = EnvVar::set("GIT_COMMITTER_NAME", "af test");
+    let _ce = EnvVar::set("GIT_COMMITTER_EMAIL", "af@test");
+
+    let d = fresh_dir("loud-gate-reason");
+    let d = d.canonicalize().unwrap();
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _scratch = Scratch(d.clone());
+    let repo = d.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    git_init(&repo);
+
+    let (tasks, workers) = write_config(
+        &d.join("config"),
+        r#"{ "tasks": [ {"id":"A","title":"loud gate probe",
+                         "accept":"echo gate-says-no; exit 3"} ] }"#,
+        r#"{ "defaults": {"max_attempts": 1, "accept_timeout_s": 30},
+             "workers": [ {"name":"w1","provider":"p","model":"m","enabled":true,
+                           "command":"git commit --allow-empty -m af-loud-gate-probe"} ] }"#,
+    );
+    let cfg = load(&tasks, &workers).expect("the e2e config loads");
+    let st = Settings {
+        repo_dir: repo.clone(),
+        state_dir: d.join("state"),
+        worktree_root: d.join("wt"),
+        max_parallel: 2,
+        branch_prefix: "tf".into(),
+        poll_secs: 1,
+        gate_env: vec![],
+        tasks_file: tasks.clone(),
+        workers_file: workers.clone(),
+        prompt_file: d.join("no-template.md"),
+        agent_timeout_s: 3600,
+        agent_stall_s: 0,
+        agent_max_turns: 0,
+        max_wall_clock_s: 0,
+        max_tokens: 0,
+        sandbox_cmd: vec![],
+    };
+
+    let code = run_loop(&cfg, &st, &RunOptions::default());
+    assert_eq!(code, 2, "the gate rejection fails the campaign");
+
+    let receipts = Store::new(st.state_dir.clone()).load_receipts();
+    assert_eq!(receipts.len(), 1, "one receipt for the failed attempt");
+    let r = &receipts[0];
+    assert_eq!(r.outcome, "failed", "gate rejection: {r:?}");
+    let err = r
+        .error
+        .as_deref()
+        .unwrap_or_else(|| panic!("failed receipt must carry an error: {r:?}"));
+    assert_eq!(
+        err, "acceptance gate failed (exit 3): gate-says-no",
+        "byte-identical historical reason for a gate that spoke"
+    );
+    assert_eq!(r.failure_class.as_deref(), Some("agent"));
+}
+
+// spec: config/task-schema-loading#afgate-host-preflight-warns-at-validate-time
+/// Gate preflight (r3): a task whose accept shells out to the build-host gate
+/// (`scripts/af-gate-remote.sh`) is unpassable without `AFGATE_HOST` — the
+/// script exits 2 ("AFGATE_HOST is unset") and EVERY attempt's gate fails
+/// infra, burning the whole attempt budget before any agent speaks. Like the
+/// `api_key_env` warning this is advisory (a launcher may export the variable
+/// only at run time), so the config still loads and no exit code changes —
+/// but the warning must surface at validate time, where it costs nothing.
+///
+/// Three phases in one test because `std::env` is process-global and every
+/// env-mutating test in this binary serializes on `ENV_LOCK`:
+///   1. gate-remote accept + AFGATE_HOST unset → warning, config still loads;
+///   2. same config with AFGATE_HOST exported → no warning;
+///   3. a plain accept (no gate-remote substring) → no warning either way.
+#[test]
+fn gate_remote_accept_without_afgate_host_warns() {
+    let _guard = ENV_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let d = fresh_dir("gate-preflight");
+
+    // 1. Unset host: the warning fires, names the task and carries the fix.
+    let _host = EnvVar::remove("AFGATE_HOST");
+    let (tasks, workers) = write_config(
+        &d.join("unset"),
+        r#"{ "tasks": [ {"id":"G","title":"gated on the build host",
+                 "accept":"scripts/af-gate-remote.sh SI-GATE-PREFLIGHT rust"} ] }"#,
+        ONE_WORKER,
+    );
+    let cfg = load(&tasks, &workers).expect("a gate-remote accept still loads");
+    let warn = cfg
+        .warnings
+        .iter()
+        .find(|w| w.contains("AFGATE_HOST"))
+        .unwrap_or_else(|| panic!("unset AFGATE_HOST must warn: {:?}", cfg.warnings));
+    assert!(warn.contains("task 'G'"), "warning names the task: {warn}");
+    assert!(
+        warn.contains("af-gate-remote.sh"),
+        "warning names the gate script: {warn}"
+    );
+    assert!(
+        warn.contains("AF_AGENT_ENV_PASSTHROUGH"),
+        "warning carries the fix: {warn}"
+    );
+
+    // 2. Exported host: the very same config loads without the warning.
+    let _exported = EnvVar::set("AFGATE_HOST", "build-host-alias");
+    let cfg_ok = load(&tasks, &workers).expect("the same config loads");
+    assert!(
+        !cfg_ok.warnings.iter().any(|w| w.contains("AFGATE_HOST")),
+        "an exported AFGATE_HOST silences the preflight warning: {:?}",
+        cfg_ok.warnings
+    );
+
+    // 3. A plain accept never triggers the preflight warning — the check keys
+    // on the gate script, not on accept commands in general.
+    let _unset = EnvVar::remove("AFGATE_HOST");
+    let (tasks_plain, workers_plain) = write_config(
+        &d.join("plain"),
+        r#"{ "tasks": [ {"id":"P","title":"plain","accept":"cargo test --offline"} ] }"#,
+        ONE_WORKER,
+    );
+    let cfg_plain = load(&tasks_plain, &workers_plain).expect("the plain config loads");
+    assert!(
+        !cfg_plain.warnings.iter().any(|w| w.contains("AFGATE_HOST")),
+        "a plain accept must not trigger the preflight warning: {:?}",
+        cfg_plain.warnings
+    );
 }

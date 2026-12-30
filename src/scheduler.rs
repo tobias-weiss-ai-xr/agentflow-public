@@ -247,13 +247,53 @@ pub fn find_deadlock_in(
 mod tests {
     use super::*;
     use crate::config::load;
+    use std::ops::Deref;
+    use std::path::{Path, PathBuf};
+
+    /// RAII guard for a scratch directory under std::env::temp_dir()
+    /// (agentflow#10): the directory is removed when the guard drops — on
+    /// success OR panic — so test runs never leak `af-*` scratch dirs.
+    pub struct TmpDirGuard {
+        path: PathBuf,
+    }
+
+    impl TmpDirGuard {
+        fn new(path: PathBuf) -> Self {
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TmpDirGuard { path }
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Deref for TmpDirGuard {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TmpDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     fn cfg_with(tasks_json: &str, workers_json: &str) -> Config {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let d = std::env::temp_dir().join(format!("af-sched-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
+        let _guard = TmpDirGuard::new(d);
+        let d = _guard.path();
         std::fs::write(d.join("tasks.json"), tasks_json).unwrap();
         std::fs::write(d.join("workers.json"), workers_json).unwrap();
         load(&d.join("tasks.json"), &d.join("workers.json")).unwrap()
@@ -513,9 +553,6 @@ mod tests {
     fn property_no_deadlock_crash_on_random_dags() {
         // Seeded pseudo-random DAG: deadlock detection must never panic and
         // must be consistent with ready_tasks (blocked == nothing ready && nothing running).
-        let d = std::env::temp_dir().join(format!("af-prop-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
         let mut seed: u64 = 0x5eed;
         let mut rng = || {
             seed = seed

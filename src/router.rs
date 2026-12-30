@@ -10,8 +10,9 @@
 use crate::config::Worker;
 use crate::cost::{self, Basis};
 use crate::state::Receipt;
+use std::cell::RefCell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Tie tolerance for the score comparison: two scores whose difference is
 /// at most this are a TIE, not a strict win. This is a numerical tie
@@ -46,6 +47,18 @@ pub struct Router {
     /// tie-break's cost comparison. `None` = no assumption, so a worker with
     /// no declaration of its own stays neutral exactly as before.
     assumed_price: Option<f64>,
+    /// worker name -> whether its LAST recorded attempt failed with the
+    /// `[infra]` failure classification (turn cap, timeout, provider
+    /// exhaustion). A `true` entry makes [`Router::pick`] skip the worker
+    /// for exactly ONE dispatch turn, then the entry is consumed (cleared)
+    /// — an infra failure says the infrastructure broke, not the worker, so
+    /// it must not stall the campaign, yet routing the next task straight
+    /// back into a broken provider wastes a turn. `pick` takes `&self`
+    /// (every call site does), so the consume-on-skip lives behind this
+    /// `RefCell`. NEVER persisted and NEVER a trust input: the stats and
+    /// durations above are the worker's measured reliability, the cooldown
+    /// is a one-turn routing skip only.
+    last_attempt_infra: RefCell<HashMap<String, bool>>,
 }
 
 impl Router {
@@ -60,8 +73,41 @@ impl Router {
             // `run_loop`), exactly as before this statistic existed.
             let dur = rec.counts_as_verdict().then_some(rec.wall_clock_s);
             r.record(&rec.worker, rec.is_success(), dur);
+            // One-turn infra cooldown: the LAST receipt per worker in
+            // replay order decides the entry (last write wins), so a
+            // verdict after an infra failure clears a stale cooldown.
+            r.set_last_attempt_infra(&rec.worker, Self::receipt_is_infra(rec));
         }
         r
+    }
+
+    /// Is this receipt a FAILURE whose [`Receipt::failure_class`] is the
+    /// `"infra"` classification (provider, transport, harness, git/io —
+    /// the infrastructure failed, not the worker)?
+    fn receipt_is_infra(rec: &Receipt) -> bool {
+        rec.failure_class.as_deref() == Some("infra")
+    }
+
+    /// Record whether a worker's most recent attempt failed with the
+    /// `[infra]` classification. `true` cools the worker down for the next
+    /// [`Router::pick`] (one turn); `false` clears any cooldown (a verdict
+    /// — win or non-infra loss — re-qualifies it immediately). Trust stats
+    /// and durations are NEVER touched here: the cooldown is a routing
+    /// skip, not a reliability verdict.
+    pub fn set_last_attempt_infra(&mut self, worker: &str, infra: bool) {
+        self.last_attempt_infra
+            .borrow_mut()
+            .insert(worker.to_string(), infra);
+    }
+
+    /// Is the worker currently cooled down (last recorded attempt was an
+    /// `[infra]` failure and no pick has consumed the cooldown yet)?
+    pub fn is_cooled_down(&self, worker: &str) -> bool {
+        self.last_attempt_infra
+            .borrow()
+            .get(worker)
+            .copied()
+            .unwrap_or(false)
     }
 
     /// Set the campaign-wide assumed price for the tie-break's cost
@@ -113,26 +159,74 @@ impl Router {
             .map(|(sum, n)| sum / *n as f64)
     }
 
-    /// UCB1 pick among eligible (free) workers. Deterministic. A STRICTLY
-    /// higher score always wins: measured reliability must outrank every
-    /// declared or incidental assumption. Both remaining tie-breaks — a
-    /// DECLARED cost, then MEAN DURATION — are consulted ONLY on a score
-    /// tie, never as score terms, for the same reason: cost-per-task and
-    /// wall-clock-per-task are both confounded by task difficulty (the
-    /// hard work goes to the trusted worker), so either as a score term
-    /// would penalise a worker for being given the hard tasks and starve
-    /// it — a self-reinforcing bias. UCB1's exploration term still
-    /// guarantees an unpicked worker is eventually tried, so no tie-break
-    /// can starve one. On a tie within [`SCORE_TIE_EPSILON`] the ordering
-    /// is trust > effective cost basis > duration > config order: the CHEAPER
-    /// of the two EFFECTIVE bases ([`cost::compare`] — a worker's own
-    /// declaration, else the campaign's [`Router::set_assumed_price`]) wins
-    /// when comparable;
-    /// when the costs do not decide — bases incomparable or equal — the
-    /// worker with the strictly LOWER [`mean_duration_s`] wins; otherwise
-    /// config order. A worker with no duration history never displaces
-    /// the incumbent, and a missing duration is never treated as zero.
+    /// UCB1 pick among eligible (free) workers. The scoring itself is
+    /// documented on [`Router::pick_scored`].
+    ///
+    /// Before the scoring runs, the one-turn infra cooldown is applied
+    /// (spec: scheduling/the-router-cools-down-infra-failing-workers-for-
+    /// one-turn): a worker whose last recorded attempt failed with the
+    /// `[infra]` classification is skipped for exactly ONE dispatch turn —
+    /// this pick consumes the cooldown (the entry is cleared), so the
+    /// worker is eligible again on the next turn. Cooling down never
+    /// stalls the task: when every candidate is cooled (e.g. the sole
+    /// enabled worker), the pick falls back to the full candidate list
+    /// and the entries stay.
     pub fn pick<'a, I: IntoIterator<Item = &'a Worker>>(&self, eligible: I) -> Option<&'a Worker> {
+        let candidates: Vec<&'a Worker> = eligible.into_iter().collect();
+        let cooled: HashSet<&str> = {
+            let map = self.last_attempt_infra.borrow();
+            candidates
+                .iter()
+                .map(|w| w.name.as_str())
+                .filter(|name| map.get(*name).is_some_and(|v| *v))
+                .collect()
+        };
+        if !cooled.is_empty() {
+            let active: Vec<&'a Worker> = candidates
+                .iter()
+                .copied()
+                .filter(|w| !cooled.contains(w.name.as_str()))
+                .collect();
+            if !active.is_empty() {
+                // The turn is consumed: the consulted cooldown entries are
+                // cleared so those workers are eligible again on the next
+                // pick. A cooled worker NOT in the candidate pool keeps
+                // its entry — this turn never reached it.
+                self.last_attempt_infra
+                    .borrow_mut()
+                    .retain(|name, _| !cooled.contains(name.as_str()));
+                return self.pick_scored(active);
+            }
+            // Every candidate is cooled down — cooling down must not stall
+            // the task: fall through and pick from the full candidate list
+            // (the entries stay; the next turn may still cool them).
+        }
+        self.pick_scored(candidates)
+    }
+
+    /// The UCB1 scoring core of [`Router::pick`], over an already-filtered
+    /// candidate list. Deterministic. A STRICTLY higher score always wins:
+    /// measured reliability must outrank every declared or incidental
+    /// assumption. Both remaining tie-breaks — a DECLARED cost, then MEAN
+    /// DURATION — are consulted ONLY on a score tie, never as score terms,
+    /// for the same reason: cost-per-task and wall-clock-per-task are both
+    /// confounded by task difficulty (the hard work goes to the trusted
+    /// worker), so either as a score term would penalise a worker for being
+    /// given the hard tasks and starve it — a self-reinforcing bias. UCB1's
+    /// exploration term still guarantees an unpicked worker is eventually
+    /// tried, so no tie-break can starve one. On a tie within
+    /// [`SCORE_TIE_EPSILON`] the ordering is trust > effective cost basis >
+    /// duration > config order: the CHEAPER of the two EFFECTIVE bases
+    /// ([`cost::compare`] — a worker's own declaration, else the campaign's
+    /// [`Router::set_assumed_price`]) wins when comparable; when the costs
+    /// do not decide — bases incomparable or equal — the worker with the
+    /// strictly LOWER [`mean_duration_s`] wins; otherwise config order. A
+    /// worker with no duration history never displaces the incumbent, and a
+    /// missing duration is never treated as zero.
+    fn pick_scored<'a, I: IntoIterator<Item = &'a Worker>>(
+        &self,
+        eligible: I,
+    ) -> Option<&'a Worker> {
         let n_total: u64 = self.stats.values().map(|(_, n)| n).sum();
         let mut best: Option<(f64, Option<Basis>, Option<f64>, &Worker)> = None;
         for w in eligible {
@@ -564,5 +658,139 @@ mod tests {
         // (1/3) loses to an untouched fresh worker (prior 0.5 + exploration).
         let pool = [worker("w1"), worker("w2")];
         assert_eq!(r.pick(pool.iter()).unwrap().name, "w2");
+    }
+
+    fn infra_receipt(worker: &str) -> Receipt {
+        Receipt {
+            failure_class: Some("infra".into()),
+            ..receipt(worker, "failed")
+        }
+    }
+
+    // spec: scheduling/the-router-cools-down-infra-failing-workers-for-one-turn
+    // spec: scheduling/the-router-cools-down-infra-failing-workers-for-one-turn#infra-failed-worker-is-skipped-once
+    #[test]
+    fn infra_failed_worker_is_skipped_for_one_turn_then_eligible() {
+        // a and b are both 3/3: a pure trust tie, so WITHOUT the cooldown
+        // the score tie falls through cost (incomparable) → duration
+        // (equal) → config order and "a" wins. With "a" on the one-turn
+        // infra cooldown, the next pick MUST skip it — the skip is what
+        // changes the outcome, nothing else.
+        let receipts = [
+            receipt("a", "merged"),
+            receipt("a", "merged"),
+            receipt("a", "merged"),
+            receipt("b", "merged"),
+            receipt("b", "merged"),
+            receipt("b", "merged"),
+        ];
+        let plain = Router::from_receipts(&receipts);
+        let pool = [worker("a"), worker("b")];
+        assert_eq!(
+            plain.pick(pool.iter()).unwrap().name,
+            "a",
+            "baseline: the tie decides by config order"
+        );
+        // The worker's LAST attempt failed with an `[infra]` class (turn
+        // cap, timeout, provider exhaustion): cool it down. The failure is
+        // not a trust verdict, so the stats are untouched.
+        let mut r = Router::from_receipts(&receipts);
+        r.set_last_attempt_infra("a", true);
+        assert!(r.is_cooled_down("a"));
+        assert_eq!(
+            r.pick(pool.iter()).unwrap().name,
+            "b",
+            "an infra-failed worker is skipped for one dispatch turn"
+        );
+        // The pick CONSUMED the cooldown: exactly one turn later "a" is
+        // eligible again — and the untouched trust tie now decides by
+        // config order, as the baseline showed.
+        assert!(!r.is_cooled_down("a"), "the cooldown lasts ONE turn");
+        assert_eq!(r.pick(pool.iter()).unwrap().name, "a");
+    }
+
+    // spec: scheduling/the-router-cools-down-infra-failing-workers-for-one-turn#sole-worker-is-never-skipped
+    #[test]
+    fn sole_infra_failed_worker_is_never_skipped() {
+        let mut r = Router::default();
+        r.set_last_attempt_infra("solo", true);
+        let pool = [worker("solo")];
+        assert_eq!(
+            r.pick(pool.iter()).unwrap().name,
+            "solo",
+            "cooling down must not stall the task: the sole enabled worker is always picked"
+        );
+        // The fallback pick does NOT consume the cooldown — the entry
+        // survives, so a worker that is STILL the only one keeps being
+        // picked, and a peer joining the pool later still meets the
+        // cooldown once.
+        assert!(r.is_cooled_down("solo"));
+    }
+
+    // spec: scheduling/the-router-cools-down-infra-failing-workers-for-one-turn#trust-is-unchanged-by-cooldown
+    #[test]
+    fn cooldown_leaves_trust_and_durations_untouched() {
+        let receipts = vec![
+            receipt("w1", "merged"),
+            receipt("w1", "failed"),
+            receipt("w1", "merged"),
+            receipt("w2", "merged"),
+        ];
+        let plain = Router::from_receipts(&receipts);
+        let mut cooled = Router::from_receipts(&receipts);
+        cooled.set_last_attempt_infra("w1", true);
+        let pool = [worker("w1"), worker("w2")];
+        // Exercise the skip AND the consume, then demand the trust values
+        // and mean durations are byte-identical with and without the
+        // feature: the cooldown is a routing skip, never a reliability
+        // verdict, and it touches no ledger statistic.
+        assert_eq!(cooled.pick(pool.iter()).unwrap().name, "w2");
+        let _ = cooled.pick(pool.iter());
+        for name in ["w1", "w2", "ghost"] {
+            assert_eq!(
+                plain.trust(name).map(f64::to_bits),
+                cooled.trust(name).map(f64::to_bits),
+                "trust of {name} must be byte-identical"
+            );
+            assert_eq!(
+                plain.mean_duration_s(name).map(f64::to_bits),
+                cooled.mean_duration_s(name).map(f64::to_bits),
+                "mean duration of {name} must be byte-identical"
+            );
+        }
+    }
+
+    // spec: scheduling/the-router-cools-down-infra-failing-workers-for-one-turn#infra-failed-worker-is-skipped-once
+    #[test]
+    fn from_receipts_cools_the_worker_whose_last_attempt_was_infra() {
+        // Last receipt per worker in replay order wins: an infra failure
+        // AFTER the verdicts cools the worker down ...
+        let r = Router::from_receipts(&[
+            receipt("a", "merged"),
+            infra_receipt("a"),
+            receipt("b", "merged"),
+        ]);
+        assert!(r.is_cooled_down("a"));
+        assert!(!r.is_cooled_down("b"), "a clean history is never cooled");
+        // ... while a verdict AFTER the infra failure clears a stale
+        // cooldown: only the LAST attempt counts.
+        let r2 = Router::from_receipts(&[infra_receipt("a"), receipt("a", "merged")]);
+        assert!(!r2.is_cooled_down("a"));
+    }
+
+    // spec: scheduling/the-router-cools-down-infra-failing-workers-for-one-turn#infra-failed-worker-is-skipped-once
+    #[test]
+    fn cooldown_of_an_absent_worker_survives_a_pick() {
+        // A turn whose candidate pool never contains the cooled worker
+        // must not burn its cooldown: the skip only counts when the
+        // router actually had the chance to pick it.
+        let mut r = Router::default();
+        r.set_last_attempt_infra("a", true);
+        let pool = [worker("b")];
+        assert_eq!(r.pick(pool.iter()).unwrap().name, "b");
+        assert!(
+            r.is_cooled_down("a"),
+            "a pick that never reached the cooled worker consumes nothing"
+        );
     }
 }

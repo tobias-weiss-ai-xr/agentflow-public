@@ -17,6 +17,7 @@
 use agentflow::config::{self, Settings, TaskState};
 use agentflow::run::{self, CostFilter, RunOptions};
 use agentflow::state::{AttemptPhase, Receipt, Store, TaskStatus};
+use agentflow::worktree;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -675,5 +676,188 @@ fn the_next_run_does_not_count_an_already_counted_attempt_again() {
     assert_eq!(
         st["A"].attempts, 2,
         "exactly two started attempts: the interrupted one and the merged one"
+    );
+}
+
+// --- GH12-CONTINUATION ------------------------------------------------
+//
+// GitHub #12 (spec: lifecycle/turn-cap-continuation-attempt,
+// lifecycle/interrupted-work-is-kept-and-resumed): a turn-cap continuation —
+// or ANY fresh attempt when a newer archived branch exists — must start in a
+// worktree SEEDED from the newest archived branch, not at main with zero
+// commits where the kept wip is only findable by listing branches. And the
+// pre-dispatch reuse path must not spend a full gate on an archive KNOWN to
+// be incomplete (turn cap / timeout with uncommitted files): it goes straight
+// to the seeded continuation instead.
+
+/// A worker whose `command` proves which tree the attempt was cut from: it
+/// writes `seeded` when the archived wip file (`src/lib.rs`) is already in
+/// the worktree, `missing` otherwise, commits the marker and exits 0.
+fn seeded_worker_json(max_attempts: u32) -> String {
+    format!(
+        r#"{{ "defaults": {{ "max_attempts": {max_attempts}, "accept_timeout_s": 10 }},
+            "workers": [ {{ "name": "w1", "provider": "openai", "model": "gpt-4o",
+                            "enabled": true, "cli": "sh",
+                            "command": "if [ -f src/lib.rs ]; then echo seeded > SEEDED.txt; else echo missing > SEEDED.txt; fi; git add SEEDED.txt && git commit -q -m marker" }} ] }}"#
+    )
+}
+
+/// Simulate a previous INCOMPLETE attempt's preserved work: a wip commit on
+/// `tf/<id>` archived under `<prefix>/<id>-rejected-…`, with the attempt
+/// branch itself deleted — exactly the state a turn-cap/timeout death with
+/// UNCOMMITTED files leaves after `preserve_work` committed the dirty edits
+/// under its "work preserved before cleanup" marker and cleanup removed the
+/// attempt branch, so the next attempt is a FRESH one (`create`, not a
+/// gate-only attach) and pre-dispatch reuse knows the archive is incomplete.
+/// Returns the archived branch's full name.
+fn archive_wip(f: &Fixture, id: &str, prefix: &str) -> String {
+    let branch = format!("{prefix}/{id}");
+    git(&f.st.repo_dir, &["checkout", "-b", &branch]);
+    std::fs::create_dir_all(f.st.repo_dir.join("src")).unwrap();
+    std::fs::write(f.st.repo_dir.join("src/lib.rs"), "wip\n").unwrap();
+    git(&f.st.repo_dir, &["add", "."]);
+    git(
+        &f.st.repo_dir,
+        &[
+            "commit",
+            "-m",
+            &format!("af: {id} attempt 1 — work preserved before cleanup"),
+        ],
+    );
+    let name =
+        worktree::archive_branch(&f.st.repo_dir, &branch, Some(1), agentflow::state::now_ts())
+            .expect("the wip commit is archivable");
+    git(&f.st.repo_dir, &["checkout", "main"]);
+    git(&f.st.repo_dir, &["branch", "-D", &branch]);
+    name
+}
+
+/// State as a turn-cap death with preserved work leaves it: one counted
+/// attempt, a native (never gate-verified) failure naming the preserved
+/// archive in `last_error`, ready for a fresh retry.
+fn state_after_incomplete_attempt(archive: &str) -> HashMap<String, TaskStatus> {
+    let mut status = HashMap::new();
+    let s = TaskStatus {
+        attempts: 1,
+        last_error: Some(format!(
+            "harness: turn cap 3 reached; work kept on branch {archive}"
+        )),
+        ..TaskStatus::default()
+    };
+    status.insert("A".to_string(), s);
+    status
+}
+
+/// A fresh attempt after an INCOMPLETE attempt (turn cap with UNCOMMITTED
+/// files, preserved under the "work preserved before cleanup" marker): the
+/// pre-dispatch reuse must NOT spend a full gate on the incomplete archive —
+/// it goes straight to the seeded continuation — and the attempt's worktree
+/// must be CUT at the newest archived branch, so the paid wip is physically
+/// present instead of only findable by listing branches. The archive stays
+/// until the attempt succeeds.
+#[test]
+fn a_fresh_attempt_after_an_incomplete_archive_is_seeded_from_it() {
+    let f = fixture(&tasks_json(), &seeded_worker_json(2));
+    let archive = archive_wip(&f, "A", "tf");
+
+    let store = Store::new(f.st.state_dir.clone());
+    store
+        .save(&state_after_incomplete_attempt(&archive))
+        .unwrap();
+
+    assert_eq!(
+        run::run_loop(&f.cfg, &f.st, &RunOptions::default()),
+        0,
+        "the seeded retry completes"
+    );
+
+    // The seed half: the agent found its own earlier wip ALREADY in the tree,
+    // exactly as a continuation or fresh retry must.
+    let marker = std::fs::read_to_string(f.st.repo_dir.join("SEEDED.txt")).unwrap();
+    assert_eq!(
+        marker.trim(),
+        "seeded",
+        "the fresh attempt's worktree was cut from the archived branch, not from main"
+    );
+    assert!(
+        f.st.repo_dir.join("src/lib.rs").exists(),
+        "the archived wip reached the base through the retry"
+    );
+    // The archive half (GitHub #12: "archive stays until the attempt
+    // succeeds"): seeding cut a fresh `tf/A` from the archive, it did not
+    // consume the archive itself.
+    assert!(
+        worktree::branch_exists(&f.st.repo_dir, &archive),
+        "the archive survives until the attempt succeeds"
+    );
+
+    // The prompt half: the retry prompt names the archived branch and tells
+    // the agent the work is already present (seeded), never to re-derive it.
+    let prompt = std::fs::read_to_string(f.st.state_dir.join("prompts/A.md")).unwrap();
+    assert!(
+        prompt.contains(&archive),
+        "the retry prompt names the archived branch: {prompt}"
+    );
+    assert!(
+        prompt.contains("Work already in your worktree") && prompt.contains("Continue from it"),
+        "a seeded attempt is told the work is already present: {prompt}"
+    );
+
+    // And the pre-dispatch reuse did NOT re-run a full gate on the incomplete
+    // archive — the run-state carried a native turn-cap `last_error`, and no
+    // `reuse rejected`/`reused` verdict was recorded for it (no receipt, the
+    // task went straight to the seeded attempt).
+    assert!(
+        store.load_receipts().iter().all(|r| r.outcome == "merged"),
+        "no pre-dispatch reuse verdict was spent on the incomplete archive: {:?}",
+        store.load_receipts()
+    );
+}
+
+/// The unseeded fallback (an archive exists but the task's CURRENT scope does
+/// not cover its changed paths): the retry prompt must NAME the archived
+/// branch AND give the restore instruction, so the agent restores it by hand
+/// instead of starting from scratch.
+#[test]
+fn an_unseeded_archive_is_named_with_a_restore_instruction() {
+    let f = fixture(
+        // The scope covers only the marker the agent writes — NOT the
+        // archived `src/lib.rs` — so seeding is refused on scope.
+        r#"{ "tasks": [ {"id":"A","title":"do the thing","accept":"true",
+                          "scope":["SEEDED.txt"]} ] }"#,
+        &seeded_worker_json(2),
+    );
+    let archive = archive_wip(&f, "A", "tf");
+
+    let store = Store::new(f.st.state_dir.clone());
+    store
+        .save(&state_after_incomplete_attempt(&archive))
+        .unwrap();
+
+    assert_eq!(
+        run::run_loop(&f.cfg, &f.st, &RunOptions::default()),
+        0,
+        "the unseeded retry still completes"
+    );
+
+    // Out of scope ⇒ not seeded: the worktree started from main, so the
+    // agent saw the archived file missing.
+    let marker = std::fs::read_to_string(f.st.repo_dir.join("SEEDED.txt")).unwrap();
+    assert_eq!(
+        marker.trim(),
+        "missing",
+        "an out-of-scope archive is never seeded into the worktree"
+    );
+
+    // But the prompt names the archive and tells the agent to restore it.
+    let prompt = std::fs::read_to_string(f.st.state_dir.join("prompts/A.md")).unwrap();
+    assert!(
+        prompt.contains(&archive),
+        "the unseeded retry prompt names the archived branch: {prompt}"
+    );
+    assert!(
+        prompt.contains("Work kept from a previous attempt")
+            && prompt.contains("Restore it before continuing"),
+        "an unseeded archive comes with a restore instruction: {prompt}"
     );
 }

@@ -424,3 +424,26 @@ THEN the worker's cooldown stays at most 30 s and the campaign keeps retrying ra
 GIVEN a worker whose only attempts all failed as infra
 WHEN trust statistics are computed
 THEN the receipts stay outside the verdict numerator and denominator exactly as before — only the cooldown pacing changed.
+
+### Requirement: The router cools down infra-failing workers for one turn
+
+The router SHALL skip, for one dispatch turn, a worker whose last recorded
+verdict attempt failed with an infra classification, unless that worker is
+the only enabled worker for the task.
+
+#### Scenario: infra-failed worker is skipped once
+
+- **WHEN** a worker's last attempt failed with an `[infra]` class
+  (turn cap, timeout, provider exhaustion)
+- **THEN** the router does not pick it on the next dispatch turn
+- **AND** it becomes eligible again after one turn
+
+#### Scenario: sole worker is never skipped
+
+- **WHEN** the infra-failed worker is the only enabled worker
+- **THEN** the router picks it (cooling down must not stall the task)
+
+#### Scenario: trust is unchanged by cooldown
+
+- **WHEN** a worker is cooled down
+- **THEN** its trust score and ledger statistics are untouched

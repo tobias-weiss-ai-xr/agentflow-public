@@ -7,7 +7,10 @@ use super::cost::{
 };
 use super::dry_run::dry_run;
 use super::recover::heal_stale_attempt;
-use super::reuse::{reuse_before_dispatch, reuse_disabled};
+use super::reuse::{
+    apply_reuse_verdict, reuse_candidate, reuse_disabled, revalidate_archived_branch, ReuseDone,
+    ReuseOutcome,
+};
 use super::status::board_of;
 use crate::config::{Config, Settings, TaskState};
 use crate::director::{campaign_spend_usd, reason, Consulted, Control};
@@ -16,7 +19,7 @@ use crate::gate;
 use crate::router::Router;
 use crate::run::attempt_landed_on_base;
 use crate::scheduler;
-use crate::state::{Receipt, Store, TaskStatus};
+use crate::state::{Receipt, ReceiptIndex, Store, TaskStatus};
 use crate::worktree;
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
@@ -37,6 +40,22 @@ pub struct RunOptions {
     pub no_director: bool,
 }
 
+/// What a dispatch sends back to the loop's reap: a finished attempt, or a
+/// finished pre-dispatch re-validation (GitHub #7, gate-scheduling design
+/// G1/G3). Both kinds of in-flight unit are registered in `running` — a
+/// re-validation consumes a parallel slot exactly like an attempt, so
+/// `AF_MAX_PARALLEL` accounts for the gate-host load — and both are reaped
+/// through the SAME channel, so either kind of completion wakes the
+/// dispatcher immediately instead of idling through the poll interval.
+enum LoopMsg {
+    /// An attempt finished: `(task id, worker name, outcome, wall-clock s)`.
+    Attempt(String, String, Outcome, f64),
+    /// A pre-dispatch re-validation finished. The verdict is applied by the
+    /// LOOP thread in the reap (never by the gate thread: run-state writes
+    /// stay single-threaded, like every other status mutation).
+    Reuse(ReuseDone),
+}
+
 /// Escalating per-worker backoff state. `level` is the number of
 /// consecutive infra failures; `until` is when the cooldown expires.
 /// Any verdict (merged/verified/non-infra failed) resets `level` to 0
@@ -45,6 +64,26 @@ pub struct RunOptions {
 pub struct BackoffState {
     pub until: std::time::Instant,
     pub level: u32,
+}
+
+/// Run a background thread's work, mapping a PANIC to `Err(reason)`.
+///
+/// A panicking attempt/re-validation thread never reaches its
+/// `tx.send(LoopMsg::…)`: its task and its parallel slot would stay in
+/// `running` forever, and every one of the loop's terminal conditions
+/// (all-done, drain, deadlock) waits for `running` to drain — the run
+/// would hang with no exit and no verdict. Catching the panic here (the
+/// default hook still prints the backtrace) lets the caller deliver a
+/// real outcome through the same channel; the reason strings use the
+/// controlled `harness:` vocabulary so `classify_failure` reads the
+/// panic as the infra fault it is. Pure for testing.
+pub(crate) fn catch_thread_panic<T>(f: impl FnOnce() -> T) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|p| {
+        p.downcast_ref::<&'static str>()
+            .map(|s| s.to_string())
+            .or_else(|| p.downcast_ref::<String>().cloned())
+            .unwrap_or_else(|| "unknown panic payload".to_string())
+    })
 }
 
 /// Cooldown seconds for a worker at `level` consecutive infra failures.
@@ -56,8 +95,14 @@ pub(crate) fn backoff_secs(level: u32, enabled_workers: usize) -> u64 {
     if level == 0 {
         return 0;
     }
-    let raw = 30u64.checked_shl(level.saturating_sub(1)).unwrap_or(300);
-    let secs = raw.min(300);
+    // The shift is clamped at 4 because 30 << 4 = 480 is already past the
+    // 300 s ceiling, so the schedule is unchanged — and the value can never
+    // overflow. `checked_shl` guards the SHIFT AMOUNT, not the result: at
+    // level 64 (shift 63) it "succeeds" while every significant bit of 30
+    // slides out of the u64, yielding 0 s of cooldown — the escalation
+    // silently vanished exactly for a worker that had failed the longest.
+    let shift = (level - 1).min(4);
+    let secs = (30u64 << shift).min(300);
     if enabled_workers <= 1 {
         secs.min(30)
     } else {
@@ -208,9 +253,25 @@ pub struct TriageCtx<'a> {
     pub director: bool,
 }
 
+/// Refresh the heartbeat of every in-flight attempt (spec:
+/// state/interrupted-attempts-carry-a-heartbeat-bounded-duration): one call
+/// per poll tick (each `reap` pass), stamping the liveness ts of each task
+/// in `running` into the Store's heartbeat sidecar — the same atomic write
+/// `run-state.json` uses, so a concurrent attempt-thread write is never
+/// torn and a losing stamp is superseded whole by the next tick. With
+/// nothing in flight this is a no-op — no load, no save.
+fn refresh_heartbeats(store: &Store, running: &HashMap<String, ()>) {
+    if running.is_empty() {
+        return;
+    }
+    let now = crate::state::now_ts() as i64;
+    let tasks: Vec<String> = running.keys().cloned().collect();
+    let _ = store.stamp_heartbeats(&tasks, now);
+}
+
 #[allow(clippy::too_many_arguments)] // the loop's whole bookkeeping state, in one place
 fn reap(
-    rx: &mpsc::Receiver<(String, String, Outcome, f64)>,
+    rx: &mpsc::Receiver<LoopMsg>,
     running: &Arc<Mutex<HashMap<String, ()>>>,
     worker_busy: &Arc<Mutex<HashMap<String, usize>>>,
     worker_backoff: &Arc<Mutex<HashMap<String, BackoffState>>>,
@@ -233,10 +294,26 @@ fn reap(
         Some(d) => rx.recv_timeout(d).ok(),
         None => rx.try_recv().ok(),
     };
-    for (id, worker_name, outcome, wall_s) in first
+    for msg in first
         .into_iter()
         .chain(std::iter::from_fn(|| rx.try_recv().ok()))
     {
+        let (id, worker_name, outcome, wall_s) = match msg {
+            LoopMsg::Attempt(id, worker_name, outcome, wall_s) => {
+                (id, worker_name, outcome, wall_s)
+            }
+            // A finished PRE-DISPATCH RE-VALIDATION (GitHub #7): the reuse
+            // gate ran on its own thread so the dispatch loop never stalled
+            // behind `accept_timeout_s`; the verdict is applied HERE, on the
+            // loop thread. No worker bookkeeping: a re-validation consumes a
+            // pool slot but no worker, so there is nothing to hand back to
+            // `worker_busy`/`worker_backoff`/the router.
+            LoopMsg::Reuse(done) => {
+                running.lock().unwrap().remove(&done.task_id);
+                apply_reuse_verdict(done, status, triage.st, store);
+                continue;
+            }
+        };
         running.lock().unwrap().remove(&id);
         let mut wb = worker_busy.lock().unwrap();
         if let Some(c) = wb.get_mut(&worker_name) {
@@ -272,10 +349,19 @@ fn reap(
                     matches!(outcome, Outcome::Merged | Outcome::Verified),
                     Some(wall_s),
                 );
+                // A verdict re-qualifies the worker immediately: any
+                // one-turn infra cooldown from an earlier attempt is
+                // consumed here, exactly as the startup replay's
+                // last-receipt-wins rule prescribes.
+                router.set_last_attempt_infra(&worker_name, false);
                 // Any verdict (merged, verified, or non-infra failed) resets
                 // the worker's backoff escalation to level 0.
                 worker_backoff.lock().unwrap().remove(&worker_name);
             } else {
+                // One-turn router cooldown: the next dispatch turn skips
+                // this worker (unless it is the only enabled one), so a
+                // broken provider is not handed the very next task.
+                router.set_last_attempt_infra(&worker_name, true);
                 // Escalating cooldown: 30 s → 60 s → 120 s → 240 s → 300 s
                 // ceiling. A solo worker is capped at 30 s so the campaign
                 // keeps trying instead of idling for minutes.
@@ -344,6 +430,19 @@ fn reap(
         }
         match outcome {
             Outcome::Merged => {
+                // The attempt branch has served its purpose (spec:
+                // lifecycle/attempt-branch-deleted-after-merge): the merge
+                // commit is on the base branch and the receipt records its
+                // id, so the branch carries no unique provenance. Delete it
+                // best-effort here — a git error never fails the run
+                // (worktree::drop_branch mirrors archive_branch's
+                // tolerance), and the post-merge `af clean --all` sweep is
+                // the backstop for leftovers.
+                if let Some(task) = triage.cfg.by_id.get(&id) {
+                    let repo = triage.cfg.repo_dir_for(task, &triage.st.repo_dir);
+                    let branch = format!("{}/{}", triage.st.branch_prefix, id);
+                    worktree::drop_branch(&repo, &branch);
+                }
                 s.state = TaskState::Done;
                 s.last_error = None;
                 println!("  ✓ {id} done (attempt {})", s.attempts);
@@ -524,8 +623,30 @@ fn reap(
                 }
             }
         }
-        let _ = store.save(status);
+        // Debounced whole-map save (B.3 / dogfood-r1 hot spot #1): the
+        // save stays right after the journal reconciliation above — a reap
+        // write must never widen the window between the attempt thread's
+        // phase journal and the reap that persists the outcome — but it is
+        // DEBOUNCED: a tick that reaped NOTHING never reaches here at all
+        // (the old code rewrote the whole map on every single poll tick),
+        // and a save whose map equals the last persisted one skips the
+        // O(#tasks) serialize+temp+fsync+rename entirely. Every real write
+        // still goes through the atomic temp+fsync+rename (ADR-3 /
+        // arc42 6.2 crash-safety contract).
+        let _ = store.save_if_changed(status);
     }
+    // Heartbeat (spec: state/interrupted-attempts-carry-a-heartbeat-
+    // bounded-duration): every reap pass IS the poll tick that re-checks
+    // the in-flight attempts, so stamp the liveness heartbeat on each of
+    // them at the END of the pass — persisted through the Store's atomic
+    // write — so an attempt interrupted by an orchestrator exit carries a
+    // bounded duration (`heartbeat - dispatch`) instead of the unbounded
+    // "time since dispatch" upper bound. The stamp deliberately follows
+    // this tick's bookkeeping save: a heartbeat write must never widen
+    // the window between the attempt thread's phase journal and the
+    // reap that persists the outcome (a reader must never observe a
+    // parked phase without its reason).
+    refresh_heartbeats(store, &running.lock().unwrap());
     reaped
 }
 
@@ -590,6 +711,9 @@ fn retry_parked_merges(
         if matches!(status.get(&id).map(|s| &s.state), Some(TaskState::Done)) {
             if let Some(p) = info {
                 router.record(&p.worker, true, Some(p.wall_clock_s));
+                // A success verdict re-qualifies the worker: any one-turn
+                // infra cooldown is consumed here, like every other verdict.
+                router.set_last_attempt_infra(&p.worker, false);
                 worker_backoff.lock().unwrap().remove(&p.worker);
             }
         } else {
@@ -785,7 +909,9 @@ pub fn pick_worker<'a>(
 
 /// Cascade (escalation) routing: the worker for a task's attempt under a
 /// declared `cascade`, when one applies. `attempt` is 1-based; the cascade
-/// is CHEAPEST-FIRST, so attempt N tries `cascade[N-1]`. Returns `None` when
+/// is CHEAPEST-FIRST — enforced at load by `normalize_cascade_costs`
+/// (zai-quota policy: the author declares membership, af owns the order),
+/// so attempt N tries `cascade[N-1]` knowing the cheapest worker ran first. Returns `None` when
 /// the task has no cascade, the attempt is past the cascade, the named
 /// worker is disabled, or it is busy with another task — the caller then
 /// falls back to UCB1 exactly as today. The gate remains the sole arbiter:
@@ -1038,9 +1164,16 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     // finish only the effects its dead attempt had not yet committed — a
     // crash must never re-run the expensive, non-replayable agent step.
     for id in &stale_running {
-        heal_stale_attempt(&cfg, st, &mut status, id, max_attempts);
+        let receipt = heal_stale_attempt(&cfg, st, &mut status, id, max_attempts);
+        // The reset state is durable BEFORE the interrupted receipt becomes
+        // visible: an observer polling both files must never see the
+        // receipt with the killed attempt's stale Running/Spawned state
+        // (interrupted_r22 pins this ordering).
+        let _ = store.save(&status);
+        if let Some(r) = receipt {
+            let _ = store.append_receipt(&r);
+        }
     }
-    let _ = store.save(&status);
 
     let log_dir = store.log_dir();
     let _ = std::fs::create_dir_all(&log_dir);
@@ -1075,7 +1208,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     let mut dispatch_rounds: u32 = 0;
     let mut checked_at_round: u32 = 0;
 
-    let (tx, rx) = mpsc::channel::<(String, String, Outcome, f64)>();
+    let (tx, rx) = mpsc::channel::<LoopMsg>();
     let merge_locks = worktree::MergeLocks::new();
     let worker_busy: Arc<Mutex<HashMap<String, usize>>> = Arc::new(Mutex::new(HashMap::new()));
     let worker_backoff: Arc<Mutex<HashMap<String, BackoffState>>> =
@@ -1111,6 +1244,19 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     let stop_flag = st.state_dir.join("stop");
     let mut draining = false;
     let mut last_cfg_mt = cfg_files_mtime(st);
+    // Dogfood-r1 operator finding: a config path that cannot be stat'd made
+    // hot_reload() early-return None on EVERY tick, silently — a run whose
+    // --tasks never reached Settings stat-failed forever and 0 reloads in
+    // 13 h drew no warning. Say it once, up front, where the operator sees
+    // it (main.rs now propagates the CLI flags, so this only fires for
+    // genuinely unstatable paths).
+    if last_cfg_mt.is_none() {
+        eprintln!(
+            "warning: cannot stat {} (or {}) — config hot-reload is DISABLED for this run; fix the path or export AF_TASKS_JSON/AF_WORKERS_JSON",
+            st.tasks_file.display(),
+            st.workers_file.display()
+        );
+    }
 
     println!(
         "agentflow run: {} tasks, {enabled} enabled worker(s), max_parallel={max_parallel}",
@@ -1159,6 +1305,8 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     // just archived. The one task-id burn that remains is the gate-failure
     // fallback: after a SECOND gate failure the next attempt MUST be a fresh
     // agent run, never another re-validation of the same rejected archive.
+    // Since #7 the gate itself runs on the re-validation thread, but the
+    // candidate bookkeeping stays on the loop: see `reuse_candidate`.
     let reuse_enabled = !reuse_disabled();
     let mut reuse_considered: HashSet<String> = HashSet::new();
     // Dirty-merge-target pre-flight: which dirty sets were already logged.
@@ -1175,20 +1323,38 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
     // Interrupted attempts are NOT worker verdicts (r9-interrupted): a kill
     // that says nothing about the worker must not dent its rate, so filter
     // them out at the call site before they reach the router.
-    let all_receipts = store.load_receipts();
+    // Incremental receipts (B.3 / dogfood-r1 hot spot #2): the receipts
+    // ledger is append-only, so a `ReceiptIndex` parses each receipt file
+    // AT MOST ONCE for the life of the run — the startup replay below and
+    // every poll's refresh only ever read NOT-YET-SEEN files, never a full
+    // reparse of the whole ledger.
+    let mut receipt_idx = ReceiptIndex::new();
+    store.refresh_receipts(&mut receipt_idx);
+    let all_receipts = receipt_idx.receipts();
     let verdicts: Vec<Receipt> = all_receipts
         .iter()
         .filter(|r| r.counts_as_verdict())
         .cloned()
         .collect();
     let mut router = Router::from_receipts(&verdicts);
+    // One-turn infra cooldown (spec:
+    // scheduling/the-router-cools-down-infra-failing-workers-for-one-turn):
+    // the verdicts filter above STRIPS infra receipts (they are not trust
+    // verdicts), so the cooldown reads the UNFILTERED list instead — a
+    // worker whose LAST attempt failed with the `[infra]` classification is
+    // skipped for exactly one dispatch turn, then eligible again. Trust
+    // stats are untouched: the cooldown is a routing skip only, never a
+    // reliability verdict (no config knob, no persistence).
+    for rec in &all_receipts {
+        router.set_last_attempt_infra(&rec.worker, rec.failure_class.as_deref() == Some("infra"));
+    }
     // The campaign-wide assumed price joins the tie-break's cost comparison,
     // so a worker that declares nothing is comparable instead of neutral.
     router.set_assumed_price(cfg.defaults.assume_price_per_mtok_usd);
     // Performance cache: avoid re-reading receipts on every loop iteration.
-    // The receipts only change when a new attempt completes (handled by reap),
-    // so we update `all_receipts_cache`, `measured_cache` (wall-clock), and
-    // `tokens_cache` (token spend) there.
+    // The receipts only change when a new attempt completes (handled by
+    // reap), so we update `all_receipts_cache`, `measured_cache`
+    // (wall-clock), and `tokens_cache` (token spend) there.
     let mut all_receipts_cache = all_receipts;
     let mut measured_cache = consumed_wall_clock_s(&all_receipts_cache, &in_scope);
     let mut tokens_cache = consumed_tokens(&all_receipts_cache, &in_scope);
@@ -1206,11 +1372,8 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
         } else {
             Some(Duration::from_secs(poll.max(1)))
         };
-        // Reap finished attempts and update receipt cache incrementally.
-        // Performance: we reload ALL receipts only when we detect new ones were
-        // appended (receipt count changed). typically only 0-1 new receipts
-        // per loop iteration, so this avoids full directory scans.
-        let receipt_count_before = all_receipts_cache.len();
+        // Reap finished attempts; the receipt index below picks up whatever
+        // receipts the reap (or a recover) appended.
         let reaped = reap(
             &rx,
             &running,
@@ -1233,11 +1396,13 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
         );
         exhausted_since_last.extend(reaped.exhausted);
         revise_since_last.extend(reaped.revise);
-        // Check if new receipts were appended (reap or recover writes them).
-        // If so, reload and update cache.
-        let all_receipts_fresh = store.load_receipts();
-        if all_receipts_fresh.len() != receipt_count_before {
-            all_receipts_cache = all_receipts_fresh;
+        // Pick up receipts appended since the last poll (reap or recover
+        // writes them). Incremental (B.3): the index parses ONLY the
+        // not-yet-seen receipt files — a quiet poll costs a directory scan
+        // and zero parses — and the derived caches are recomputed only
+        // when the index actually grew.
+        if store.refresh_receipts(&mut receipt_idx) {
+            all_receipts_cache = receipt_idx.receipts();
             measured_cache = consumed_wall_clock_s(&all_receipts_cache, &in_scope);
             tokens_cache = consumed_tokens(&all_receipts_cache, &in_scope);
         }
@@ -1631,24 +1796,106 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                 if running.lock().unwrap().len() >= max_parallel {
                     break;
                 }
-                // PRE-DISPATCH REUSE: a rejected attempt's work is already on
-                // disk under an archived branch, so re-buying it from a fresh
-                // agent is pure waste. Checked before a worker is picked
-                // (reuse consumes no worker slot); the gate still decides.
-                if reuse_enabled
-                    && reuse_before_dispatch(
-                        &cfg,
-                        st,
-                        &merge_locks,
-                        &t,
-                        &mut status,
-                        &mut reuse_considered,
-                        &gate_verdicts,
-                    )
-                {
-                    continue;
+                // PRE-DISPATCH REUSE (GitHub #7: off the dispatch loop): a
+                // rejected attempt's work is already on disk under an
+                // archived branch, so re-buying it from a fresh agent is
+                // pure waste. The CANDIDATE check is cheap git bookkeeping
+                // (which archive, judged at most once per run, no gate);
+                // the expensive half — the acceptance gate, bounded only
+                // by `accept_timeout_s` (3000 s is a configured reality) —
+                // runs on a re-validation THREAD while this loop keeps
+                // dispatching and reaping unrelated ready tasks. The
+                // re-validation consumes a parallel slot: it registers in
+                // `running` before its thread spawns (exactly like an
+                // attempt), so the task can never be agent-dispatched
+                // while its archive is being gated, and the pool arithmetic
+                // counts the gate-host load. The verdict is applied in the
+                // loop's reap, which prints the 'reuse' verdict line when
+                // the gate completes. `--once` is the exception: a single
+                // diagnostic round runs the gate INLINE (today's
+                // behaviour), so the round still ends with every ready task
+                // either dispatched or reuse-decided.
+                if reuse_enabled {
+                    if let Some(branch) =
+                        reuse_candidate(&cfg, st, &t, &status, &mut reuse_considered)
+                    {
+                        // The task's recorded merge target, resolved from the
+                        // loop's run-state map (the thread never reads it).
+                        let base_branch = status.get(&t.id).and_then(|s| s.base_branch.clone());
+                        if opts.once {
+                            let outcome = revalidate_archived_branch(
+                                &cfg,
+                                st,
+                                &merge_locks,
+                                &t,
+                                &branch,
+                                base_branch,
+                                &gate_verdicts,
+                            );
+                            let reused = matches!(outcome, ReuseOutcome::Reused);
+                            apply_reuse_verdict(
+                                ReuseDone {
+                                    task_id: t.id.clone(),
+                                    branch,
+                                    outcome,
+                                },
+                                &mut status,
+                                st,
+                                &store,
+                            );
+                            if reused {
+                                continue;
+                            }
+                            // A decline falls through to the agent dispatch
+                            // in THIS pass, exactly as before #7.
+                        } else {
+                            running.lock().unwrap().insert(t.id.clone(), ());
+                            dispatched += 1;
+                            println!(
+                                "  \u{21ba} {} re-validating archived branch {} (gate)",
+                                t.id, branch
+                            );
+                            let id = t.id.clone();
+                            let task = t.clone();
+                            let cfg2 = cfg.clone();
+                            let st2 = st.clone();
+                            let locks = merge_locks.clone();
+                            let verdicts = gate_verdicts.clone();
+                            let tx2 = tx.clone();
+                            std::thread::spawn(move || {
+                                // Same discipline as the attempt thread: a
+                                // panic in the gate must not swallow the
+                                // verdict — an unsent Reuse message would
+                                // park the task in `running` forever. An
+                                // error outcome declines the reuse (the
+                                // task is dispatched to an agent instead).
+                                let outcome = catch_thread_panic(|| {
+                                    revalidate_archived_branch(
+                                        &cfg2,
+                                        &st2,
+                                        &locks,
+                                        &task,
+                                        &branch,
+                                        base_branch,
+                                        &verdicts,
+                                    )
+                                })
+                                .unwrap_or_else(|m| {
+                                    ReuseOutcome::Error(format!(
+                                        "re-validation thread panicked: {m}"
+                                    ))
+                                });
+                                let _ = tx2.send(LoopMsg::Reuse(ReuseDone {
+                                    task_id: id,
+                                    branch,
+                                    outcome,
+                                }));
+                            });
+                            continue;
+                        }
+                    }
                 }
-                // DIRTY-MERGE-TARGET PRE-FLIGHT (2026-11-24): a
+                // DIRTY-MERGE-TARGET PRE-FLIGHT (World-Office, 2026-11-24): a
                 // gate-passing attempt could not be merged into a dirty
                 // checkout, so paying a 30-minute agent run for it is pure
                 // waste. Park the dispatch — no receipt, no attempt spent;
@@ -1827,6 +2074,13 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     // upper-bound duration instead of a placeholder.
                     s.attempt_started_ts = Some(crate::state::now_ts());
                     s.attempt_worker = Some(worker.name.clone());
+                    // A FRESH attempt starts WITHOUT a heartbeat: the
+                    // first reap tick stamps it, and an attempt that dies
+                    // before any tick keeps the legacy unbounded wording
+                    // (spec: state/interrupted-attempts-carry-a-heartbeat-
+                    // bounded-duration). Clearing here also keeps a
+                    // previous attempt's stamp from bounding the NEW one.
+                    let _ = store.clear_heartbeats(std::slice::from_ref(&t.id));
                     // The attempt starts HERE, so it is counted HERE (r17-
                     // attempt-counted-at-dispatch), in this same save that
                     // is on disk before the agent spawns: the run that buys
@@ -1882,7 +2136,19 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                     // OUTSIDE the measurement — it is post-attempt backoff,
                     // not work.
                     let t0 = std::time::Instant::now();
-                    let out = execute::execute_task(&ctx2, &wclone, &id, attempt, &log_path);
+                    // A PANIC here must still deliver this attempt's
+                    // LoopMsg (see `catch_thread_panic`): an unsent outcome
+                    // would leave the task and its parallel slot in
+                    // `running` forever — a hang with no exit. The panic
+                    // rides the controlled `harness:` vocabulary, so reap
+                    // classifies it infra (no worker-trust dent, escalating
+                    // cooldown) exactly like every other harness fault.
+                    let out = catch_thread_panic(|| {
+                        execute::execute_task(&ctx2, &wclone, &id, attempt, &log_path)
+                    })
+                    .unwrap_or_else(|m| {
+                        Outcome::Failed(format!("harness: attempt thread panicked: {m}"))
+                    });
                     let wall_s = t0.elapsed().as_secs_f64();
                     // Retry pacing (`retry_delay_s`, default 0): after a
                     // FAILED attempt that will be retried — `attempt <
@@ -1921,7 +2187,7 @@ pub fn run_loop(cfg: &Config, st: &Settings, opts: &RunOptions) -> i32 {
                         }
                         std::thread::sleep(Duration::from_secs(retry_delay_s));
                     }
-                    let _ = tx2.send((id, wname, out, wall_s));
+                    let _ = tx2.send(LoopMsg::Attempt(id, wname, out, wall_s));
                 });
             }
             if dispatched > 0 {
@@ -2238,5 +2504,291 @@ mod tests {
             "a non-repo must fail closed, never be treated as healthy"
         );
         let _ = std::fs::remove_dir_all(&nonrepo);
+    }
+
+    // spec: state/interrupted-attempts-carry-a-heartbeat-bounded-duration#heartbeat-tracks-liveness
+    #[test]
+    fn a_poll_tick_refreshes_the_heartbeat_of_every_in_flight_attempt() {
+        let base = std::env::temp_dir().join(format!(
+            "af-heartbeat-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let store = Store::new(base.clone());
+        let mut running = HashMap::new();
+        running.insert("T".to_string(), ());
+        running.insert("U".to_string(), ());
+
+        // One poll tick: BOTH in-flight attempts get their liveness stamp
+        // persisted through the Store; nothing else is touched.
+        refresh_heartbeats(&store, &running);
+        let map = store.load_heartbeats();
+        let hb_t = *map.get("T").expect("the tick stamps the in-flight task");
+        let hb_u = *map.get("U").expect("the tick stamps every in-flight task");
+        assert!(hb_t > 0 && hb_u > 0, "the stamp is a real unix ts");
+
+        // A later tick moves the stamps FORWARD (monotonic liveness): the
+        // bounded duration may only ever grow with each tick.
+        std::thread::sleep(Duration::from_secs(1));
+        refresh_heartbeats(&store, &running);
+        let map = store.load_heartbeats();
+        assert!(
+            *map.get("T").unwrap() > hb_t,
+            "a later tick refreshes the stamp forward"
+        );
+
+        // With nothing in flight the tick is a no-op: no save, no stamp.
+        let empty: HashMap<String, ()> = HashMap::new();
+        let before = store.load_heartbeats();
+        refresh_heartbeats(&store, &empty);
+        assert_eq!(store.load_heartbeats(), before);
+
+        // Dispatch clears a task's stamp: a FRESH attempt starts without
+        // one, so a previous attempt's stamp can never bound it.
+        store.clear_heartbeats(&["T".to_string()]).unwrap();
+        assert_eq!(store.load_heartbeats().get("T"), None);
+        assert_eq!(
+            store.load_heartbeats().get("U"),
+            Some(&map.get("U").copied().unwrap()),
+            "clearing one task keeps the other's stamp"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // Pinning test: the escalation schedule keeps its documented shape for
+    // EVERY level, including the levels where `30u64 << (level-1)` used to
+    // silently wrap. The old `checked_shl` guarded the SHIFT AMOUNT, not the
+    // value: at level 64 (shift 63) it returned Some(0) — a worker that had
+    // failed 64 times in a row got 0 SECONDS of cooldown and was re-picked
+    // immediately, the escalation silently gone exactly where it mattered
+    // most.
+    #[test]
+    fn backoff_escalation_never_collapses_to_zero_at_high_levels() {
+        // The documented schedule.
+        assert_eq!(backoff_secs(0, 3), 0, "level 0 is the reset state");
+        assert_eq!(backoff_secs(1, 3), 30);
+        assert_eq!(backoff_secs(2, 3), 60);
+        assert_eq!(backoff_secs(3, 3), 120);
+        assert_eq!(backoff_secs(4, 3), 240);
+        assert_eq!(backoff_secs(5, 3), 300, "ceiling at 300s");
+        // Every higher level holds the ceiling — including the old wrap
+        // points (63: `30 << 62` high bits gone; 64: `30 << 63` = 0) and the
+        // shift-amount overflow range (>= 65).
+        for level in [6, 32, 63, 64, 65, 100, 1000, u32::MAX] {
+            assert_eq!(
+                backoff_secs(level, 3),
+                300,
+                "level {level} must hold the 300s ceiling"
+            );
+        }
+        // The solo-worker cap is likewise stable at every level.
+        for level in [1, 2, 5, 63, 64, 100, u32::MAX] {
+            assert_eq!(
+                backoff_secs(level, 1),
+                30,
+                "solo worker level {level} must stay at the 30s cap"
+            );
+        }
+    }
+
+    // Pinning test: a panic in a background attempt/re-validation thread
+    // must surface as a delivered outcome, never be swallowed. A dead thread
+    // that sends no LoopMsg leaves its task and its parallel slot in
+    // `running` forever — and every terminal condition of the loop waits for
+    // `running` to drain, so the run would hang with no exit and no verdict.
+    #[test]
+    fn a_panicking_background_thread_still_delivers_its_outcome() {
+        // Normal results pass through untouched.
+        assert!(matches!(
+            catch_thread_panic(|| Outcome::Merged),
+            Ok(Outcome::Merged)
+        ));
+        // A panic comes back as an Err carrying the payload…
+        let attempt_outcome = catch_thread_panic(|| -> Outcome {
+            panic!("boom");
+        })
+        .unwrap_or_else(|m| Outcome::Failed(format!("harness: attempt thread panicked: {m}")));
+        match &attempt_outcome {
+            Outcome::Failed(e) => {
+                assert!(e.contains("boom"), "carries the panic payload: {e}");
+                // …and the controlled `harness:` vocabulary makes every
+                // downstream classifier read it as the infra fault it is:
+                // no worker-trust dent, escalating cooldown in reap.
+                assert_eq!(crate::execute::classify_failure(e), "infra");
+            }
+            other => panic!("a panic must surface as Failed, got {other:?}"),
+        }
+        // The re-validation thread maps a panic to a reuse DECLINE: the
+        // task falls through to a fresh agent dispatch instead of hanging.
+        let reuse_outcome = catch_thread_panic(|| -> ReuseOutcome {
+            panic!("gate exploded");
+        })
+        .unwrap_or_else(|m| ReuseOutcome::Error(format!("re-validation thread panicked: {m}")));
+        assert!(
+            matches!(reuse_outcome, ReuseOutcome::Error(_)),
+            "a panicked re-validation declines (dispatch an agent) instead of hanging"
+        );
+        // Non-string payloads (e.g. `panic_any(7)`) still produce a reason.
+        let opaque = catch_thread_panic(|| -> Outcome {
+            std::panic::panic_any(7u8);
+        })
+        .unwrap_or_else(|m| Outcome::Failed(format!("harness: attempt thread panicked: {m}")));
+        assert!(
+            matches!(&opaque, Outcome::Failed(e) if e.contains("unknown panic payload")),
+            "an opaque payload still yields a diagnosable reason, got {opaque:?}"
+        );
+    }
+
+    // MEASUREMENT (task A.4 — numbers feed docs/audit/dogfood-r1-loop-
+    // findings.md and dg-improve-perf; NOT a regression pin). Times the two
+    // loop hot spots at synthetic scale, one tick-equivalent each:
+    //   1. the whole-map `store.save(status)` the reap runs per completed
+    //      attempt (temp + fsync + rename of O(#tasks) pretty JSON), and
+    //   2. the full `store.load_receipts()` reparse every poll pass runs
+    //      (read_dir + read + serde-parse of every receipt file on disk).
+    // The only asserts are fixture sanity; the timings are printed.
+    #[test]
+    fn measure_loop_scale_times_whole_map_save_and_receipt_reparse() {
+        const TASKS: usize = 1_000;
+        const RECEIPTS: usize = 1_000;
+        const IN_FLIGHT: usize = 100;
+        let base = std::env::temp_dir().join(format!(
+            "af-loop-measure-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let store = Store::new(base.clone());
+
+        // --- fixture 1: a 1,000-task run-state map with realistic fields ---
+        let mut status: HashMap<String, TaskStatus> = HashMap::new();
+        for i in 0..TASKS {
+            let mut s = TaskStatus {
+                attempts: (i % 4) as u32,
+                attempt_started_ts: Some(1_700_000_000 + i as u64),
+                attempt_worker: Some(format!("w{}", i % 5)),
+                base_branch: Some("main".to_string()),
+                ..Default::default()
+            };
+            match i % 3 {
+                0 => {
+                    s.state = TaskState::Running;
+                    s.phase = Some(crate::state::AttemptPhase::Spawned);
+                    s.dispatched_attempt = Some(s.attempts);
+                }
+                1 => {
+                    s.state = TaskState::Done;
+                }
+                _ => {
+                    s.state = TaskState::Ready;
+                    s.last_error =
+                        Some("acceptance gate failed (exit 1): test output tail".to_string());
+                }
+            }
+            status.insert(format!("T{i}"), s);
+        }
+        let state_bytes = serde_json::to_vec_pretty(&status).unwrap().len();
+
+        // --- tick-equivalent #1: the whole-map save (warmed once) ---
+        store.save(&status).unwrap();
+        let mut save: Vec<u128> = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            store.save(&status).unwrap();
+            save.push(t0.elapsed().as_nanos());
+        }
+
+        // --- the per-tick heartbeat stamp (second write of the tick) ---
+        let in_flight: Vec<String> = (0..IN_FLIGHT).map(|i| format!("T{i}")).collect();
+        store
+            .stamp_heartbeats(&in_flight, crate::state::now_ts() as i64)
+            .unwrap();
+        let t0 = std::time::Instant::now();
+        store
+            .stamp_heartbeats(&in_flight, crate::state::now_ts() as i64)
+            .unwrap();
+        let heartbeat_ns = t0.elapsed().as_nanos();
+
+        // --- fixture 2: 1,000 receipts on disk (same JSON the Store writes) ---
+        std::fs::create_dir_all(store.receipt_dir()).unwrap();
+        let now = crate::state::now_ts();
+        for i in 0..RECEIPTS {
+            let r = Receipt {
+                task: format!("T{}", i % TASKS),
+                attempt: (i % 3 + 1) as u32,
+                worker: format!("w{}", i % 5),
+                model: "test-model".to_string(),
+                wall_clock_s: 42.5 + i as f64,
+                tokens: Some(12_345),
+                turns: Some(7),
+                prompt_tokens: Some(9_000),
+                completion_tokens: Some(3_345),
+                ts: now.saturating_sub((RECEIPTS - i) as u64),
+                outcome: if i % 2 == 0 { "merged" } else { "failed" }.to_string(),
+                error: (i % 2 == 1).then(|| "acceptance gate failed (exit 1): boom".to_string()),
+                cost_micros: Some(1_500),
+                contracts: None,
+                failure_class: None,
+                receipt_version: 1,
+                af_version: Some("measure".to_string()),
+                base_commit: None,
+                commit: None,
+                gate: None,
+            };
+            let name = format!("{}-{}-{}-{:09}x.json", r.task, r.attempt, r.ts, i);
+            std::fs::write(
+                store.receipt_dir().join(name),
+                serde_json::to_vec_pretty(&r).unwrap(),
+            )
+            .unwrap();
+        }
+
+        // --- tick-equivalent #2: the per-poll receipts reparse ---
+        let mut load: Vec<u128> = Vec::new();
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let receipts = store.load_receipts();
+            load.push(t0.elapsed().as_nanos());
+            assert_eq!(
+                receipts.len(),
+                RECEIPTS,
+                "fixture sanity: every receipt parses"
+            );
+        }
+
+        let ms = |ns: &[u128]| {
+            format!(
+                "min {:.2} ms / avg {:.2} ms",
+                *ns.iter().min().unwrap_or(&0) as f64 / 1e6,
+                ns.iter().sum::<u128>() as f64 / ns.len() as f64 / 1e6
+            )
+        };
+        eprintln!(
+            "MEASURE loop scale: {TASKS} tasks / {RECEIPTS} receipts / {IN_FLIGHT} in flight"
+        );
+        eprintln!(
+            "MEASURE whole-map store.save: {} (run-state.json = {} KiB)",
+            ms(&save),
+            state_bytes / 1024
+        );
+        eprintln!(
+            "MEASURE per-tick heartbeat stamp: {:.2} ms",
+            heartbeat_ns as f64 / 1e6
+        );
+        eprintln!(
+            "MEASURE load_receipts reparse: {} ({:.1} µs/receipt)",
+            ms(&load),
+            *load.iter().min().unwrap_or(&0) as f64 / 1e3 / RECEIPTS as f64
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -8,12 +8,13 @@
 
 use crate::config::TaskState;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
 use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 // `Eq` is NOT derivable since the phase may carry a `ParkedMerge` (f64
@@ -452,17 +453,37 @@ pub trait StateStore {
     fn load_receipts(&self) -> Vec<Receipt>;
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct Store {
     pub dir: PathBuf,
+    /// Debounce baseline (B.3 / dogfood-r1 hot spot #1): the map this
+    /// process last persisted to `run-state.json`. SHARED across every
+    /// clone of the Store (the loop thread and the attempt threads save
+    /// through clones), so [`Store::save_if_changed`] can skip a no-op
+    /// rewrite without the baseline ever diverging from what is on disk.
+    /// `None` until the first save — the first save always writes.
+    baseline: Arc<Mutex<Option<HashMap<String, TaskStatus>>>>,
+}
+
+impl Clone for Store {
+    /// Clones SHARE the debounce baseline: a save through any clone keeps
+    /// the one baseline every `save_if_changed` compares against.
+    fn clone(&self) -> Self {
+        Store {
+            dir: self.dir.clone(),
+            baseline: Arc::clone(&self.baseline),
+        }
+    }
 }
 
 /// Chronological sort key for a receipt file name: `(ts, name)` where the
 /// sub-second nanos segment of the name (`<task>-<attempt>-<ts>-<nanos>x.json`)
 /// is zero-padded first, so `50000000` sorts before `123456789` the way the
 /// numbers do. Older names were written without padding; names without a
-/// nanos segment (legacy `A-1-0.json`) sort unchanged, i.e. before padded
-/// ones by their plain text.
+/// nanos segment (legacy `A-1-0.json`) sort unchanged as plain text — and
+/// because `-` (0x2D) sorts before `.` (0x2E), a legacy name sorts AFTER a
+/// padded name sharing its task/attempt/ts prefix, not before it
+/// (dogfood-r1 A.3: the old comment claimed the opposite).
 fn receipt_order(ts: u64, name: &str) -> (u64, String) {
     let normalized = match name
         .strip_suffix("x.json")
@@ -480,7 +501,16 @@ fn receipt_order(ts: u64, name: &str) -> (u64, String) {
 
 impl Store {
     pub fn new(dir: PathBuf) -> Store {
-        Store { dir }
+        Store {
+            dir,
+            baseline: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    /// The shared debounce baseline, tolerating a poisoned lock (the value
+    /// it guards is an optimization hint, never correctness-bearing).
+    fn baseline_lock(&self) -> MutexGuard<'_, Option<HashMap<String, TaskStatus>>> {
+        self.baseline.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn status_file(&self) -> PathBuf {
@@ -539,10 +569,131 @@ impl Store {
     /// the final path. Concurrent callers never share or truncate one
     /// another's temp file, and the rename is the single atomic install step.
     /// The temp file is removed if the write or the rename fails.
+    ///
+    /// A successful save also records `m` as the SHARED debounce baseline
+    /// (see [`Store::save_if_changed`]), so every write through any clone
+    /// keeps that baseline equal to the installed file.
     pub fn save(&self, m: &HashMap<String, TaskStatus>) -> io::Result<()> {
         std::fs::create_dir_all(&self.dir)?;
         let data = serde_json::to_vec_pretty(m).map_err(io::Error::other)?;
-        atomic_write(&self.dir, "run-state.json", &data)
+        atomic_write(&self.dir, "run-state.json", &data)?;
+        *self.baseline_lock() = Some(m.clone());
+        Ok(())
+    }
+
+    /// Debounced save (B.3 / dogfood-r1 hot spot #1): the dispatch loop's
+    /// per-tick bookkeeping must not rewrite the WHOLE map — pretty-serialize
+    /// O(#tasks) + temp file + fsync + rename — when nothing changed since
+    /// the last persisted map. This method writes ONLY when `m` differs from
+    /// the baseline this process last persisted (through any clone of this
+    /// Store); an unchanged map is a pure in-memory comparison, no I/O.
+    ///
+    /// The crash-safety contract (ADR-3, arc42 ch. 6.2) is untouched: every
+    /// ACTUAL write still goes through [`Store::save`]'s unique temp file +
+    /// fsync + atomic rename, so a partially-written state file can never
+    /// pass for a good one. Skipping a write is only ever a skip of a write
+    /// that would have installed bytes identical to what is already there.
+    pub fn save_if_changed(&self, m: &HashMap<String, TaskStatus>) -> io::Result<()> {
+        {
+            let baseline = self.baseline_lock();
+            if baseline.as_ref() == Some(m) {
+                return Ok(());
+            }
+        }
+        self.save(m)
+    }
+
+    /// The heartbeat sidecar (spec: state/interrupted-attempts-carry-a-
+    /// heartbeat-bounded-duration): `<state_dir>/heartbeats.json`, a plain
+    /// `{task id: unix ts}` map written through the SAME atomic write as
+    /// `run-state.json`. It lives BESIDE the run-state map — never inside
+    /// it — so a legacy `run-state.json` deserializes byte-identically and
+    /// no reader of the task map ever sees an unfamiliar key.
+    pub fn heartbeat_file(&self) -> PathBuf {
+        self.dir.join("heartbeats.json")
+    }
+
+    /// The liveness ledger: task id → the unix ts of the LAST poll tick
+    /// that saw that task's attempt still in flight.
+    ///
+    /// A heartbeat is a bounded-duration HINT, never a ledger of record:
+    /// a missing file is a fresh campaign (empty map), and a file that
+    /// exists but cannot be parsed is reported (naming the file, like
+    /// every other read path) and then treated as empty — losing the
+    /// hints only degrades an interrupted report back to today's wording,
+    /// it can never corrupt a campaign.
+    pub fn load_heartbeats(&self) -> HashMap<String, i64> {
+        let path = self.heartbeat_file();
+        let raw = match std::fs::read_to_string(&path) {
+            Ok(raw) => raw,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return HashMap::new(),
+            Err(e) => {
+                eprintln!(
+                    "warning: read heartbeat file {}: {e}; treating it as empty (the file was left in place)",
+                    path.display()
+                );
+                return HashMap::new();
+            }
+        };
+        serde_json::from_str::<HashMap<String, i64>>(&raw).unwrap_or_else(|e| {
+            eprintln!(
+                "warning: parse heartbeat file {}: {e}; treating it as empty (the file was left in place)",
+                path.display()
+            );
+            HashMap::new()
+        })
+    }
+
+    /// Stamp `ts` as the last liveness proof for every task in `tasks`
+    /// (load-modify-save through the atomic write, so a concurrent
+    /// attempt-thread write is never torn and a losing stamp is superseded
+    /// whole by the next tick). An empty `tasks` is a no-op: no read, no
+    /// write. A stamp that is ALREADY on disk (every task's stored stamp
+    /// equals `ts` — e.g. two ticks of the same wall-clock second) is
+    /// batched: no rewrite, no fsync (B.3, the per-tick heartbeat stamp is
+    /// the main per-tick mutation; batch it).
+    pub fn stamp_heartbeats(&self, tasks: &[String], ts: i64) -> io::Result<()> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let mut map = self.load_heartbeats();
+        let mut changed = false;
+        for t in tasks {
+            if map.get(t) != Some(&ts) {
+                map.insert(t.clone(), ts);
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
+        self.save_heartbeats(&map)
+    }
+
+    /// Forget the stamp of every task in `tasks`. Dispatch does this: a
+    /// FRESH attempt starts WITHOUT a heartbeat (the first reap tick
+    /// stamps it), so a stamp left by a previous attempt can never bound
+    /// the new one — an attempt that dies before its first tick keeps the
+    /// legacy unbounded wording instead of a misleadingly small bounded
+    /// one. Clearing a task that was never stamped is a no-op.
+    pub fn clear_heartbeats(&self, tasks: &[String]) -> io::Result<()> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let mut map = self.load_heartbeats();
+        if tasks.iter().all(|t| !map.contains_key(t)) {
+            return Ok(());
+        }
+        for t in tasks {
+            map.remove(t);
+        }
+        self.save_heartbeats(&map)
+    }
+
+    fn save_heartbeats(&self, map: &HashMap<String, i64>) -> io::Result<()> {
+        std::fs::create_dir_all(&self.dir)?;
+        let data = serde_json::to_vec_pretty(map).map_err(io::Error::other)?;
+        atomic_write(&self.dir, "heartbeats.json", &data)
     }
 
     pub fn log_dir(&self) -> PathBuf {
@@ -599,23 +750,38 @@ impl Store {
     pub fn load_receipts_checked(&self) -> (Vec<Receipt>, Vec<String>) {
         let mut out: Vec<(String, Receipt)> = Vec::new();
         let mut problems = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(self.receipt_dir()) {
-            for e in rd.flatten() {
-                let path = e.path();
-                // A leftover temp file (`<name>.json.tmp-...`) is not `.json`
-                // and can never be mistaken for a completed receipt.
-                if path.extension().and_then(|s| s.to_str()) != Some("json") {
-                    continue;
-                }
-                let name = e.file_name().to_string_lossy().into_owned();
-                match std::fs::read_to_string(&path) {
-                    Ok(s) => match serde_json::from_str::<Receipt>(&s) {
-                        Ok(r) => out.push((name.clone(), r)),
+        let dir = self.receipt_dir();
+        match std::fs::read_dir(&dir) {
+            Ok(rd) => {
+                for e in rd.flatten() {
+                    let path = e.path();
+                    // A leftover temp file (`<name>.json.tmp-...`) is not `.json`
+                    // and can never be mistaken for a completed receipt.
+                    if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                        continue;
+                    }
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    match std::fs::read_to_string(&path) {
+                        Ok(s) => match serde_json::from_str::<Receipt>(&s) {
+                            Ok(r) => out.push((name.clone(), r)),
+                            Err(err) => problems.push(format!("unreadable receipt {name}: {err}")),
+                        },
                         Err(err) => problems.push(format!("unreadable receipt {name}: {err}")),
-                    },
-                    Err(err) => problems.push(format!("unreadable receipt {name}: {err}")),
+                    }
                 }
             }
+            // A receipts dir that does not exist is a fresh campaign —
+            // legitimately empty. A dir that EXISTS but cannot be read
+            // (a plain file sits on the path, EACCES, ENOTDIR) is the same
+            // class as an unreadable state file: report it by name, never
+            // silently present a paid-for history as "no receipts"
+            // (dogfood-r1 A.3: the report-never-empty contract extended to
+            // the receipt directory itself).
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => problems.push(format!(
+                "cannot read receipt directory {}: {e}",
+                dir.display()
+            )),
         }
         // Deterministic order on every platform: ts first, then the file
         // name (`read_dir` order is unspecified; equal-ts receipts from one
@@ -663,6 +829,112 @@ impl Store {
             }
             Err(e) => Err(e),
         }
+    }
+}
+
+/// Incremental receipts (B.3 / dogfood-r1 hot spot #2): the dispatch
+/// loop polls the receipts ledger every tick, but receipts are
+/// APPEND-ONLY — a receipt file is written once (atomically, by
+/// `append_receipt`) and never rewritten. A [`ReceiptIndex`] therefore
+/// reads and parses each receipt file AT MOST ONCE:
+/// [`Store::refresh_receipts`] directory-scans (cheap), parses only the
+/// not-yet-seen `.json` files, and keeps the same sorted view
+/// [`Store::load_receipts`] would return.
+#[derive(Debug, Default)]
+pub struct ReceiptIndex {
+    entries: Vec<(String, Receipt)>,
+    problems: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl ReceiptIndex {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of valid receipts indexed (same order as `load_receipts`).
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// True when no valid receipt is indexed.
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    /// The valid receipts, sorted exactly as `load_receipts` returns
+    /// them (ts, then the file name with the nanos compared
+    /// numerically — `last()` is the newest receipt).
+    pub fn receipts(&self) -> Vec<Receipt> {
+        self.entries.iter().map(|(_, r)| r.clone()).collect()
+    }
+
+    /// One human-readable message per unreadable `.json` receipt (the
+    /// same wording [`Store::load_receipts_checked`] reports), reported
+    /// once per file, never re-reported on later refreshes.
+    pub fn problems(&self) -> &[String] {
+        &self.problems
+    }
+}
+
+impl Store {
+    /// Refresh `idx` from the receipts directory: read and parse ONLY
+    /// the `.json` files the index has not seen. Returns true when the
+    /// index GREW (a new receipt file appeared) — the loop's signal to
+    /// recompute its derived caches — and false on a quiet poll (no
+    /// receipt parsed). Missing directory: a fresh campaign, no
+    /// change. A directory that exists but cannot be read is reported
+    /// through `idx.problems()` exactly like `load_receipts_checked`,
+    /// never silently empty.
+    pub fn refresh_receipts(&self, idx: &mut ReceiptIndex) -> bool {
+        let dir = self.receipt_dir();
+        let rd = match std::fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+            Err(e) => {
+                let msg = format!("cannot read receipt directory {}: {e}", dir.display());
+                if !idx.problems.contains(&msg) {
+                    idx.problems.push(msg);
+                }
+                return false;
+            }
+        };
+        let mut grew = false;
+        for e in rd.flatten() {
+            let path = e.path();
+            // A leftover temp file (`<name>.json.tmp-...`) is not
+            // `.json` and can never be mistaken for a completed
+            // receipt (same rule as `load_receipts_checked`).
+            if path.extension().and_then(|s| s.to_str()) != Some("json") {
+                continue;
+            }
+            let name = e.file_name().to_string_lossy().into_owned();
+            if idx.seen.contains(&name) {
+                continue;
+            }
+            // A file is read (and its problem reported) AT MOST ONCE:
+            // receipts are append-only, so a re-scan of a known name
+            // costs only the directory entry.
+            idx.seen.insert(name.clone());
+            grew = true;
+            match std::fs::read_to_string(&path) {
+                Ok(s) => match serde_json::from_str::<Receipt>(&s) {
+                    Ok(r) => idx.entries.push((name, r)),
+                    Err(err) => idx
+                        .problems
+                        .push(format!("unreadable receipt {name}: {err}")),
+                },
+                Err(err) => idx
+                    .problems
+                    .push(format!("unreadable receipt {name}: {err}")),
+            }
+        }
+        if grew {
+            // Same deterministic order as `load_receipts_checked`.
+            idx.entries
+                .sort_by_key(|(name, r)| receipt_order(r.ts, name));
+        }
+        grew
     }
 }
 
@@ -790,14 +1062,49 @@ pub fn probe_orchestrator(state_dir: &Path) -> OrchestratorProbe {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ops::Deref;
 
-    fn tmpdir() -> PathBuf {
+    /// RAII guard for a scratch directory under std::env::temp_dir()
+    /// (agentflow#10): the directory is removed when the guard drops — on
+    /// success OR panic — so test runs never leak `af-*` scratch dirs that
+    /// exhaust the build host's tmpfs inodes. Derefs to `PathBuf` so the
+    /// returned guard transparently plays the role the old `PathBuf` did.
+    pub struct TmpDirGuard {
+        path: PathBuf,
+    }
+
+    impl TmpDirGuard {
+        fn new(path: PathBuf) -> Self {
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TmpDirGuard { path }
+        }
+    }
+
+    impl Deref for TmpDirGuard {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TmpDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn tmpdir() -> TmpDirGuard {
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let d = std::env::temp_dir().join(format!("af-state-{}-{n}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        TmpDirGuard::new(d)
     }
 
     #[test]
@@ -1170,7 +1477,7 @@ mod tests {
             r#"{"task":"A","attempt":1,"worker":"w1","model":"m","wall_clock_s":1.0,"tokens":null,"ts":0,"cost_micros":12300}"#,
         )
         .unwrap();
-        let rs = Store::new(d).load_receipts();
+        let rs = Store::new(d.clone()).load_receipts();
         // Deterministic order (ts, then file name): the legacy receipt
         // (A-1-0) first, the costed one (A-1-1) second — on every OS.
         assert_eq!(rs.len(), 2);
@@ -1201,7 +1508,7 @@ mod tests {
         // in the same scheme: legacy first, then nanos ascending.
         std::fs::write(dir.join("T-1-100-000000007x.json"), body("third")).unwrap();
         std::fs::write(dir.join("T-1-100-legacy"), "not json").ok();
-        let rs = Store::new(d).load_receipts();
+        let rs = Store::new(d.clone()).load_receipts();
         let outcomes: Vec<&str> = rs.iter().map(|r| r.outcome.as_str()).collect();
         assert_eq!(
             outcomes,
@@ -1212,7 +1519,8 @@ mod tests {
 
     #[test]
     fn receipts_append_and_aggregate() {
-        let store = Store::new(tmpdir());
+        let _guard = tmpdir();
+        let store = Store::new(_guard.clone());
         store
             .append_receipt(&Receipt {
                 task: "A".into(),
@@ -1432,5 +1740,341 @@ mod tests {
         // Backward compatible: a pre-failure-class receipt deserializes with
         // failure_class None and still counts as a verdict (today's behavior).
         assert!(r.counts_as_verdict());
+    }
+
+    // spec: state/interrupted-attempts-carry-a-heartbeat-bounded-duration
+    #[test]
+    fn heartbeat_sidecar_round_trips_stamps_and_clears_them() {
+        let dir = tmpdir();
+        let store = Store::new(dir.clone());
+
+        // A fresh campaign has NO heartbeats: missing file = empty map,
+        // and an empty stamp list writes nothing at all.
+        assert!(store.load_heartbeats().is_empty());
+        store.stamp_heartbeats(&[], 100).unwrap();
+        store.clear_heartbeats(&[]).unwrap();
+        assert!(
+            !store.heartbeat_file().exists(),
+            "empty task lists never create the sidecar"
+        );
+
+        // Stamps persist through the atomic write and survive a reload.
+        store
+            .stamp_heartbeats(&["A".to_string(), "B".to_string()], 100)
+            .unwrap();
+        let map = store.load_heartbeats();
+        assert_eq!(map.get("A"), Some(&100));
+        assert_eq!(map.get("B"), Some(&100));
+
+        // A later tick moves ONE stamp forward without dropping the other.
+        store.stamp_heartbeats(&["A".to_string()], 200).unwrap();
+        let map = store.load_heartbeats();
+        assert_eq!(map.get("A"), Some(&200), "the tick refreshes the stamp");
+        assert_eq!(map.get("B"), Some(&100), "the other stamp is kept");
+
+        // Clearing forgets exactly the named tasks; clearing a task that
+        // was never stamped changes nothing.
+        store.clear_heartbeats(&["B".to_string()]).unwrap();
+        let map = store.load_heartbeats();
+        assert_eq!(map.get("B"), None);
+        assert_eq!(map.get("A"), Some(&200));
+        store.clear_heartbeats(&["NEVER".to_string()]).unwrap();
+        assert_eq!(store.load_heartbeats().get("A"), Some(&200));
+
+        // The sidecar lives BESIDE run-state.json: the task map is never
+        // touched by a heartbeat write, and a legacy run-state file still
+        // deserializes byte-identically (no unfamiliar key inside it).
+        let mut status = HashMap::new();
+        status.insert(
+            "A".to_string(),
+            TaskStatus {
+                state: TaskState::Running,
+                attempts: 1,
+                attempt_started_ts: Some(50),
+                ..Default::default()
+            },
+        );
+        store.save(&status).unwrap();
+        store.stamp_heartbeats(&["A".to_string()], 300).unwrap();
+        let raw = std::fs::read_to_string(store.status_file()).unwrap();
+        assert!(
+            !raw.contains("heartbeat"),
+            "the run-state map carries no heartbeat key: {raw}"
+        );
+        let reloaded = store.load();
+        assert_eq!(reloaded["A"].attempt_started_ts, Some(50));
+        assert_eq!(store.load_heartbeats().get("A"), Some(&300));
+
+        // A corrupt sidecar is reported and then treated as empty — it can
+        // never corrupt a campaign, it only degrades the report.
+        std::fs::write(store.heartbeat_file(), "{ not json").unwrap();
+        assert!(store.load_heartbeats().is_empty());
+        // A sidecar that cannot even be READ (a directory where the file
+        // belongs) degrades the same way.
+        std::fs::remove_file(store.heartbeat_file()).unwrap();
+        std::fs::create_dir(store.heartbeat_file()).unwrap();
+        assert!(store.load_heartbeats().is_empty());
+        std::fs::remove_dir(store.heartbeat_file()).unwrap();
+        // ...and the next stamp REPLACES the corrupt file (atomic write).
+        store.stamp_heartbeats(&["A".to_string()], 400).unwrap();
+        assert_eq!(store.load_heartbeats().get("A"), Some(&400));
+
+        let _ = std::fs::remove_dir_all(&*dir);
+    }
+
+    /// dogfood-r1 A.3 pin: the report-never-empty contract applies to the
+    /// receipts DIRECTORY itself. A missing dir is a fresh campaign
+    /// (legitimately empty, no problem reported); a dir that exists but
+    /// cannot be read (here: a plain file sits on the path) must be
+    /// reported by name — never silently presented as "no receipts".
+    #[test]
+    fn unreadable_receipt_dir_is_reported_never_silently_empty() {
+        let d = tmpdir();
+        let store = Store::new(d.clone());
+
+        // No receipts dir at all → legitimately empty, nothing reported.
+        let (rs, problems) = store.load_receipts_checked();
+        assert!(rs.is_empty(), "fresh campaign has no receipts");
+        assert!(
+            problems.is_empty(),
+            "a missing receipts dir is not a problem: {problems:?}"
+        );
+
+        // The receipts path occupied by a PLAIN FILE: read_dir fails
+        // (ENOTDIR) — a paid-for history must never be shown as empty.
+        std::fs::write(d.join("receipts"), "not a directory").unwrap();
+        let (rs, problems) = store.load_receipts_checked();
+        assert!(rs.is_empty());
+        assert_eq!(
+            problems.len(),
+            1,
+            "the unreadable receipts dir is reported by name: {problems:?}"
+        );
+        assert!(
+            problems[0].contains("receipts"),
+            "the problem names the directory: {}",
+            problems[0]
+        );
+    }
+
+    /// dogfood-r1 A.3 MEASUREMENT (not a regression pin — dg-improve-perf
+    /// owns the pin): the atomic save path at synthetic scale. 1,000
+    /// TaskStatus entries, 10 saves best-of, on the host's disk-backed
+    /// TMPDIR. Prints the number (stderr + a persistent log line the
+    /// operator can fetch after a gate run) and only asserts CORRECTNESS:
+    /// a full synthetic map round-trips through save/load untouched.
+    #[test]
+    fn measure_save_scale() {
+        const TASKS: usize = 1_000;
+        const ITERS: u32 = 10;
+        let dir = tmpdir();
+        let mut m: HashMap<String, TaskStatus> = HashMap::with_capacity(TASKS);
+        for i in 0..TASKS {
+            m.insert(
+                format!("TASK-{i:04}"),
+                TaskStatus {
+                    state: TaskState::Running,
+                    attempts: (i % 3) as u32,
+                    last_error: Some(format!("synthetic error {i}")),
+                    ..Default::default()
+                },
+            );
+        }
+        let store = Store::new(dir.clone());
+        store.save(&m).expect("first synthetic save");
+        let mut best_us = u128::MAX;
+        for _ in 0..ITERS {
+            let t = std::time::Instant::now();
+            store.save(&m).expect("synthetic save");
+            best_us = best_us.min(t.elapsed().as_micros());
+        }
+        let bytes = std::fs::metadata(store.status_file())
+            .map(|md| md.len())
+            .unwrap_or(0);
+        let line = format!(
+            "measure_save_scale: {TASKS} TaskStatus entries, {bytes} bytes of pretty JSON, \
+             best of {ITERS} atomic saves = {best_us} µs (save = to_vec_pretty + tmp write + \
+             fsync + rename)"
+        );
+        eprintln!("{line}");
+        // Persist next to the scratch tree (the gate host's TMPDIR) so the
+        // number survives the run and can be fetched with one ssh.
+        let _ = std::fs::write(
+            std::env::temp_dir().join("af-dg-audit-state-measure.log"),
+            format!("{line}\n"),
+        );
+        // Correctness only — NEVER a timing assertion.
+        let reloaded = Store::new(dir.clone()).load();
+        assert_eq!(reloaded.len(), TASKS, "every synthetic task survives");
+        assert_eq!(
+            reloaded["TASK-0042"].last_error.as_deref(),
+            Some("synthetic error 42")
+        );
+        assert_eq!(reloaded["TASK-0999"].state, TaskState::Running);
+    }
+
+    // --- B.3 (dg-improve-perf): debounced whole-map saves + incremental
+    // --- receipts. Unit pins for the two hot-spot fixes; the synthetic-scale
+    // --- regression pin lives in tests/perf.rs::synthetic_state_scale.
+
+    fn scratch_receipt(task: &str, attempt: u32, ts: u64) -> Receipt {
+        Receipt {
+            task: task.into(),
+            attempt,
+            worker: "w1".into(),
+            model: "m".into(),
+            wall_clock_s: 1.0,
+            tokens: None,
+            turns: None,
+            prompt_tokens: None,
+            completion_tokens: None,
+            ts,
+            outcome: "merged".into(),
+            error: None,
+            cost_micros: None,
+            contracts: None,
+            failure_class: None,
+            receipt_version: 1,
+            af_version: None,
+            base_commit: None,
+            commit: None,
+            gate: None,
+        }
+    }
+
+    #[test]
+    fn save_if_changed_skips_an_unchanged_map_and_writes_a_changed_one() {
+        let dir = TmpDirGuard::new(
+            std::env::temp_dir().join(format!("af-perf-debounce-{}", std::process::id())),
+        );
+        let store = Store::new(dir.clone());
+        let m1: HashMap<String, TaskStatus> = [("A".to_string(), TaskStatus::default())]
+            .into_iter()
+            .collect();
+        let m2: HashMap<String, TaskStatus> = [(
+            "A".to_string(),
+            TaskStatus {
+                attempts: 3,
+                ..Default::default()
+            },
+        )]
+        .into_iter()
+        .collect();
+
+        // The FIRST save always writes (no baseline yet).
+        store.save(&m1).unwrap();
+        assert!(dir.join("run-state.json").exists());
+
+        // An unchanged map is a pure skip: delete the file to PROVE the
+        // skip performed no I/O, then re-save the same map — still absent.
+        std::fs::remove_file(dir.join("run-state.json")).unwrap();
+        store.save_if_changed(&m1).unwrap();
+        assert!(
+            !dir.join("run-state.json").exists(),
+            "an unchanged map must skip the write entirely"
+        );
+
+        // A changed map still lands atomically on disk (crash-safety
+        // contract untouched) and becomes the new baseline.
+        store.save_if_changed(&m2).unwrap();
+        let on_disk = store.load_checked().unwrap();
+        assert_eq!(on_disk["A"].attempts, 3);
+
+        // The baseline is SHARED across clones (attempt threads save
+        // through clones): a skip decided through one clone sees the
+        // baseline every other clone persisted.
+        let clone = store.clone();
+        std::fs::remove_file(dir.join("run-state.json")).unwrap();
+        clone.save_if_changed(&m2).unwrap();
+        assert!(
+            !dir.join("run-state.json").exists(),
+            "clones share the debounce baseline"
+        );
+        // A save through a clone updates the shared baseline for everyone.
+        store.save(&m1).unwrap();
+        std::fs::remove_file(dir.join("run-state.json")).unwrap();
+        clone.save_if_changed(&m1).unwrap();
+        assert!(
+            !dir.join("run-state.json").exists(),
+            "a save through any clone keeps the one baseline honest"
+        );
+    }
+
+    #[test]
+    fn stamp_heartbeats_batches_a_same_ts_restamp() {
+        let dir = TmpDirGuard::new(
+            std::env::temp_dir().join(format!("af-perf-heartbeat-{}", std::process::id())),
+        );
+        let store = Store::new(dir.clone());
+        let tasks = ["T".to_string(), "U".to_string()];
+        store.stamp_heartbeats(&tasks, 100).unwrap();
+        assert_eq!(store.load_heartbeats()["T"], 100);
+        // A restamp of the SAME ts while the sidecar is intact (two ticks
+        // of one wall-clock second) is batched: the stored stamps already
+        // equal the tick's, so no rewrite happens — the bytes on disk are
+        // untouched.
+        let before = std::fs::read(dir.join("heartbeats.json")).unwrap();
+        store.stamp_heartbeats(&tasks, 100).unwrap();
+        assert_eq!(
+            std::fs::read(dir.join("heartbeats.json")).unwrap(),
+            before,
+            "a same-ts restamp is batched, never rewritten"
+        );
+        // If the sidecar was LOST, the same stamp is re-persisted
+        // (self-healing): the loaded map was empty, so the stamp differs.
+        std::fs::remove_file(dir.join("heartbeats.json")).unwrap();
+        store.stamp_heartbeats(&tasks, 100).unwrap();
+        assert_eq!(store.load_heartbeats()["U"], 100);
+        // A FORWARD stamp always rewrites (monotonic liveness).
+        store.stamp_heartbeats(&tasks, 200).unwrap();
+        assert_eq!(store.load_heartbeats()["T"], 200);
+        let _ = std::fs::remove_dir_all(dir.as_path());
+    }
+
+    #[test]
+    fn refresh_receipts_parses_each_file_at_most_once() {
+        let dir = TmpDirGuard::new(
+            std::env::temp_dir().join(format!("af-perf-receipts-{}", std::process::id())),
+        );
+        let store = Store::new(dir.clone());
+        let mut idx = ReceiptIndex::new();
+
+        // A missing receipts dir is a fresh campaign: no change, no problem.
+        assert!(!store.refresh_receipts(&mut idx));
+        assert!(idx.is_empty());
+        assert!(idx.problems().is_empty());
+
+        // Append-only: the first refresh parses everything and reports the
+        // growth; later quiet polls parse NOTHING (a corrupt file's problem
+        // is reported once, never re-reported).
+        store.append_receipt(&scratch_receipt("A", 1, 10)).unwrap();
+        store.append_receipt(&scratch_receipt("B", 1, 20)).unwrap();
+        std::fs::write(dir.join("receipts").join("broken-x.json"), b"{not json").unwrap();
+        assert!(store.refresh_receipts(&mut idx), "new files grow the index");
+        assert_eq!(idx.len(), 2);
+        let rs = idx.receipts();
+        assert_eq!(rs[0].task, "A", "same sorted order as load_receipts");
+        assert_eq!(rs[1].task, "B");
+        assert_eq!(idx.problems().len(), 1, "the corrupt file is reported");
+        for _ in 0..3 {
+            assert!(
+                !store.refresh_receipts(&mut idx),
+                "a quiet poll changes nothing"
+            );
+        }
+        assert_eq!(idx.problems().len(), 1, "reported once, never re-reported");
+        assert_eq!(idx.len(), store.load_receipts().len());
+
+        // A receipts dir that exists but cannot be read is reported by
+        // name, never silently empty (the A.3 report-never-empty contract).
+        let dir2 = TmpDirGuard::new(
+            std::env::temp_dir().join(format!("af-perf-receipts2-{}", std::process::id())),
+        );
+        std::fs::write(dir2.join("receipts"), b"i am a file").unwrap();
+        let store2 = Store::new(dir2.clone());
+        let mut idx2 = ReceiptIndex::new();
+        assert!(!store2.refresh_receipts(&mut idx2));
+        assert_eq!(idx2.problems().len(), 1);
+        assert!(idx2.problems()[0].contains("cannot read receipt directory"));
     }
 }

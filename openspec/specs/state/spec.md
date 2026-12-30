@@ -125,9 +125,9 @@ THEN the `interrupted` receipt records worker `unknown` and `wall_clock_s` 0.0 w
 
 #### Scenario: gate-failure receipts carry the failing tail
 
-GIVEN an agent whose change fails the acceptance gate (the gate's combined output ends in `YAML-FAIL k8s/demo/deploy-drawio.yaml` after a long banner)
+GIVEN an agent whose change fails the acceptance gate (the gate's combined output ends in `YAML-FAIL k8s/openedusuite/deploy-drawio.yaml` after a long banner)
 WHEN the failed attempt's receipt is loaded
-THEN `error` starts with `acceptance gate failed (exit 1):` and ends with the gate output's last line `YAML-FAIL k8s/demo/deploy-drawio.yaml`, not the banner's first line.
+THEN `error` starts with `acceptance gate failed (exit 1):` and ends with the gate output's last line `YAML-FAIL k8s/openedusuite/deploy-drawio.yaml`, not the banner's first line.
 
 #### Scenario: silent gate failure names the missing output
 
@@ -512,3 +512,25 @@ THEN `gate` is `None`, and `commit` is `None` unless the receipt records a merge
 
 WHEN receipts written before this change are read
 THEN they load unchanged, read as `receipt_version` 0, and the `af cost` text report over them is byte-identical.
+
+### Requirement: Interrupted attempts carry a heartbeat-bounded duration
+
+The orchestrator SHALL record a heartbeat timestamp on an in-flight attempt
+at every poll tick, and an interrupted attempt with a heartbeat SHALL report
+its duration as `heartbeat - dispatched_at` (a bounded estimate) instead of
+"time since dispatch" (an unbounded upper bound).
+
+#### Scenario: heartbeat present
+
+- **WHEN** an attempt is interrupted and carries a heartbeat_unix
+- **THEN** `af cost` reports the interrupted seconds as heartbeat minus dispatch time
+
+#### Scenario: legacy receipt without heartbeat
+
+- **WHEN** an interrupted attempt predates the heartbeat field
+- **THEN** the report keeps the today wording (time since dispatch, upper bound)
+
+#### Scenario: heartbeat tracks liveness
+
+- **WHEN** the orchestrator polls an in-flight attempt
+- **THEN** the attempt's heartbeat_unix is refreshed on that tick

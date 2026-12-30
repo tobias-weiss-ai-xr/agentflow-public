@@ -560,7 +560,7 @@ The "Previous attempts" block in a retry prompt SHALL quote the receipt's `error
 
 #### Scenario: retry prompt shows the gate's failing line
 
-GIVEN a task whose only failed attempt died at the gate with a trailing `YAML-FAIL k8s/demo/deploy-drawio.yaml` line
+GIVEN a task whose only failed attempt died at the gate with a trailing `YAML-FAIL k8s/openedusuite/deploy-drawio.yaml` line
 WHEN attempt 2 renders its "Previous attempts" block
 THEN the block contains that trailing line, exactly as recorded on the receipt.
 
@@ -923,3 +923,24 @@ the remote session's containment is the wrapper's responsibility.
 GIVEN a fleet wrapper configured with a known_hosts fragment
 WHEN it connects to a fleet host
 THEN ssh verifies the host key against the fragment instead of accepting any key on first use.
+
+### Requirement: Two consecutive turn-cap deaths emit a split hint
+
+The status board SHALL tag a task whose last two attempts both failed by
+reaching the turn cap with a split hint, and the postmortem SHALL repeat
+that hint.
+
+#### Scenario: hint at two consecutive turn-caps
+
+- **WHEN** a task's last two attempts both failed with `turn cap reached`
+- **THEN** the status board shows the `[split?]` tag for that task
+
+#### Scenario: no hint at one turn-cap or other failures
+
+- **WHEN** a task has one turn-cap failure, or two failures of other classes
+- **THEN** the board shows no split hint
+
+#### Scenario: postmortem repeats the hint
+
+- **WHEN** the postmortem lists a task with two consecutive turn-cap deaths
+- **THEN** it emits a "split this task" suggestion naming the task id

@@ -4,10 +4,19 @@
 //! Schema shapes are compatible with taskfleet's shipped config examples so
 //! existing campaign configs work as the integration corpus (ADR-4).
 
+use crate::execute::error;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
+
+// The hand-rolled, dependency-free error enum of task dg-improve-errors
+// lives in `src/error.rs`, registered by `src/execute/mod.rs` with an
+// explicit `#[path]` (the same pattern `src/run/mod.rs` uses for
+// `execute/runmod_testing.rs`) because this slice may not edit
+// `src/lib.rs`. It is reachable as `agentflow::execute::error::Error`;
+// FOLLOW-UP: hoist to a top-level `pub mod error;` in `lib.rs` once the
+// scope allows it (the file location never changes, only the declaration).
 
 // ---------------------------------------------------------------------------
 // Data models
@@ -140,7 +149,7 @@ where
                     // Object entries ({path,url,why} from campaign generators) are
                     // flattened to "path — why" instead of hard-failing: every
                     // operator hitting a new tasks.json dialect had to discover
-                    // this error by hand (2026-12-05).
+                    // this error by hand (kb-r15, 2026-12-05).
                     serde_json::Value::Object(mut m) => {
                         let why = m
                             .remove("why")
@@ -214,8 +223,8 @@ pub struct Task {
     /// A single dependency may be written as a plain string; one-element arrays
     /// were always the majority of real configs, and the serde error for the
     /// shorthand ("invalid type: string, expected a sequence") forced every
-    /// campaign author into a JSON round-trip to find out (2026-12-05).
-    /// Multi-dependency lists are unaffected.
+    /// campaign author into a JSON round-trip to find out (kb-r19/l4-r21,
+    /// 2026-12-05). Multi-dependency lists are unaffected.
     #[serde(deserialize_with = "de_deps_lenient")]
     pub deps: Vec<String>,
     pub scope: Vec<String>,
@@ -235,8 +244,8 @@ pub struct Task {
     /// Free-text guidance from the task's author (a human's tasks.json or a
     /// campaign generator). Rendered into the prompt as `{{NOTES}}`; a template
     /// that lacks the placeholder gets the notes appended (execute.rs hardening).
-    /// Campaign files have carried this field for years — until a long-running
-    /// campaign's serde silently dropped it and no worker ever saw it.
+    /// Campaign files have carried this field since wo-leptos-100 — until
+    /// wo-finish serde dropped it silently and no worker ever saw it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
     pub manual: bool,
@@ -264,6 +273,18 @@ pub struct Task {
     /// ceiling (`AF_MAX_TOKENS`) and with `max_turns`/`max_attempts`.
     #[serde(default)]
     pub max_tokens: Option<u64>,
+    /// Per-task agent timeout override (spec: config/a-task-may-override-
+    /// the-agent-timeout): bounds THIS task's attempts at this many seconds,
+    /// resolved as env `AF_AGENT_TIMEOUT_S` > task >
+    /// `defaults.agent_timeout_s` > 3600 (see
+    /// [`Settings::with_task_timeout`]). Absent = the campaign default
+    /// applies, byte-identical to before. `0` is a load error naming the
+    /// task (a zero-second timeout kills every attempt before the agent
+    /// writes a token), and so is a value u64 cannot hold — checked on the
+    /// raw JSON in `load`, because serde's own type error carries only a
+    /// line/column, never the task id.
+    #[serde(default)]
+    pub agent_timeout_s: Option<u64>,
     /// Investigation-only task: the builtin harness rejects every `write` and
     /// `edit` tool call, and the attempt completes when the agent stops
     /// normally — no acceptance gate, no merge. Validation rejects combining
@@ -421,7 +442,7 @@ pub struct Worker {
     /// The model gateway's base URL AS REACHABLE FROM THE HOST, when it differs
     /// from `api_base` on the orchestrator. Example: litellm bound to 0.0.0.0 on
     /// the orchestrator is `http://127.0.0.1:4000/v1` there but
-    /// `http://192.0.2.42:4000/v1` from a LAN host. Absent = the host reuses
+    /// `http://10.42.0.7:4000/v1` from a LAN host. Absent = the host reuses
     /// `api_base` (correct when both sides share the same network view).
     #[serde(default)]
     pub host_api_base: Option<String>,
@@ -529,6 +550,40 @@ impl Default for WorkerDefaults {
     }
 }
 
+/// Zero-value guards on the `defaults` block (r1 config audit, finding 1):
+/// each of these three knobs, at `0`, silently guarantees a campaign that
+/// can never produce a single successful attempt — the same class as the
+/// per-task `agent_timeout_s`/`max_turns` zero guards in `validate`, which
+/// the defaults block did not have:
+/// - `max_attempts: 0` — every task's ceiling is `0 + hint_budget +
+///   credits`, so with no credits the scheduler marks the whole campaign
+///   exhausted before the FIRST dispatch: zero agents ever run.
+/// - `agent_timeout_s: 0` — every attempt's subprocess is killed on the
+///   first poll (`elapsed() > 0`): agents die before producing a token.
+/// - `accept_timeout_s: 0` — every gate subprocess is killed the same way,
+///   so even a perfect commit fails its gate.
+///
+/// All three are hard errors naming the field, exactly like the sibling
+/// guards; a campaign that wants "no workers" disables them, not zeros.
+pub(crate) fn validate_defaults(defaults: &WorkerDefaults) -> Result<(), String> {
+    if defaults.max_attempts == 0 {
+        return Err(
+            "workers.json `defaults.max_attempts` must be >= 1 — with 0 every task is exhausted before its first dispatch and the campaign runs zero agents".into(),
+        );
+    }
+    if defaults.agent_timeout_s == 0 {
+        return Err(
+            "workers.json `defaults.agent_timeout_s` must be >= 1 (seconds) — 0 kills every attempt before the agent produces a token (the per-task override rejects the same zero)".into(),
+        );
+    }
+    if defaults.accept_timeout_s == 0 {
+        return Err(
+            "workers.json `defaults.accept_timeout_s` must be >= 1 (seconds) — 0 times out the gate subprocess before it runs, so every attempt fails its gate".into(),
+        );
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Loaded config
 // ---------------------------------------------------------------------------
@@ -606,38 +661,100 @@ struct WorkersFile {
     workers: Vec<Worker>,
 }
 
+/// Per-task `agent_timeout_s` type check (spec: config/a-task-may-override-
+/// the-agent-timeout): a value u64 cannot hold is a LOAD ERROR NAMING THE
+/// TASK. Left to serde alone, a mistyped value (`"soon"`, `-5`, `5400.5`)
+/// fails with a position-only error (`invalid type: string "soon" ... at
+/// line 7 column 30`) that leaves the operator hunting for the offending
+/// task in a generated file; this pre-pass reads the raw tasks array and
+/// names it, exactly like `validate` names the explicit zero. A file that
+/// is not valid JSON at all (or carries no tasks array) is left to the real
+/// parser, whose syntax error is the canonical one.
+fn validate_task_timeouts_raw(tasks_json: &str, tasks_path: &Path) -> Result<(), String> {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(tasks_json) else {
+        return Ok(());
+    };
+    let Some(tasks) = v.get("tasks").and_then(|t| t.as_array()) else {
+        return Ok(());
+    };
+    for t in tasks {
+        let Some(obj) = t.as_object() else { continue };
+        let Some(raw) = obj.get("agent_timeout_s") else {
+            continue;
+        };
+        // `null` deserializes to `None` (no override) — the same shape as an
+        // absent field, not an error.
+        if raw.is_null() || raw.as_u64().is_some() {
+            continue;
+        }
+        let id = obj.get("id").and_then(|i| i.as_str()).unwrap_or("(no id)");
+        return Err(format!(
+            "{}: task {:?}: agent_timeout_s must be a positive whole number of seconds, got {}",
+            tasks_path.display(),
+            id,
+            raw
+        ));
+    }
+    Ok(())
+}
+
 pub fn load(tasks_path: &Path, workers_path: &Path) -> Result<Config, String> {
+    // The typed twin below (task dg-improve-errors) builds the SAME
+    // messages inside `Error` variants; `to_string()` round-trips them
+    // verbatim, so this public boundary keeps its historical `String`
+    // error type and wording byte-identical for every existing caller.
+    load_typed(tasks_path, workers_path).map_err(|e| e.to_string())
+}
+
+/// Typed-error twin of [`load`] (task dg-improve-errors, Phase B slice 2):
+/// the failure classes are `execute::error::Error` variants instead of an
+/// opaque `String`, so programmatic callers can match on the class while
+/// the rendered message stays exactly what [`load`] has always returned.
+pub fn load_typed(tasks_path: &Path, workers_path: &Path) -> error::Result<Config> {
     let tasks_json = std::fs::read_to_string(tasks_path)
-        .map_err(|e| format!("read {}: {e}", tasks_path.display()))?;
-    let tf: TasksFile = serde_json::from_str(&tasks_json).map_err(|e| {
-        format!(
+        .map_err(|e| error::Error::Config(format!("read {}: {e}", tasks_path.display())))?;
+    // Per-task `agent_timeout_s` type check BEFORE the real parse: serde's
+    // error for a mistyped value carries a line/column but never the task
+    // id, and the spec wants the task named. See `validate_task_timeouts_raw`.
+    validate_task_timeouts_raw(&tasks_json, tasks_path).map_err(error::Error::Config)?;
+    let mut tf: TasksFile = serde_json::from_str(&tasks_json).map_err(|e| {
+        error::Error::Config(format!(
             "parse {}: {}{}",
             tasks_path.display(),
             e,
             dead_knob_hint(&e.to_string())
-        )
+        ))
     })?;
 
     let workers_json = std::fs::read_to_string(workers_path)
-        .map_err(|e| format!("read {}: {e}", workers_path.display()))?;
+        .map_err(|e| error::Error::Config(format!("read {}: {e}", workers_path.display())))?;
     let wf: WorkersFile = serde_json::from_str(&workers_json)
-        .map_err(|e| format!("parse {}: {e}", workers_path.display()))?;
+        .map_err(|e| error::Error::Config(format!("parse {}: {e}", workers_path.display())))?;
+    validate_defaults(&wf.defaults).map_err(error::Error::Validation)?;
 
-    let mut warnings = validate(&tf.tasks, &wf.workers)?;
-    validate_cost_basis(&wf.defaults, &wf.workers, &mut warnings)?;
+    let mut warnings = validate(&tf.tasks, &wf.workers).map_err(error::Error::Validation)?;
+    validate_cost_basis(&wf.defaults, &wf.workers, &mut warnings)
+        .map_err(error::Error::Validation)?;
+
+    // Cascade cost policy (zai-quota lesson, 2026-12-27): the cascade is
+    // CHEAPEST-FIRST no matter what order the author wrote — expensive
+    // workers (glm-5.4-class) run only after the cheaper ones have failed.
+    // Authors declare MEMBERSHIP; af owns the ORDER. Reorders surface as
+    // warnings so scaffolds that copy an expensive-first list learn about it.
+    warnings.extend(normalize_cascade_costs(&mut tf.tasks, &wf.workers));
 
     // Campaign goal block (spec: config/campaign-goal-block): hard errors,
     // so `af validate` exits 2 naming the broken field BEFORE any agent is
     // paid. An absent block is a no-op.
     if let Some(goal) = &tf.goal {
-        validate_goal(goal, &wf.workers)?;
+        validate_goal(goal, &wf.workers).map_err(error::Error::Validation)?;
     }
 
     // Decision layer (spec: config/decision-layer-block): hard errors so
     // `af validate` exits 2 naming the broken field before any agent is
     // paid. An absent block is a no-op.
     if let Some(decisions) = &tf.decisions {
-        validate_decisions(decisions, &wf.workers)?;
+        validate_decisions(decisions, &wf.workers).map_err(error::Error::Validation)?;
     }
 
     // ADR-16: the module map is declared at the top level of tasks.json.
@@ -966,7 +1083,7 @@ fn cost_basis_is_usable(v: f64) -> bool {
 /// the declared model string, so prefixed route forms (`tud/kimi-k2.6`) and
 /// bare ids both hit.
 ///
-/// - `kimi` (`tud/kimi-*`, `kimi-k2.6`): operator-excluded for the fleet
+/// - `kimi` (`tud/kimi-*`, `kimi-k2.6`): operator-excluded for the wo-loop
 ///   fleet 2026-11-24 after drift + mid-task crashes in the OO 2.2/2.3
 ///   campaigns (2026-10-10).
 ///
@@ -1042,6 +1159,76 @@ pub(crate) fn validate_cost_basis(
     Ok(())
 }
 
+/// True when `accept`'s FINAL command is a quiet grep — `grep -q`, `grep -c`,
+/// their long forms, or a short-option cluster carrying q/c (`grep -qE`,
+/// `-rnq`): the shape that prints nothing (or only a count) when it rejects
+/// work, so the gate fails silently and the attempt dies as an
+/// undiagnosable `(gate produced no output; exit N)`. Command separators are
+/// cut first, so a gate that SPEAKS on failure (a trailing `|| echo why`
+/// after the grep) is not flagged. Best-effort lexical scan, deliberately NOT
+/// a shell parser: a quoted `|` or `;` inside a pattern can hide the true
+/// last command, and a missed warning is the only cost — this feeds an
+/// advisory warning, and the gate's verdict semantics are untouched.
+fn quiet_grep_tail(accept: &str) -> bool {
+    let last_cmd = accept
+        .rsplit_once(';')
+        .map(|(_, tail)| tail)
+        .unwrap_or(accept);
+    let last_cmd = last_cmd
+        .rsplit_once("||")
+        .map(|(_, tail)| tail)
+        .unwrap_or(last_cmd);
+    let last_cmd = last_cmd
+        .rsplit_once("&&")
+        .map(|(_, tail)| tail)
+        .unwrap_or(last_cmd);
+    let stage = last_cmd.rsplit('|').next().unwrap_or_default().trim();
+    let mut tokens = stage.split_whitespace();
+    if tokens.next() != Some("grep") {
+        return false;
+    }
+    tokens.any(|t| {
+        matches!(t, "--quiet" | "--silent" | "--count")
+            || (t.len() > 1
+                && t.starts_with('-')
+                && !t.starts_with("--")
+                && (t.contains('q') || t.contains('c')))
+    })
+}
+
+/// Cost-order every declared cascade (zai-quota policy, 2026-12-27):
+/// attempt 1 runs the CHEAPEST named worker and escalation climbs the price
+/// ladder, so an expensive worker (glm-5.4-class) only ever runs after the
+/// cheaper ones have failed their attempts. Authors declare membership; af
+/// owns the order. A worker with no declared price ranks AFTER every priced
+/// one (unknown price is not provably cheap) and keeps author order among
+/// itself; the sort is stable, so price ties keep author order too. Returns
+/// one warning per reordered cascade.
+pub(crate) fn normalize_cascade_costs(tasks: &mut [Task], workers: &[Worker]) -> Vec<String> {
+    let price = |name: &str| -> f64 {
+        workers
+            .iter()
+            .find(|w| w.name == name)
+            .and_then(|w| w.price_per_mtok_usd)
+            .unwrap_or(f64::INFINITY)
+    };
+    let mut notes = Vec::new();
+    for t in tasks.iter_mut() {
+        let Some(c) = &t.cascade else { continue };
+        let mut sorted = c.clone();
+        sorted.sort_by(|a, b| price(a).total_cmp(&price(b)));
+        if sorted != *c {
+            notes.push(format!(
+                "task '{}': cascade reordered cheapest-first: {} (expensive workers run only after cheaper ones fail)",
+                t.id,
+                sorted.join(" -> ")
+            ));
+            t.cascade = Some(sorted);
+        }
+    }
+    notes
+}
+
 pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>, String> {
     let mut warnings = Vec::new();
     // unique ids
@@ -1097,6 +1284,18 @@ pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>
     for t in tasks {
         if t.max_turns == Some(0) {
             return Err(format!("task '{}': max_turns must be >= 1", t.id));
+        }
+        // Per-task agent timeout (spec: config/a-task-may-override-the-agent-
+        // timeout): 0 would kill every attempt before the agent produces a
+        // token, so it is a load error naming the task — same shape as the
+        // max_turns guard above. A value u64 cannot hold never reaches this
+        // loop (serde rejects it); `load` pre-checks the raw JSON so THAT
+        // error names the task too.
+        if t.agent_timeout_s == Some(0) {
+            return Err(format!(
+                "task '{}': agent_timeout_s must be >= 1 (seconds)",
+                t.id
+            ));
         }
         // Per-task token ceiling: 0 is a no-op (absent), any positive value
         // is a cap. A negative value is nonsense (u64 cannot be negative, but
@@ -1206,7 +1405,7 @@ pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>
             }
         }
     }
-    // Gate/scope mismatch (long-running campaign lesson, 2026-10-14): a task scoped to
+    // Gate/scope mismatch (World-Office lesson, 2026-10-14): a task scoped to
     // a few crates whose accept runs a whole-workspace gate (the one
     // unambiguous cargo marker is `--workspace`) fails forever on
     // out-of-scope diagnostics, no matter how good the agent is. Non-fatal:
@@ -1223,6 +1422,61 @@ pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>
                 "task '{}': accept runs a --workspace gate while scope is narrow ({}) — out-of-scope diagnostics can fail the gate forever; gate the touched crates instead or widen scope to **",
                 t.id,
                 t.scope.join(", ")
+            ));
+        }
+    }
+    // Launcher-template tokens in a plain bash accept (r1 SI-DOCS): braces
+    // are template tokens to everything that touches a campaign between the
+    // author's editor and the shell, so a hand-written accept carrying
+    // `{ ... }` gets substituted/mangled into a syntax error BEFORE the gate
+    // can say anything — the gate then fails with NO output, and the reason
+    // used to show only `(gate produced no output; exit N)` with the actual
+    // (broken) command invisible. r1 lost four attempts exactly this way.
+    // Warn at load; the config still loads.
+    for t in tasks {
+        if let Some(a) = t.accept.as_deref() {
+            if a.contains('{') || a.contains('}') {
+                warnings.push(format!(
+                    "task '{}': accept contains a brace ('{{' or '}}') — launcher template tokens are substituted before the shell runs the command, so a plain bash accept mangles into a syntax error and the gate fails with no output (r1 SI-DOCS lost 4 attempts to an invisible brace typo). Move brace-bearing logic into a script the accept calls.",
+                    t.id
+                ));
+            }
+        }
+    }
+    // A gate whose final pipeline stage is a quiet grep (`grep -q`,
+    // `grep -c`) prints nothing (or only a count) when it rejects work: the
+    // attempt then dies as an undiagnosable `(gate produced no output;
+    // exit N)` with whatever the piped-into command actually complained
+    // about swallowed by the pipe. Advice only — the verdict stays exactly
+    // what the gate said (`classify_failure` is untouched).
+    for t in tasks {
+        if t.accept.as_deref().is_some_and(quiet_grep_tail) {
+            warnings.push(format!(
+                "task '{}': accept ends in a quiet grep (-q/-c) — the gate prints nothing when it rejects work, so a failure arrives as '(gate produced no output; exit N)'. End with a command that speaks on failure (e.g. append '|| echo why >&2' before the exit) or drop -q.",
+                t.id
+            ));
+        }
+    }
+    // Gate preflight (r3): a task whose accept shells out to the build-host
+    // gate (`scripts/af-gate-remote.sh`) cannot pass without AFGATE_HOST —
+    // the script refuses to run ("AFGATE_HOST is unset", exit 2) and EVERY
+    // attempt's gate then fails infra, burning the whole attempt budget
+    // before any agent speaks. Same family as the api_key_env warning below:
+    // advisory, not a load error (a launcher may export the variable only at
+    // run time and add it to AF_AGENT_ENV_PASSTHROUGH), but it must surface
+    // at validate time, where noticing costs nothing. An EMPTY value counts
+    // as unset, mirroring the api_key_env check.
+    for t in tasks {
+        if t.accept
+            .as_deref()
+            .is_some_and(|a| a.contains("af-gate-remote"))
+            && std::env::var("AFGATE_HOST")
+                .ok()
+                .is_none_or(|v| v.is_empty())
+        {
+            warnings.push(format!(
+                "task '{}': accept runs the build-host gate (af-gate-remote.sh) but AFGATE_HOST is not set — every attempt's gate will fail infra. Export it (and add to AF_AGENT_ENV_PASSTHROUGH) before \"af run\".",
+                t.id
             ));
         }
     }
@@ -1351,7 +1605,7 @@ pub(crate) fn validate(tasks: &[Task], workers: &[Worker]) -> Result<Vec<String>
                 w.name
             ));
         }
-        // Dispatch-preflight hint (2026-12-05): a worker whose API key env var is
+        // Dispatch-preflight hint (kb-r19): a worker whose API key env var is
         // not set in THIS environment will fail its first attempt with
         // `missing-env`. Warn here so the operator notices before launch.
         if w.enabled {
@@ -1659,7 +1913,7 @@ impl Settings {
         // `af_var`, not `std::env::var`: the legacy TF_* twins must keep
         // working (and warn) here exactly as everywhere else.
         let state_dir = resolve_state_dir(&af_var, &repo_dir);
-        // Task/worker file resolution (2026-12-05 lesson):
+        // Task/worker file resolution (ui-r20/l4-r21 lesson, 2026-12-05):
         // explicit AF_TASKS_JSON wins; otherwise an `af-run.meta` written by a
         // previous `af run` into the STATE DIR is consulted, so `af status`
         // works from any cwd without re-exporting the launcher env. Only then
@@ -1873,6 +2127,25 @@ impl Settings {
         }
         out
     }
+
+    /// Per-task override (spec: config/a-task-may-override-the-agent-timeout):
+    /// the full resolution ladder is env `AF_AGENT_TIMEOUT_S` > task >
+    /// `defaults.agent_timeout_s` > 3600. `with_config_defaults` (applied at
+    /// the `run` entry) already resolved the env-else-`defaults` rungs into
+    /// `self.agent_timeout_s`; this slots the task's own declaration between
+    /// them — and, like the defaults step, defers to an EXPLICIT env var
+    /// (`env_was_set`, so a legacy `TF_AGENT_TIMEOUT_S` counts as explicit
+    /// too). A task without the field changes nothing: the returned settings
+    /// are byte-identical to `self`.
+    pub fn with_task_timeout(&self, task: &Task) -> Settings {
+        let mut out = self.clone();
+        if !env_was_set("AF_AGENT_TIMEOUT_S") {
+            if let Some(s) = task.agent_timeout_s {
+                out.agent_timeout_s = s;
+            }
+        }
+        out
+    }
 }
 
 /// Whether an environment variable was set AT ALL (as opposed to set to a
@@ -1945,6 +2218,7 @@ impl Config {
 /// use; same validation as the file path.
 pub fn load_workers_str(json: &str) -> Result<Config, String> {
     let wf: WorkersFile = serde_json::from_str(json).map_err(|e| format!("parse workers: {e}"))?;
+    validate_defaults(&wf.defaults)?;
     let mut warnings = validate(&[], &wf.workers)?;
     validate_cost_basis(&wf.defaults, &wf.workers, &mut warnings)?;
     Ok(Config {
@@ -1998,6 +2272,48 @@ pub fn env_lookup_pairs(names: &[&str]) -> Vec<(String, String)> {
 
 #[cfg(test)]
 mod tests {
+    use std::ops::Deref;
+
+    /// RAII guard for a scratch directory under std::env::temp_dir()
+    /// (agentflow#10): the directory is removed when the guard drops — on
+    /// success OR panic — so test runs never leak `af-*` scratch dirs that
+    /// exhaust the build host's tmpfs inodes. Derefs to `PathBuf` so the
+    /// returned guard transparently plays the role the old `PathBuf` did.
+    pub struct TmpDirGuard {
+        path: PathBuf,
+    }
+
+    impl TmpDirGuard {
+        fn new(path: PathBuf) -> Self {
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TmpDirGuard { path }
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Deref for TmpDirGuard {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TmpDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
     // spec: lifecycle/turn-cap-continuation-attempt#continuation-opt-out
     #[test]
     fn worker_continuation_defaults_true_and_opt_out_parses_false() {
@@ -2088,20 +2404,20 @@ mod tests {
     #[test]
     fn read_run_meta_tolerates_absent_and_malformed() {
         let dir = std::env::temp_dir().join(format!("af-meta-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = TmpDirGuard::new(dir);
+        let dir = _guard.path();
         // Absent file: (None, None).
-        assert_eq!(read_run_meta(&dir), (None, None));
+        assert_eq!(read_run_meta(dir), (None, None));
         // Unparsable JSON: (None, None).
         std::fs::write(dir.join("af-run.meta"), "not json{{").unwrap();
-        assert_eq!(read_run_meta(&dir), (None, None));
+        assert_eq!(read_run_meta(dir), (None, None));
         // Valid: paths through the get closure.
         std::fs::write(
             dir.join("af-run.meta"),
             r#"{"tasks":"t.json","workers":"w.json"}"#,
         )
         .unwrap();
-        let (t, w) = read_run_meta(&dir);
+        let (t, w) = read_run_meta(dir);
         assert_eq!(
             t.map(|p| p.to_string_lossy().into_owned()),
             Some("t.json".into())
@@ -2110,7 +2426,6 @@ mod tests {
             w.map(|p| p.to_string_lossy().into_owned()),
             Some("w.json".into())
         );
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2209,11 +2524,9 @@ mod tests {
         f.write_all(s.as_bytes()).unwrap();
     }
 
-    fn tmpdir(name: &str) -> PathBuf {
+    fn tmpdir(name: &str) -> TmpDirGuard {
         let d = std::env::temp_dir().join(format!("af-test-{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        std::fs::create_dir_all(&d).unwrap();
-        d
+        TmpDirGuard::new(d)
     }
 
     #[test]
@@ -2386,14 +2699,15 @@ mod tests {
     #[test]
     fn legacy_state_entries_are_counted_in_cwd_only() {
         let d = std::env::temp_dir().join(format!("af-legacy-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
+        let _guard = TmpDirGuard::new(d);
+        let d = _guard.path();
         std::fs::create_dir_all(d.join("state")).unwrap();
         std::fs::create_dir_all(d.join("state-a")).unwrap();
         std::fs::write(d.join("state-b-launch.sh"), "#!/bin/sh\n").unwrap();
         std::fs::write(d.join("unrelated.txt"), "x").unwrap();
-        assert_eq!(legacy_state_entries(&d), 0, "not a git worktree: no hint");
+        assert_eq!(legacy_state_entries(d), 0, "not a git worktree: no hint");
         std::fs::create_dir_all(d.join(".git")).unwrap();
-        assert_eq!(legacy_state_entries(&d), 3);
+        assert_eq!(legacy_state_entries(d), 3);
         assert!(
             in_git_worktree(&d.join("state-a/receipts")),
             "ancestors count"
@@ -2401,7 +2715,6 @@ mod tests {
         let empty = d.join("empty");
         std::fs::create_dir_all(&empty).unwrap();
         assert_eq!(legacy_state_entries(&empty), 0);
-        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]
@@ -2467,7 +2780,7 @@ mod tests {
 
     #[test]
     // A task id becomes a branch name (`tf/<id>-rejected-<ts>`), a worktree dir and a
-    // receipt/log file name. A 2026-12-02 campaign: the director added 24 tasks with
+    // receipt/log file name. wo-finish 2026-12-02: the director added 24 tasks with
     // ids like "t hosts shapes float box"; every attempt died at `git worktree add`
     // ("not a valid branch name") and the check rounds burned the whole budget.
     fn task_id_must_be_a_safe_branch_name() {
@@ -2492,8 +2805,8 @@ mod tests {
             assert!(e.contains("task id"), "{bad:?}: {e}");
         }
         for good in [
-            "MY-CAMPAIGN-BOX",
-            "t-hosts-shapes-any-box",
+            "FLOAT-BOX",
+            "t-hosts-shapes-float-box",
             "a.b_c1",
             "X".repeat(64).as_str(),
         ] {
@@ -2504,7 +2817,7 @@ mod tests {
     #[test]
     // Unknown keys in tasks.json used to vanish silently: a task-level `max_attempts`
     // and a top-level `defaults` block looked like the real knobs and were never read
-    // (a relaunch deadlocked on exactly that). serde now names the key and
+    // (the wo-finish relaunch deadlocked on exactly that). serde now names the key and
     // the error names the knob that is real.
     fn unknown_task_keys_are_rejected_with_the_real_knob_named() {
         let d = tmpdir("cfg-unknown");
@@ -2711,6 +3024,122 @@ mod tests {
     }
 
     #[test]
+    // spec: config/task-schema-loading#a-brace-in-a-plain-bash-accept-warns
+    fn a_brace_in_a_plain_bash_accept_warns_and_still_loads() {
+        // r1 SI-DOCS: four attempts burned on an accept carrying literal
+        // `{ ... }` launcher-template tokens — substituted before the shell
+        // ran it, the command became a syntax error and the gate failed with
+        // NO output, so the typo stayed invisible. The warning must fire at
+        // config load, name the task, and never block the load.
+        let d = tmpdir("cfg-brace-accept");
+        wt(
+            &d.join("tasks.json"),
+            r#"{ "tasks": [
+                {"id":"A","title":"x","accept":"make docs && diff -r {{ target }} docs/"},
+                {"id":"B","title":"y","accept":"awk '{print $1}' build.log | grep -c FAIL"},
+                {"id":"C","title":"z","accept":"cargo test --quiet"}
+            ]}"#,
+        );
+        wt(
+            &d.join("workers.json"),
+            r#"{ "workers": [{"name":"w1","provider":"p","model":"m"}]}"#,
+        );
+        let c = load(&d.join("tasks.json"), &d.join("workers.json"))
+            .expect("a brace in an accept warns, it does not fail the load");
+        assert!(
+            c.warnings
+                .iter()
+                .any(|w| w.contains("task 'A'") && w.contains("brace")),
+            "the double-brace accept warns: {:?}",
+            c.warnings
+        );
+        // A single brace (stray or inside a quoted awk program) warns too:
+        // the launcher cannot tell a token from a typo.
+        assert!(
+            c.warnings
+                .iter()
+                .any(|w| w.contains("task 'B'") && w.contains("brace")),
+            "any brace in an accept warns: {:?}",
+            c.warnings
+        );
+        assert!(
+            !c.warnings.iter().any(|w| w.contains("task 'C'")),
+            "a brace-free accept never warns: {:?}",
+            c.warnings
+        );
+    }
+
+    #[test]
+    // spec: config/task-schema-loading#a-quiet-grep-gate-warns-about-silent-failure
+    fn a_quiet_grep_gate_warns_about_silent_failure() {
+        // `... | grep -q PATTERN` prints nothing when it rejects work: the
+        // attempt dies as `(gate produced no output; exit N)` with the real
+        // complaint swallowed by the pipe. Advisory only — the load succeeds
+        // and the gate's verdict semantics are untouched.
+        let d = tmpdir("cfg-quiet-grep");
+        wt(
+            &d.join("tasks.json"),
+            r#"{ "tasks": [
+                {"id":"A","title":"x","accept":"cargo test | grep -q ALL-PASS"},
+                {"id":"B","title":"y","accept":"make lint --silent | grep -cE '^WARN'"},
+                {"id":"C","title":"z","accept":"grep FAIL build.log"},
+                {"id":"D","title":"w","accept":"cargo test 2>&1 | tail -5"},
+                {"id":"E","title":"v","accept":"cat build.log | grep -q FAIL || echo build.log has failures >&2"}
+            ]}"#,
+        );
+        wt(
+            &d.join("workers.json"),
+            r#"{ "workers": [{"name":"w1","provider":"p","model":"m"}]}"#,
+        );
+        let c = load(&d.join("tasks.json"), &d.join("workers.json"))
+            .expect("a quiet-grep gate warns, it does not fail the load");
+        assert!(
+            c.warnings
+                .iter()
+                .any(|w| w.contains("task 'A'") && w.contains("quiet grep")),
+            "grep -q tail warns: {:?}",
+            c.warnings
+        );
+        assert!(
+            c.warnings
+                .iter()
+                .any(|w| w.contains("task 'B'") && w.contains("quiet grep")),
+            "grep -cE tail warns: {:?}",
+            c.warnings
+        );
+        for silent_free in ["C", "D", "E"] {
+            assert!(
+                !c.warnings
+                    .iter()
+                    .any(|w| w.contains(&format!("task '{silent_free}'"))
+                        && w.contains("quiet grep")),
+                "task {silent_free} does not end in a quiet grep: {:?}",
+                c.warnings
+            );
+        }
+    }
+
+    #[test]
+    fn quiet_grep_tail_is_a_last_stage_scan() {
+        // Direct edge cases of the advisory detector: quoted pipes, long
+        // flags, non-grep last stages, a bare `grep -q` gate.
+        assert!(quiet_grep_tail("grep -q PATTERN file"));
+        assert!(quiet_grep_tail("make test | grep -q ALL-PASS"));
+        assert!(quiet_grep_tail("make test|grep -qE PASS"));
+        assert!(quiet_grep_tail("make test | grep --count OK"));
+        assert!(quiet_grep_tail("make test | grep -rnq FAIL"));
+        assert!(!quiet_grep_tail("make test | tail -5"));
+        assert!(!quiet_grep_tail("grep FAIL build.log"));
+        assert!(!quiet_grep_tail("cat log | grep -q FAIL || echo why >&2"));
+        // A quoted `|` inside the pattern hides the last stage from the
+        // lexical scan — a missed WARNING is the only cost.
+        assert!(!quiet_grep_tail("grep -q 'a|b' file && make test"));
+        // Task-less / empty accepts never warn.
+        assert!(!quiet_grep_tail(""));
+        assert!(!quiet_grep_tail("   "));
+    }
+
+    #[test]
     fn no_gate_and_not_manual_warns() {
         let d = tmpdir("cfg-nogate");
         wt(
@@ -2733,7 +3162,7 @@ mod tests {
 
     #[test]
     // spec: config/api-key-env-unset-warns-at-validate-time
-    // long-running campaign lesson (2026-11-23): a worker whose api_key_env names a
+    // world-office lesson (2026-11-23): a worker whose api_key_env names a
     // variable that is unset in the dispatch environment runs every attempt
     // keyless — the wo-port1000 loop burned its whole 1092-run budget that
     // way (`No API key found for openai.` on every agent, zero merges).
@@ -2788,7 +3217,7 @@ mod tests {
     // spec: config/worker-validation-warns-on-excluded-model-ids
     // spec: config/worker-validation-warns-on-excluded-model-ids#enabled-worker-on-an-excluded-model-warns
     // spec: config/worker-validation-warns-on-excluded-model-ids#prefixed-route-and-mixed-case-also-match
-    // long-running campaign: Kimi is operator-excluded (2026-11-24 directive) after
+    // world-office: Kimi is operator-excluded (2026-11-24 directive) after
     // drift + mid-task crashes (OO 2.2/2.3, 2026-10-10) — docs/workers.md
     // and KNOWN_PROBLEM_MODELS. The warning exists so a stale familiar
     // workers.json surfaces at validate time instead of a campaign burning
@@ -3162,12 +3591,93 @@ mod tests {
             "default when unset"
         );
     }
+    // r1 config audit (finding 1): the three `defaults` knobs whose zero
+    // value silently guarantees a campaign that can never succeed must be
+    // rejected at load, naming the field — the same shape as the per-task
+    // zero guards in `validate`.
+    #[test]
+    fn zero_defaults_are_rejected_naming_the_field() {
+        let with = |d: &str| {
+            format!(
+                r#"{{ "defaults": {{ {d} }}, "workers": [{{"name":"w1","provider":"p","model":"m","enabled":true,"cli":"pi"}}] }}"#
+            )
+        };
+        let err = load_workers_str(&with(r#""max_attempts": 0"#)).unwrap_err();
+        assert!(err.contains("max_attempts"), "unexpected error: {err}");
+        let err = load_workers_str(&with(r#""agent_timeout_s": 0"#)).unwrap_err();
+        assert!(err.contains("agent_timeout_s"), "unexpected error: {err}");
+        let err = load_workers_str(&with(r#""accept_timeout_s": 0"#)).unwrap_err();
+        assert!(err.contains("accept_timeout_s"), "unexpected error: {err}");
+        // Positive values still load, and absent knobs keep their defaults.
+        let cfg = load_workers_str(&with(
+            r#""max_attempts": 1, "agent_timeout_s": 60, "accept_timeout_s": 10"#,
+        ))
+        .expect("positive defaults must load");
+        assert_eq!(cfg.defaults.max_attempts, 1);
+        assert_eq!(cfg.defaults.agent_timeout_s, 60);
+        assert_eq!(cfg.defaults.accept_timeout_s, 10);
+        assert!(load_workers_str(&with(r#""retry_delay_s": 0"#)).is_ok());
+    }
+
+    // The file path (`load`) runs the same guard, not just the test seam.
+    #[test]
+    fn zero_default_max_attempts_is_rejected_through_load() {
+        let d = tmpdir("zero-defaults");
+        let tp = d.join("tasks.json");
+        let wp = d.join("workers.json");
+        wt(&tp, r#"{"tasks":[{"id":"A","accept":"exit 0"}]}"#);
+        wt(
+            &wp,
+            r#"{"defaults":{"max_attempts":0},"workers":[{"name":"w1","provider":"p","model":"m","enabled":true,"cli":"pi"}]}"#,
+        );
+        let err = load(&tp, &wp).unwrap_err();
+        assert!(err.contains("max_attempts"), "unexpected error: {err}");
+    }
 }
 
 #[cfg(test)]
 mod repo_tests {
     use super::*;
+    use std::ops::Deref;
     use std::path::PathBuf;
+
+    /// RAII guard for a scratch directory under std::env::temp_dir()
+    /// (agentflow#10): the directory is removed when the guard drops — on
+    /// success OR panic — so test runs never leak `af-*` scratch dirs.
+    pub struct TmpDirGuard {
+        path: PathBuf,
+    }
+
+    impl TmpDirGuard {
+        fn new(path: PathBuf) -> Self {
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            TmpDirGuard { path }
+        }
+
+        pub fn path(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Deref for TmpDirGuard {
+        type Target = PathBuf;
+        fn deref(&self) -> &PathBuf {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TmpDirGuard {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TmpDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
 
     fn write(dir: &Path, name: &str, content: &str) -> PathBuf {
         std::fs::create_dir_all(dir).unwrap();
@@ -3179,14 +3689,16 @@ mod repo_tests {
     #[test]
     fn missing_repos_json_is_single_repo_mode() {
         let d = std::env::temp_dir().join(format!("af-repos-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&d);
-        let map = load_repos(&d.join("config").join("repos.json")).unwrap();
+        let _guard = TmpDirGuard::new(d);
+        let map = load_repos(&_guard.path().join("config").join("repos.json")).unwrap();
         assert!(map.is_empty());
     }
 
     #[test]
     fn relative_repo_paths_resolve_against_the_file() {
         let base = std::env::temp_dir().join(format!("af-repos-rel-{}", std::process::id()));
+        let _guard = TmpDirGuard::new(base);
+        let base = _guard.path();
         // Absolute paths pass through on both platforms.
         let abs = if cfg!(windows) {
             "C:/abs/path"
@@ -3206,6 +3718,8 @@ mod repo_tests {
     #[test]
     fn an_object_entry_pins_the_base_branch() {
         let base = std::env::temp_dir().join(format!("af-repos-pin-{}", std::process::id()));
+        let _guard = TmpDirGuard::new(base);
+        let base = _guard.path();
         let p = write(
             &base.join("config"),
             "repos.json",
@@ -3244,7 +3758,8 @@ mod repo_tests {
     #[test]
     fn load_full_populates_pins_and_refuses_a_malformed_file() {
         let base = std::env::temp_dir().join(format!("af-repos-load-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&base);
+        let _guard = TmpDirGuard::new(base);
+        let base = _guard.path();
         let config = base.join("config");
         std::fs::create_dir_all(&config).unwrap();
         std::fs::write(
@@ -3296,13 +3811,14 @@ mod repo_tests {
             .is_err(),
             "a malformed repos.json is a config error"
         );
-        let _ = std::fs::remove_dir_all(&base);
     }
 
     // spec: config/optional-repos-json-defines-named-repositories#a-malformed-object-entry-is-a-config-error
     #[test]
     fn a_malformed_object_entry_is_a_config_error() {
         let base = std::env::temp_dir().join(format!("af-repos-bad-{}", std::process::id()));
+        let _guard = TmpDirGuard::new(base);
+        let base = _guard.path();
         // An unknown key is rejected, naming the repository AND the key.
         let p = write(
             &base.join("a"),
@@ -3345,6 +3861,8 @@ mod repo_tests {
     #[test]
     fn string_entries_are_unchanged_and_pin_nothing() {
         let base = std::env::temp_dir().join(format!("af-repos-str-{}", std::process::id()));
+        let _guard = TmpDirGuard::new(base);
+        let base = _guard.path();
         let p = write(
             &base.join("config"),
             "repos.json",
@@ -3493,6 +4011,87 @@ mod repo_tests {
         assert!(
             err.contains("cascade lists worker 'cheap' more than once"),
             "unexpected error: {err}"
+        );
+    }
+
+    fn priced_worker(name: &str, price: f64) -> Worker {
+        Worker {
+            price_per_mtok_usd: Some(price),
+            ..named_worker(name)
+        }
+    }
+
+    // zai-quota policy: the cascade order is af's, not the author's — an
+    // expensive-first list is silently reordered cheapest-first and warns.
+    #[test]
+    fn cascade_reordered_cheapest_first_with_warning() {
+        let mut t = cascade_task("T1");
+        t.cascade = Some(vec!["pro".into(), "cheap".into()]);
+        let workers = vec![
+            priced_worker("cheap", 0.000_35),
+            priced_worker("pro", 0.003),
+        ];
+        let mut tasks = vec![t];
+        let notes = normalize_cascade_costs(&mut tasks, &workers);
+        assert_eq!(
+            tasks[0].cascade.as_deref(),
+            Some(["cheap".to_string(), "pro".to_string()].as_slice())
+        );
+        assert!(
+            notes.len() == 1 && notes[0].contains("reordered cheapest-first: cheap -> pro"),
+            "notes: {notes:?}"
+        );
+    }
+
+    #[test]
+    fn cascade_already_cheapest_first_is_untouched() {
+        let t = cascade_task("T1");
+        let workers = vec![
+            priced_worker("cheap", 0.000_35),
+            priced_worker("pro", 0.003),
+        ];
+        let mut tasks = vec![t.clone()];
+        assert!(normalize_cascade_costs(&mut tasks, &workers).is_empty());
+        assert_eq!(tasks[0].cascade, t.cascade);
+    }
+
+    // No declared price = not provably cheap: ranks after every priced
+    // worker, author order preserved among unpriced workers themselves.
+    #[test]
+    fn cascade_unpriced_workers_rank_last_keeps_their_author_order() {
+        let mut t = cascade_task("T1");
+        t.cascade = Some(vec!["m1".into(), "pro".into(), "m2".into(), "cheap".into()]);
+        let workers = vec![
+            named_worker("m1"),
+            named_worker("m2"),
+            priced_worker("cheap", 0.000_35),
+            priced_worker("pro", 0.003),
+        ];
+        let mut tasks = vec![t];
+        normalize_cascade_costs(&mut tasks, &workers);
+        assert_eq!(
+            tasks[0].cascade.as_deref(),
+            Some(
+                ["cheap", "pro", "m1", "m2"]
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+                    .as_slice()
+            )
+        );
+    }
+
+    // Price ties keep author order (stable sort).
+    #[test]
+    fn cascade_price_ties_keep_author_order() {
+        let mut t = cascade_task("T1");
+        t.cascade = Some(vec!["b".into(), "a".into()]);
+        let workers = vec![priced_worker("a", 0.001), priced_worker("b", 0.001)];
+        let mut tasks = vec![t];
+        normalize_cascade_costs(&mut tasks, &workers);
+        assert_eq!(
+            tasks[0].cascade.as_deref(),
+            Some(["b".to_string(), "a".to_string()].as_slice())
         );
     }
 

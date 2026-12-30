@@ -4,6 +4,8 @@
 //! result by exit-code contract.
 
 use std::io::Read;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -45,6 +47,29 @@ impl CmdOut {
         }
     }
 }
+
+/// Post-exit grace for the pipe readers (wo-plugins-ai X5-WIRE lesson): a
+/// child's descendants may legitimately hold the pipe write-ends after the
+/// child exits (a redirected `nohup … &` probe is campaign convention), so
+/// the normal-exit path waits at most this long for EOF, then snapshots —
+/// a leak beats a 10-hour wedged join.
+const POST_EXIT_GRACE: Duration = Duration::from_secs(5);
+
+/// Kill the spawned child's WHOLE process group (SIGKILL). Safe because
+/// every spawn in this module creates its own group (`process_group(0)`):
+/// the pgid equals the child's pid, and the signal reaches descendants that
+/// a plain `child.kill()` would have left holding the pipes. Used ONLY on
+/// the stall/timeout paths — the normal-exit path never kills (redirected
+/// background probes are a campaign convention that must survive the call).
+#[cfg(unix)]
+fn kill_tree(pid: u32) {
+    unsafe {
+        libc::kill(-(pid as i32), libc::SIGKILL);
+    }
+}
+
+#[cfg(not(unix))]
+fn kill_tree(_pid: u32) {}
 
 /// Environment policy for a spawned child (sandbox layer 1).
 #[derive(Debug, Clone)]
@@ -157,6 +182,13 @@ pub fn run_with_stall_input(
     }
     c.stdout(Stdio::piped());
     c.stderr(Stdio::piped());
+    // Own process group per spawn (wo-plugins-ai X5-WIRE lesson: a tool's
+    // grandchild — npm exec → node → browser bridge — held the stdout pipe
+    // for 10h after the child exited, wedging the reader join outside every
+    // timeout). With a dedicated pgid the stall/timeout kills can take the
+    // WHOLE tree down via killpg instead of only the direct child.
+    #[cfg(unix)]
+    c.process_group(0);
 
     let mut child = match c.spawn() {
         Ok(ch) => ch,
@@ -196,18 +228,24 @@ pub fn run_with_stall_input(
     let last_stdout = Arc::new(AtomicU64::new(0));
     let last_stderr = Arc::new(AtomicU64::new(0));
 
+    let r1_done = Arc::new(AtomicU64::new(0));
+    let r2_done = Arc::new(AtomicU64::new(0));
     let r1 = {
         let b1 = buf1.clone();
         let last = last_stdout.clone();
+        let done = r1_done.clone();
         thread::spawn(move || {
             read_incrementally(&mut so, &b1, &last, anchor);
+            done.store(1, Ordering::SeqCst);
         })
     };
     let r2 = {
         let b2 = buf2.clone();
         let last = last_stderr.clone();
+        let done = r2_done.clone();
         thread::spawn(move || {
             read_incrementally(&mut se, &b2, &last, anchor);
+            done.store(1, Ordering::SeqCst);
         })
     };
 
@@ -228,12 +266,11 @@ pub fn run_with_stall_input(
             }
         }
         if start.elapsed() > timeout {
-            let _ = child.kill();
+            kill_tree(child.id());
             let _ = child.wait();
             kind = CmdKind::Timeout;
             // ponytail: post-kill output is best-effort (200ms grace) —
-            // orphaned grandchildren can hold the pipes; kill the process
-            // tree via a wrapper command if that ever matters.
+            // the killpg above takes the tree down, so readers EOF fast.
             break;
         }
         // Stall watchdog: no output on either pipe for `window` ⇒ kill
@@ -246,7 +283,7 @@ pub fn run_with_stall_input(
                 .load(Ordering::SeqCst)
                 .max(last_stderr.load(Ordering::SeqCst));
             if now_ms.saturating_sub(last_ms) >= window.as_millis() as u64 {
-                let _ = child.kill();
+                kill_tree(child.id());
                 let _ = child.wait();
                 kind = CmdKind::Stalled;
                 break;
@@ -264,16 +301,37 @@ pub fn run_with_stall_input(
         }
     }
 
-    // On a timeout OR stall kill, orphaned grandchildren may hold the pipe
-    // write-ends — joining the readers would block until THEY exit.
-    // Snapshot instead (same 200ms grace as the timeout path).
+    // On a timeout OR stall kill the readers reach EOF fast (killpg took
+    // the tree down) — brief grace, then snapshot whatever drained.
     let best_effort = matches!(kind, CmdKind::Timeout | CmdKind::Stalled);
     let (stdout, stderr) = if best_effort {
         thread::sleep(Duration::from_millis(200));
         (buf1.lock().unwrap().clone(), buf2.lock().unwrap().clone())
     } else {
-        let _ = r1.join();
-        let _ = r2.join();
+        // NORMAL exit: the child is gone but its descendants may still hold
+        // the pipe write-ends (a nohup'd/redirected background probe is a
+        // LEGITIMATE campaign pattern — one probe run per tool call, nohup +
+        // log — so the tree is NOT killed here). Bound the wait instead:
+        // give the readers POST_EXIT_GRACE to reach EOF, then snapshot and
+        // move on; the blocked reader threads leak harmlessly (no lock held
+        // while parked in read()) and free when the holder exits.
+        let deadline = Instant::now() + POST_EXIT_GRACE;
+        while r1_done.load(Ordering::SeqCst) == 0 || r2_done.load(Ordering::SeqCst) == 0 {
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        // Join ONLY readers that reached EOF; the rest are DETACHED (a
+        // join here would re-block on the pipe holder for its whole
+        // lifetime — the exact X5-WIRE wedge). The detached thread parks
+        // in read() holding no lock and frees when the holder exits.
+        if r1_done.load(Ordering::SeqCst) == 1 {
+            let _ = r1.join();
+        }
+        if r2_done.load(Ordering::SeqCst) == 1 {
+            let _ = r2.join();
+        }
         (buf1.lock().unwrap().clone(), buf2.lock().unwrap().clone())
     };
     let code = status.as_ref().and_then(|s| s.code());
@@ -437,6 +495,49 @@ mod tests {
         let out = run(
             "sh",
             &["-c".into(), "sleep 60".into()],
+            None,
+            &[],
+            EnvMode::Inherit,
+            Duration::from_secs(2),
+        );
+        assert_eq!(out.kind, CmdKind::Timeout);
+        assert!(start.elapsed() < Duration::from_secs(10), "killed on time");
+    }
+
+    // The wo-plugins-ai X5-WIRE wedge (2026-12-26): the tool child exited
+    // but its grandchild (npm exec → node → browser bridge) kept the pipe
+    // write-end open, so the normal-exit reader join blocked for 10 HOURS
+    // — outside every timeout, heartbeat ticking all the while. The join
+    // must be bounded by POST_EXIT_GRACE, not by the holder's lifetime.
+    #[test]
+    fn grandchild_holding_pipe_does_not_wedge_the_join() {
+        let start = Instant::now();
+        let out = run(
+            "sh",
+            &["-c".into(), "(sleep 30; echo late) & echo ok".into()],
+            None,
+            &[],
+            EnvMode::Inherit,
+            Duration::from_secs(60),
+        );
+        assert_eq!(out.kind, CmdKind::Success);
+        assert!(out.stdout.contains("ok"), "stdout: {}", out.stdout);
+        // Old behaviour: the join blocked ~30s for the pipe holder.
+        assert!(
+            start.elapsed() < Duration::from_secs(15),
+            "took {:?}",
+            start.elapsed()
+        );
+    }
+
+    // The stall/timeout kill must take the WHOLE group down (killpg): a
+    // grandchild holding the pipes must not survive its parent's kill.
+    #[test]
+    fn timeout_kills_the_whole_tree() {
+        let start = Instant::now();
+        let out = run(
+            "sh",
+            &["-c".into(), "sleep 60 & sleep 60".into()],
             None,
             &[],
             EnvMode::Inherit,

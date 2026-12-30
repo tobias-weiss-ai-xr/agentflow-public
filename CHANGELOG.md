@@ -7,6 +7,86 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.5] - 2026-12-30
+
+### Fixed
+
+- **Measured cost reaches the ledger from builtin-harness workers**: the
+  harness now extracts the provider-reported cost from litellm's
+  `x-litellm-response-cost` response header (the 1.82.x response body
+  carries no cost at all) and from body shapes (`cost`, `usage.cost.total`),
+  accumulated across round-trips into the receipt's `cost_micros`. Only
+  strictly-positive finite values count — a reported `0` is "not tracked",
+  never "free" — so the cost ledger keeps estimate-mode where the provider
+  reports nothing and measured-mode where it does.
+
+## [0.7.4] - 2026-12-30
+
+### Fixed
+
+- **Hot-reload silently disabled for `--tasks` runs**: the CLI
+  `--tasks`/`--workers` flags now reach `Settings` — the loop's hot-reload
+  mtime gate and the `af-run.meta` writer watched the env/meta/default path
+  (often the nonexistent `config/tasks.json`) instead of the file the run
+  actually loaded, so config edits mid-campaign never took effect (0
+  reloads in a 13-hour round, no warning). An unstatable watched path now
+  warns once at run start.
+
+### Changed
+
+- **Execute split (SI-EXEC-SPLIT)**: the 4,588-line `src/execute.rs`
+  monolith is gone — `src/execute/{mod,task,attempt,gate,scope,env,preserve,
+  worktree,prompt}.rs` (pure move, zero CLI/behavior change, split-integrity
+  tests). `src/run/mod.rs` slimmed to a thin CLI dispatch over
+  `src/run/{loop,cost,reuse,recover,status,dry_run,gate_verdicts,results}.rs`.
+- **Dependency-free error slice**: new `src/error.rs` (`Error` enum + 
+  `Result` alias — no `thiserror`, thin-deps preserved per ADR-2); typed
+  errors wired at the refactored entry points; >= 15 `unwrap()`/`expect()`
+  removed from `src/execute/` + `src/run/`, none added.
+- **Dispatch-loop perf**: whole-map `run-state.json` saves are debounced per
+  tick (heartbeat/bookkeeping ticks no longer rewrite + fsync the entire
+  map) and receipt polling reads incrementally instead of reparsing every
+  receipt per poll. Regression-pinned by `synthetic_state_scale`
+  (`tests/perf.rs`).
+- **Audit round**: five module audits (`worktree`, `config`, `state`,
+  `run/loop`, `run/mod`); clear bugs fixed with pinning tests, smells filed
+  for later slices.
+- **Docs drift repair**: `AGENTS.md` architecture map rewritten to the real
+  module tree, `docs/module-map.md` documents the execute split.
+
+
+## [0.7.3] - 2026-12-23
+
+### Added
+
+- **Per-attempt receipt heartbeat**: the orchestrator touches `heartbeat_unix`
+  on an in-flight attempt at every poll tick; interrupted attempts report a
+  bounded duration (`heartbeat - dispatched_at`) in `af cost` instead of an
+  unbounded "time since dispatch". Legacy receipts keep the old wording.
+- **Router infra cooldown**: a worker whose last attempt failed with the
+  `[infra]` classification is skipped for one dispatch turn (never when it
+  is the only enabled worker; trust untouched).
+- **Per-task `agent_timeout_s`**: a task may size its own agent timeout -
+  env `AF_AGENT_TIMEOUT_S` > task > `defaults.agent_timeout_s` > 3600.
+- **Split hint**: two consecutive turn-cap deaths tag the task
+  `[split? max_turns hit twice - consider deps]` on the board and in the
+  postmortem.
+- **Attempt-branch lifecycle (SI-PRUNE)**: after a successful merge the
+  attempt branch `tf/<id>` is deleted best-effort; `af clean --all`
+  additionally sweeps FINISHED campaigns' branches across every configured
+  repo (keep rule: tasks `Running` in ANY nearby campaign state dir;
+  `--dry-run` lists first).
+- **Silent-gate diagnostics (SI-SILENT-GATE)**: a gate that produced no
+  output now appends the VERBATIM accept command to the failure reason, so
+  the receipt, retry prompt and postmortem show the command that was
+  actually run. Config load warns (non-blocking) when a plain bash accept
+  contains launcher template tokens or ends in a quiet grep. Verdict
+  semantics untouched.
+- **Base visibility (SI-BASE-STATUS)**: `af status` grew a `BASE` column
+  naming each task's base branch per repo and tags `[base not adv]` when the
+  task's latest merge commit is conclusively NOT an ancestor of the base
+  tip; the postmortem prints the same ancestry check.
+
 ## [0.7.2] - 2026-12-13
 
 ### Added

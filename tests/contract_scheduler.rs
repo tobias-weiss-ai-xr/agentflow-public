@@ -38,6 +38,7 @@
 
 use agentflow::config::{Config, Priority, Task, TaskState};
 use agentflow::router::Router;
+use agentflow::run::gate_verdicts::{GateVerdicts, Verdict};
 use agentflow::scheduler::{
     compute_depths, find_deadlock, find_deadlock_in, readiness_of, ready_tasks, scope_overlap,
     tasks_overlap, Readiness,
@@ -756,4 +757,67 @@ fn find_deadlock_in_restricts_the_blocked_closure_to_scope() {
     // Scoped to the runnable task → healthy.
     let healthy_scope: Vec<&Task> = vec![&cfg.by_id["c"]];
     assert_eq!(find_deadlock_in(&cfg, &a_failed, &[], &healthy_scope), None);
+}
+
+// ---------------------------------------------------------------------------
+// GH78 #8 — the pre-dispatch reuse gate's verdict memory (one verdict per
+// commit per run). The scheduler's caller (`run_loop`) consults this memory
+// before it would gate the same commit twice: the pre-dispatch reuse path
+// records what the gate answered, and a gate-only retry that attaches to the
+// SAME commit answers from memory. This pins the PUBLIC contract a caller
+// may rely on: keyed on (task, commit), one verdict per SHA per run, never
+// leaking across tasks or commits, and never surviving the process (a new
+// run is a new judgment — a gate host fixed between runs must not inherit a
+// remembered failure).
+// ---------------------------------------------------------------------------
+
+// spec: lifecycle/a-gate-verdict-is-remembered-per-commit-for-the-run
+// spec: lifecycle/a-gate-verdict-is-remembered-per-commit-for-the-run#a-commit-is-gated-once-per-run
+#[test]
+fn reuse_gate_verdict_memory_is_one_per_commit_per_run() {
+    let v = GateVerdicts::new();
+    assert!(v.is_empty(), "nothing judged yet");
+
+    let failed = Verdict {
+        exit: Some(1),
+        tail: "FAIL test_done_says_task_complete".to_string(),
+    };
+    v.record("A", "SHA_S", failed.clone());
+
+    // The same (task, commit) is answered from memory — the one-verdict
+    // promise: the second question carries no new information.
+    let hit = v.get("A", "SHA_S").expect("the reuse verdict is consulted");
+    assert_eq!(hit.exit, Some(1));
+    assert_eq!(
+        hit.tail, "FAIL test_done_says_task_complete",
+        "the remembered failure renders byte-identical to a fresh gate"
+    );
+
+    // A different commit of the same task is a NEW question; so is the same
+    // commit of a different task — verdicts never leak.
+    assert!(
+        v.get("A", "SHA_T").is_none(),
+        "a different commit is asked anew"
+    );
+    assert!(v.get("B", "SHA_S").is_none(), "verdicts never cross tasks");
+
+    // A passing verdict is recognisable, and a killed gate never passes.
+    v.record(
+        "C",
+        "SHA_P",
+        Verdict {
+            exit: Some(0),
+            tail: String::new(),
+        },
+    );
+    assert!(v.get("C", "SHA_P").map(|x| x.passed()).unwrap_or(false));
+    v.record(
+        "C",
+        "SHA_K",
+        Verdict {
+            exit: None,
+            tail: "(accept timeout)".into(),
+        },
+    );
+    assert!(!v.get("C", "SHA_K").map(|x| x.passed()).unwrap_or(false));
 }

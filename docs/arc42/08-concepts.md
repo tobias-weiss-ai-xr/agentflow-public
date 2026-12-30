@@ -332,13 +332,37 @@ The agent child is **untrusted**. Three layers:
 
 The allowlist above governs the agent process `af` spawns. It does **not**
 cross ssh: a `host` worker (`af remote-work`) and any wrapper that runs the
-agent on another machine (a remote-agent fleet wrapper) execute the agent
+agent on another machine (the big-pickle fleet wrapper) execute the agent
 outside the orchestrator's process sandbox. The remote session's containment
 is the wrapper's responsibility — `env -i` plus a clean per-host `HOME`/`TMPDIR`
-is the established pattern — and an
+is the established pattern (see `scripts/af-big-pickle-remote.sh`) — and an
 operator must keep it. Host keys for fleet ssh are trust-on-first-use by
 default (`StrictHostKeyChecking=accept-new`); pin them (`UserKnownHostsFile`)
 for any fleet whose hosts are not re-imaged frequently.
+
+### 8.8.2 Attempt lifecycle instrumentation
+
+Four runtime behaviors close the waste classes measured across campaigns
+(each pinned by `openspec/changes/af-selfimprove-r1`):
+
+- **Receipt heartbeat**: the orchestrator touches `heartbeat_unix` on an
+  in-flight attempt at every poll tick. An interrupted attempt with a
+  heartbeat reports `heartbeat − dispatched_at` — a bounded estimate — in
+  `af cost`'s INTERRUPTED line; receipts from before the field keep the
+  "time since dispatch (upper bound)" wording.
+- **Infra cooldown (one turn)**: a worker whose LAST verdict attempt failed
+  with the `[infra]` classification is skipped for exactly one dispatch
+  turn (never when it is the only enabled worker; trust scores untouched).
+  A broken provider is not handed the very next task.
+- **Per-task `agent_timeout_s`**: a task may size its own agent timeout.
+  Precedence: `AF_AGENT_TIMEOUT_S` env > task > `defaults.agent_timeout_s`
+  > 3600. af-evidence sized its campaigns at 5400 s and lost five healthy
+  attempts to the 3600 default before this knob existed.
+- **Split hint**: a task whose last TWO attempts both died at the turn cap
+  is tagged `[split? max_turns hit twice — consider deps]` on the status
+  board and named in the postmortem. Kept-work seeding already resumes the
+  attempt; the hint tells the operator the task is too big for one worker
+  turn and should be split (deps, narrower scope).
 
 ## 8.9 Multi-repo (ADR-11)
 
@@ -401,3 +425,58 @@ When one qualifies, it re-runs the gate and merges it without invoking an
 agent. Default ON; `AF_NO_REUSE=1` disables it. Use case: operator widens the
 scope after a scope-failure; the archived work passes the widened scope and
 can be merged for zero agent spend.
+
+## 8.15 Branch and gate hygiene (af-selfimprove-r2)
+
+Three concepts keep a fleet's residue bounded — one per waste class measured
+on 2026-12-22 (docs/af-usage-feedback.md §16).
+
+### 8.15.1 Attempt-branch lifecycle: merged is deleted, finished is pruned
+
+A task branch (`<prefix>/<id>`) has a bounded life with exactly two exits:
+
+- **attempt → merge → deleted** — once the acceptance gate passes and the
+  merge lands on the repo's base branch, the run loop deletes the attempt
+  branch best-effort (`git branch -D`, `worktree::drop_branch`). The receipt
+  already records the merge commit and the merge commit is on the base, so
+  the branch carries no unique provenance; a git error here never fails the
+  run.
+- **reject → archive → pruned** — unchanged (§8.5): every failure path
+  preserves the work under `<prefix>/<id>-rejected-<ts>[-<n>]`, and pruning
+  an archive is always an EXPLICIT operator act (QR#1). `af clean` prunes
+  within the current campaign only; `af clean --all` extends the sweep to
+  FINISHED campaigns — merged-attempt leftovers and rejected archives across
+  every configured repo. The keep rule in both is the union of tasks marked
+  Running in ANY nearby campaign state dir, and `--dry-run` lists first.
+
+The lifecycle is branch-only bookkeeping: it never touches receipts,
+run-state or routing. It is orthogonal to the router's one-turn infra
+cooldown (a worker whose last receipt is `[infra]` is skipped for one
+dispatch turn): the cooldown paces dispatch, the prune reclaims disk —
+neither can undo the other.
+
+### 8.15.2 A silent gate is still a verdict — and now it speaks
+
+An accept chain built from `grep -q` prints NOTHING when it rejects work, so
+the historical receipt read `(gate produced no output; exit 1)` with no clue
+which command produced it. The verdict semantics are locked (flipping the
+silent case to `infra` would repeat the EV-5-DOCS lesson — it is a REAL
+`agent` verdict); only the diagnostics changed:
+
+- the failure reason now carries the verbatim accept command after the
+  marker (`; accept command: <cmd>`, ≤ 200 chars, cut on a char boundary),
+  so receipt, retry prompt and postmortem all show what ran;
+- config load warns (never fails) on a plain bash accept containing
+  launcher template tokens (`{{`/`}}` — they are substituted before the
+  shell sees the command, and a brace typo mangles it into a silent syntax
+  error) and on an accept whose final stage is a quiet grep (`-q`/`-c`).
+
+### 8.15.3 Base visibility: done is not evidence the base moved
+
+Every attempt is pinned to a base branch (ISSUE-5A), so the report can name
+it: `af status` shows a `BASE` column per row (`-` when unset) and tags
+`[base not adv]` when the task's latest merge commit is conclusively not an
+ancestor of the base tip (`git merge-base --is-ancestor`); the postmortem
+prints the same check per repo. The flag appears only when the check is
+conclusive — an unreachable repo or missing branch stays silent rather than
+crying wolf.

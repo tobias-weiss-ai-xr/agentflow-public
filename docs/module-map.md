@@ -143,8 +143,43 @@ treat the map as advisory — its warnings are hints, not gates.
 
 ---
 
+## af's own source tree (reference layout)
+
+The worked example below uses paths from af's own tree — keep it in mind when
+reading or regenerating a map for this repo. After the **execute split**
+(af-dogfood-r1, SI-EXEC-SPLIT), the agent-execution pipeline lives under
+`src/execute/` and the CLI/runtime split under `src/run/`:
+
+```
+src/execute/            one task attempt: worktree → prompt → agent → gate → merge
+├── mod.rs               module root + re-exports
+├── task.rs              execute_task + receipt bookkeeping
+├── attempt.rs           the attempt pipeline itself
+├── gate.rs              failure classes + gate output tails
+├── scope.rs             changed paths + scope violations
+├── env.rs               agent env/home handling
+├── preserve.rs          cleanup/keep-work bookkeeping
+├── worktree.rs          worktree materialize/seed
+├── prompt.rs            prompt render + consult
+├── testing.rs           unit tests moved verbatim from the old execute.rs
+└── runmod_testing.rs    run/mod.rs preflight tests (awaiting re-home to src/run/testing.rs)
+
+src/run/                 campaign runtime + CLI dispatch
+├── mod.rs               thin CLI dispatch (slimmed from 3,326 to < 300 lines)
+└── loop.rs              dispatch loop (plus cost, reuse, recover, status,
+                         dry_run, gate_verdicts, results)
+```
+
+When a campaign's scopes touch the split modules, a module map that still
+names `src/execute.rs` or `src/run.rs` is **stale** — regenerate it; a
+semantic-contention check against a pre-split map silently misses the
+`src/execute/` ↔ `src/run/` edges that the split created.
+
+---
+
 ## Minimal example
 
 See [`examples/module-map.example.json`](../examples/module-map.example.json)
 for a complete, valid instance with realistic paths from af's own source
-tree.
+tree. (Known drift: it predates the execute split and still names
+`src/run.rs`; the layout above is authoritative.)

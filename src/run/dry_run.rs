@@ -14,15 +14,30 @@ use std::path::{Path, PathBuf};
 /// behind by crashed runs. Tasks still marked Running are preserved.
 /// `--dry-run` reports what would go and changes nothing. With `--all`, also
 /// sweep finished campaign state dirs under the campaign home into
-/// `…/campaigns/trash/` (salvaging dirty worktrees first) and remove stale
-/// `/tmp/<campaign>-launch.pid` files. Returns the process exit code.
+/// `…/campaigns/trash/` (salvaging dirty worktrees first), remove stale
+/// `/tmp/<campaign>-launch.pid` files, and prune the attempt branches of
+/// FINISHED campaigns (spec:
+/// cli/af-clean-all-sweeps-finished-campaign-state-dirs). Returns the process
+/// exit code.
 pub fn clean(cfg: &Config, st: &Settings, dry_run: bool, all: bool) -> i32 {
-    let status = Store::new(st.state_dir.clone()).load();
-    let running: Vec<String> = status
-        .iter()
-        .filter(|(_, s)| s.state == TaskState::Running)
-        .map(|(k, _)| k.clone())
-        .collect();
+    clean_with(cfg, st, dry_run, all, &|k: &str| std::env::var(k).ok())
+}
+
+/// `clean` core over an injected environment lookup — unit tests pass a
+/// scratch `XDG_STATE_HOME`, the CLI passes `std::env::var`.
+fn clean_with(
+    cfg: &Config,
+    st: &Settings,
+    dry_run: bool,
+    all: bool,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> i32 {
+    // QR#1 (nothing running anywhere is touched): the keep set is the UNION
+    // of tasks marked Running in EVERY campaign state dir discoverable near
+    // the current one — the current state dir, its sibling `state-*/` dirs
+    // with a run-state.json, and the campaign home's campaign dirs.
+    let state_dirs = nearby_state_dirs(&st.state_dir, lookup);
+    let running = running_union(&state_dirs);
     // Multi-repo (ADR-11): try every configured repo + the default, exactly
     // like the startup self-heal.
     let mut repo_list: Vec<(String, PathBuf)> = cfg
@@ -40,16 +55,46 @@ pub fn clean(cfg: &Config, st: &Settings, dry_run: bool, all: bool) -> i32 {
         dry_run,
     );
     // Round 11 leaves `<prefix>/<id>-rejected-<ts>[-<n>]` refs behind; sweep
-    // them too. The running-task rule is identical to the worktree rule.
+    // them too. The running-task rule (the union keep set) is identical to
+    // the worktree rule.
     let rejected = worktree::clean_rejected(&repo_list, &st.branch_prefix, &running, dry_run);
+    let mut finished_branches: Vec<String> = Vec::new();
     if all {
+        // Finished campaigns' MERGED attempt branches (spec:
+        // lifecycle/attempt-branch-deleted-after-merge — the post-merge
+        // delete is new, but campaigns that finished before it left every
+        // attempt branch behind): every `<prefix>/<id>` whose id is recorded
+        // in a FINISHED nearby state dir and is not Running anywhere.
+        // Computed BEFORE the state-dir sweep below moves those dirs.
+        let mut finished_ids: Vec<String> = Vec::new();
+        for dir in &state_dirs {
+            if !state_dir_finished(dir) {
+                continue;
+            }
+            if let Ok(map) = Store::new(dir.clone()).load_checked() {
+                for k in map.keys() {
+                    if !finished_ids.iter().any(|f| f == k) {
+                        finished_ids.push(k.clone());
+                    }
+                }
+            }
+        }
+        finished_ids.retain(|id| !running.iter().any(|r| r == id));
+        if !finished_ids.is_empty() {
+            finished_branches = worktree::clean_finished_attempt_branches(
+                &repo_list,
+                &st.branch_prefix,
+                &finished_ids,
+                &running,
+                dry_run,
+            );
+        }
         // `--all`: sweep finished campaign state dirs + stale /tmp pidfiles.
         // Independent of the current state dir: the campaign home is derived
         // purely from the XDG environment the operator runs under.
-        let lookup = |k: &str| std::env::var(k).ok();
-        sweep_finished_campaigns(&lookup, dry_run);
+        sweep_finished_campaigns(lookup, dry_run);
     }
-    if ids.is_empty() && rejected.is_empty() {
+    if ids.is_empty() && rejected.is_empty() && finished_branches.is_empty() {
         println!(
             "clean: no orphaned worktrees under {}",
             st.worktree_root.display()
@@ -72,6 +117,13 @@ pub fn clean(cfg: &Config, st: &Settings, dry_run: bool, all: bool) -> i32 {
             println!("removed branch {branch}");
         }
     }
+    for branch in &finished_branches {
+        if dry_run {
+            println!("would remove branch {branch} (finished campaign)");
+        } else {
+            println!("removed branch {branch} (finished campaign)");
+        }
+    }
     if !ids.is_empty() {
         if dry_run {
             println!(
@@ -83,6 +135,54 @@ pub fn clean(cfg: &Config, st: &Settings, dry_run: bool, all: bool) -> i32 {
         }
     }
     0
+}
+
+/// Every campaign state dir discoverable NEAR the current one: the current
+/// state dir itself, its sibling dirs carrying a `run-state.json` (the
+/// `state-<campaign>` dirs stacked beside a campaign checkout), and the
+/// campaign home's dirs (`$XDG_STATE_HOME/agentflow/campaigns/*/`). Sorted
+/// siblings, current dir first, de-duplicated. Missing dirs are kept (a
+/// never-run state dir simply contributes no tasks).
+fn nearby_state_dirs(state_dir: &Path, lookup: &dyn Fn(&str) -> Option<String>) -> Vec<PathBuf> {
+    let mut dirs = vec![state_dir.to_path_buf()];
+    if let Some(parent) = state_dir.parent() {
+        if let Ok(rd) = std::fs::read_dir(parent) {
+            let mut sibs: Vec<PathBuf> = rd
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.join("run-state.json").is_file())
+                .collect();
+            sibs.sort();
+            for p in sibs {
+                if !dirs.contains(&p) {
+                    dirs.push(p);
+                }
+            }
+        }
+    }
+    for (_, p) in campaign::campaign_state_dirs(lookup) {
+        if !dirs.contains(&p) {
+            dirs.push(p);
+        }
+    }
+    dirs
+}
+
+/// The union of task ids marked `Running` across every state dir — QR#1:
+/// a task running ANYWHERE is kept everywhere. Sorted, de-duplicated.
+fn running_union(dirs: &[PathBuf]) -> Vec<String> {
+    let mut keep: Vec<String> = Vec::new();
+    for d in dirs {
+        if let Ok(map) = Store::new(d.clone()).load_checked() {
+            for (k, s) in map {
+                if s.state == TaskState::Running && !keep.iter().any(|r| r == &k) {
+                    keep.push(k);
+                }
+            }
+        }
+    }
+    keep.sort();
+    keep
 }
 
 /// `af clean --all` core over an injected environment lookup (unit tests
@@ -445,6 +545,150 @@ mod tests {
     fn write_state(dir: &Path, tasks: &str) {
         std::fs::create_dir_all(dir).unwrap();
         std::fs::write(dir.join("run-state.json"), tasks).unwrap();
+    }
+
+    fn branch_exists(dir: &Path, branch: &str) -> bool {
+        let out = Command::new("git")
+            .args([
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("refs/heads/{branch}"),
+            ])
+            .current_dir(dir)
+            .output()
+            .expect("git runs");
+        out.status.success()
+    }
+
+    /// A minimal (task-less) Config + a Settings pointing at the scratch
+    /// repo/state — everything `clean_with` reads.
+    fn clean_cfg_st(repo: &Path, state: &Path, worktree_root: &Path) -> (Config, Settings) {
+        let cfg = Config {
+            tasks: vec![],
+            workers: vec![],
+            defaults: crate::config::WorkerDefaults::default(),
+            by_id: std::collections::HashMap::new(),
+            goal: None,
+            decisions: None,
+            repos: std::collections::BTreeMap::new(),
+            repo_branches: std::collections::BTreeMap::new(),
+            module_map: None,
+            warnings: vec![],
+        };
+        let st = Settings {
+            repo_dir: repo.to_path_buf(),
+            state_dir: state.to_path_buf(),
+            worktree_root: worktree_root.to_path_buf(),
+            max_parallel: 2,
+            branch_prefix: "tf".into(),
+            poll_secs: 1,
+            gate_env: vec![],
+            agent_max_turns: 0,
+            tasks_file: repo.join("tasks.json"),
+            workers_file: repo.join("workers.json"),
+            prompt_file: repo.join("no-template.md"),
+            agent_timeout_s: 60,
+            agent_stall_s: 0,
+            max_wall_clock_s: 0,
+            max_tokens: 0,
+            sandbox_cmd: vec![],
+        };
+        (cfg, st)
+    }
+
+    // spec: lifecycle/attempt-branch-deleted-after-merge
+    // spec: cli/af-clean-all-sweeps-finished-campaign-state-dirs#clean-all-sweeps-finished-campaigns
+    #[test]
+    fn clean_all_sweeps_only_finished_campaign_branches() {
+        let base = scratch();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("f.txt"), "base\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "init"]);
+        // A: Running in a SECOND (sibling) state dir — kept everywhere.
+        // B: recorded Done in a finished sibling state dir — swept.
+        for b in [
+            "tf/A",
+            "tf/A-rejected-1-1700000000",
+            "tf/B",
+            "tf/B-rejected-1-1700000000",
+        ] {
+            git_cmd(&repo, &["branch", b]);
+        }
+        write_state(
+            &base.join("live"),
+            r#"{"A":{"state":"running","attempts":1}}"#,
+        );
+        write_state(&base.join("fin"), r#"{"B":{"state":"done","attempts":1}}"#);
+        let state = base.join("cur"); // the current dir: no run-state.json
+        std::fs::create_dir_all(&state).unwrap();
+        let xdg = base.join("xdg"); // empty campaign home
+        std::fs::create_dir_all(&xdg).unwrap();
+        let (cfg, st) = clean_cfg_st(&repo, &state, &base.join("wt"));
+        let lk = lookup(&xdg);
+
+        // Dry run: names the finished campaign's branches, touches nothing.
+        assert_eq!(clean_with(&cfg, &st, true, true, &lk), 0);
+        for b in [
+            "tf/A",
+            "tf/A-rejected-1-1700000000",
+            "tf/B",
+            "tf/B-rejected-1-1700000000",
+        ] {
+            assert!(branch_exists(&repo, b), "dry run must not delete {b}");
+        }
+
+        // Real --all sweep: only the finished campaign's branches go. The
+        // task Running in the SIBLING state dir (A) survives — QR#1.
+        assert_eq!(clean_with(&cfg, &st, false, true, &lk), 0);
+        assert!(
+            !branch_exists(&repo, "tf/B"),
+            "finished campaign's attempt branch swept"
+        );
+        assert!(
+            !branch_exists(&repo, "tf/B-rejected-1-1700000000"),
+            "finished campaign's rejected archive swept"
+        );
+        assert!(branch_exists(&repo, "tf/A"), "running task's branch kept");
+        assert!(
+            branch_exists(&repo, "tf/A-rejected-1-1700000000"),
+            "running task's rejected archive kept"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    // spec: cli/af-clean-all-sweeps-finished-campaign-state-dirs#dry-run-changes-nothing
+    #[test]
+    fn clean_all_without_all_flag_keeps_finished_campaign_branches() {
+        // Without --all the finished-campaign branch sweep must NOT run:
+        // only the orphan-worktree + rejected-archive passes (existing
+        // behaviour) apply, and the merged attempt branch of a finished
+        // campaign survives a plain `af clean`.
+        let base = scratch();
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git_cmd(&repo, &["init", "-b", "main"]);
+        std::fs::write(repo.join("f.txt"), "base\n").unwrap();
+        git_cmd(&repo, &["add", "."]);
+        git_cmd(&repo, &["commit", "-m", "init"]);
+        git_cmd(&repo, &["branch", "tf/B"]);
+        write_state(&base.join("fin"), r#"{"B":{"state":"done","attempts":1}}"#);
+        let state = base.join("cur");
+        std::fs::create_dir_all(&state).unwrap();
+        let xdg = base.join("xdg");
+        std::fs::create_dir_all(&xdg).unwrap();
+        let (cfg, st) = clean_cfg_st(&repo, &state, &base.join("wt"));
+        let lk = lookup(&xdg);
+
+        assert_eq!(clean_with(&cfg, &st, false, false, &lk), 0);
+        assert!(
+            branch_exists(&repo, "tf/B"),
+            "plain af clean never sweeps finished-campaign attempt branches"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     const DEAD: &str = "2147483000\n"; // a pid that cannot exist on this host
