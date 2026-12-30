@@ -52,14 +52,6 @@ const UNMAPPED: &[(&str, &str)] = &[
 /// allowlist capped at 3 entries — never a way to paper over a scenario
 /// that has an obvious test.
 const UNMAPPED_SCENARIOS: &[(&str, &str)] = &[
-    // node_exporter serves the last textfile after af exits — that is
-    // node_exporter's documented persistence behavior, external to af; the
-    // collector's side (the textfile write + the push byte-identity) is
-    // pinned by the Python contract tests.
-    (
-        "observability/active-means-a-live-af-run-process-staleness-is-explicit#last-textfile-survives-af-exit",
-        "node_exporter textfile persistence is external to af",
-    ),
     // Windows-only code path: `shell()` reads PATH at runtime and falls back
     // to `cmd /C` only when no POSIX sh is found — a state that cannot be
     // reproduced on the Unix dev/CI hosts (sh is always present there).

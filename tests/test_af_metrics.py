@@ -602,6 +602,29 @@ def test_af_metrics_sh_bounds_err_side_file():
     assert ': > "${OUT}.err"' in sh, "collector must truncate .err at run start"
 
 
+# spec: observability/active-means-a-live-af-run-process-staleness-is-explicit#last-textfile-survives-af-exit
+def test_textfile_is_replaced_never_deleted(tmp_path):
+    """The wrapper only ever ATOMICALLY REPLACES the textfile — af's side of
+    'the last textfile survives af exit': node_exporter's staleness signal
+    relies on the file persisting, so no af code path may remove it (the
+    stale rule reads a textfile written while the campaign was alive)."""
+    sh = REPO_ROOT / "scripts" / "af-metrics.sh"
+    out = tmp_path / "af_campaigns.prom"
+    out.write_text("# a previous run's textfile\n")
+    env = dict(
+        os.environ,
+        AF_METRICS_OUT=str(out),
+        AF_METRICS_ROOTS=str(tmp_path / "no-roots-here"),
+    )
+    subprocess.run(
+        ["bash", str(sh)], env=env, capture_output=True, timeout=60, check=True
+    )
+    assert out.is_file(), "the textfile must survive a collector run"
+    assert "rm -f" not in sh.read_text().replace("rm -f \"$tmp\"", ""), (
+        "the wrapper must never delete the textfile itself"
+    )
+
+
 SH_PUSH = REPO_ROOT / "scripts" / "af-metrics-push.sh"
 
 
