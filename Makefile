@@ -67,7 +67,13 @@ fmt:
 	cargo fmt
 
 # Full check (fmt + clippy + test)
-check: fmt clippy test
+check: fmt clippy test af-metrics-test
+
+# Offline Python tests pinning the af metric contract v1 (collector output +
+# dashboard PromQL) — stdlib + pytest, no network, fixture state dirs in
+# tmp: ten v1 families, no host label, active/stale semantics.
+af-metrics-test:
+	python3 -m pytest tests/test_af_metrics.py tests/test_dashboard_contract.py -q
 
 # Compliance check (existing)
 compliance:

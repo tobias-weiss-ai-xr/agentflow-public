@@ -52,6 +52,14 @@ const UNMAPPED: &[(&str, &str)] = &[
 /// allowlist capped at 3 entries — never a way to paper over a scenario
 /// that has an obvious test.
 const UNMAPPED_SCENARIOS: &[(&str, &str)] = &[
+    // node_exporter serves the last textfile after af exits — that is
+    // node_exporter's documented persistence behavior, external to af; the
+    // collector's side (the textfile write + the push byte-identity) is
+    // pinned by the Python contract tests.
+    (
+        "observability/active-means-a-live-af-run-process-staleness-is-explicit#last-textfile-survives-af-exit",
+        "node_exporter textfile persistence is external to af",
+    ),
     // Windows-only code path: `shell()` reads PATH at runtime and falls back
     // to `cmd /C` only when no POSIX sh is found — a state that cannot be
     // reproduced on the Unix dev/CI hosts (sh is always present there).
@@ -87,20 +95,6 @@ const UNMAPPED_SCENARIOS_WITHOUT_FLEET_SCRIPT: &[(&str, &str)] = &[
     (
         "config/per-worker-in-flight-concurrency#the-fleet-defaults-encode-the-campaign-concurrency-lessons",
         "names the private fleet script, absent from the public repo",
-    ),
-    // A merge conflict that rebases cleanly cannot be constructed with git:
-    // a real merge/rebase conflict and a clean replay are mutually exclusive
-    // for the same file set. The success path is pinned by the clean-merge
-    // test plus the rebase-replay test.
-    (
-        "worktree/merge-conflict-auto-retry#trivial-conflict-recovered",
-        "clean rebase of a conflicting merge is not constructible offline",
-    ),
-    // Budget/gate sequencing is enforced by dispatch code and pinned by the
-    // interrupted-r15/r22 attempt-count E2E suites rather than one scenario test.
-    (
-        "lifecycle/turn-cap-continuation-attempt#continuation-is-gated-and-budgeted",
-        "attempt-count/gate sequencing covered by interrupted-r15/r22 E2E",
     ),
 ];
 
@@ -246,15 +240,24 @@ fn scenarios_from_specs_dir(specs: &Path) -> Vec<Scenario> {
 }
 
 /// Marker ids on the comment lines of one source file. A marker is a line
-/// that, trimmed, starts with the `MARKER` prefix; the id is the next
-/// whitespace-delimited token after it. Only whole-line comments count, so
-/// prose or string literals mentioning the convention never register.
+/// that, trimmed, starts with the `MARKER` prefix (Rust `// spec:`) or the
+/// Python-comment form `# spec:` — the observability contract lives in
+/// Python tests (test_dashboard_contract.py, test_af_metrics.py), and its
+/// synced spec must trace to them like every Rust-pinned requirement. The
+/// id is the next whitespace-delimited token after the prefix. Only
+/// whole-line comments count, so prose or string literals mentioning the
+/// convention never register.
 fn markers_in_file(path: &Path) -> Vec<String> {
+    const PY_MARKER: &str = "# spec:";
     let text = fs::read_to_string(path).unwrap_or_else(|_| String::new());
     let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix(MARKER) {
+        let rest = match trimmed.strip_prefix(MARKER) {
+            Some(r) => r,
+            None => trimmed.strip_prefix(PY_MARKER),
+        };
+        if let Some(rest) = rest {
             if let Some(id) = rest.split_whitespace().next() {
                 if !id.is_empty() {
                     out.push(id.to_string());
@@ -278,7 +281,7 @@ fn markers_under(dir: &Path, recursive: bool) -> Vec<String> {
             if recursive {
                 out.extend(markers_under(&path, true));
             }
-        } else if path.extension().is_some_and(|e| e == "rs") {
+        } else if path.extension().is_some_and(|e| e == "rs" || e == "py") {
             out.extend(markers_in_file(&path));
         }
     }
@@ -407,8 +410,8 @@ fn traceability_allowlist_stays_small() {
         UNMAPPED.len()
     );
     assert!(
-        scenario_allowlist().len() <= 4,
-        "scenario allowlist holds {} entries; the cap is 4 so the gap can \
+        scenario_allowlist().len() <= 3,
+        "UNMAPPED_SCENARIOS holds {} entries; the cap is 3 so the gap can \
          only shrink. Give the unmapped scenario a test instead.",
         scenario_allowlist().len()
     );
