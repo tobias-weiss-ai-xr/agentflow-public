@@ -253,10 +253,9 @@ fn markers_in_file(path: &Path) -> Vec<String> {
     let mut out = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim_start();
-        let rest = match trimmed.strip_prefix(MARKER) {
-            Some(r) => r,
-            None => trimmed.strip_prefix(PY_MARKER),
-        };
+        let rest = trimmed
+            .strip_prefix(MARKER)
+            .or_else(|| trimmed.strip_prefix(PY_MARKER));
         if let Some(rest) = rest {
             if let Some(id) = rest.split_whitespace().next() {
                 if !id.is_empty() {
